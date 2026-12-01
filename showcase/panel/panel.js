@@ -948,9 +948,19 @@
           el('p', { className: 'sub', textContent: 'Mic waits for you' }),
           picks('Mic waits for you', v.listenChoices.map((s) => [String(s), `${s} s`]), String(v.listenSecs), (x) => act(`listensecs:${x}`), 'listensecs')) : null,
         toggle('Listen after reminders', needs('Mic opens after a reminder, so you can say “snooze 10 minutes”.'), v.snoozeListen, () => act('snoozelisten'), 'snoozelisten'),
-        v.wake ? toggle('Wake word', needs(`Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
+        v.wake ? toggle('Wake word', needs(v.wakeWord
+          ? (v.wakeState === 'listening' ? `Listening for “Hey ${v.wakeName || 'Roamies'}”.`
+            : v.wakeState === 'paused' ? `Paused while speaking (“Hey ${v.wakeName || 'Roamies'}”).`
+            : v.wakeState === 'mic_denied' ? 'Mic blocked — allow desktop apps in Windows Privacy.'
+            : v.wakeState === 'backoff' ? 'Retrying microphone…'
+            : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`)
+          : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
         v.wake ? el('div', { className: 'setting' }, el('span', {}, 'Wake word name', el('small', { textContent: `Hey ${v.wakeName || 'Roamies'}` })),
-          link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null))];
+          link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null,
+        v.wake ? el('p', { className: 'sub', textContent: 'Microphone sensitivity' }) : null,
+        v.wake ? picks('Microphone sensitivity', [['0.2', 'Low'], ['0.5', 'Normal'], ['0.75', 'High'], ['0.95', 'Max']], String(v.micSensitivity ?? 0.5), (x) => act(`micsens:${x}`), 'micsens') : null,
+        v.wake ? el('p', { className: 'sub', textContent: 'Pause before sending' }) : null,
+        v.wake ? picks('Pause before sending', [['1', '1 s'], ['1.5', '1.5 s'], ['2', '2 s'], ['3', '3 s']], String(v.pauseSecs ?? 1.5), (x) => act(`pausesecs:${x}`), 'pausesecs') : null))];
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
   const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };

@@ -27,18 +27,22 @@
   - Added `"ok"` / `"okay"` greetings for `"Okay Jarvis"` / `"OK Jarvis"` (`voice-win/src/wake.rs`).
   - Added explicit `wake_state` telemetry (`listening`, `paused`, `off`, `mic_denied`, `backoff`) forwarded from `voice-win` → `src-tauri/src/voice.rs` → overlays & sidecar.
 - [x] Verified updated `voice-win` Rust unit tests: **`cargo test --release` — 32 passed, 0 failed** (including 3 new tests for continuous-noise wake recovery, mic sensitivity, and timeout clamping).
-- [x] Verified full sidecar test suite: **`npm test` — PASS (exit 0)** and rebuilt release `roamies-voice` binary cleanly.
-- [x] Created and updated project documentation: `PROJECT_CONTEXT.md`, `ROADMAP.md`, `PROGRESS.md`, `CHANGELOG.md`.
+- [x] Verified noisy-corpus `"Hey Jarvis"` wake benchmark on updated `roamies-voice` + Parakeet TDT 0.6B v3: **7/7 noisy recall (100%), 0/4 noisy false positives (0%)** (combined with clean: **15/15 recall, 0/12 FP**).
+- [x] Wired Listening panel UI controls (`showcase/panel/panel.js`) for live `wakeState` status, Microphone sensitivity (`Low`/`Normal`/`High`/`Max`), and Pause before sending (`1s`/`1.5s`/`2s`/`3s`).
+- [x] **Phase 2 (Memory):** Implemented encrypted 12-category SQLite personal memory (`sidecar/jarvis_memory.mjs`, AES-256-GCM, secret-scrubbing guard, confirmed-vs-assumed, seeded with Pradip's Sydney/AUD/KOI/ICT201/ICT274/ICT301/ICT303/work profile) + protected `.jarvis-memory.key` in `safety.mjs` & `safety.test.mjs`.
+- [x] **Phase 3 & 4 (Connectors & Academic Docs):** Implemented OAuth 2.0 PKCE + prompt-injection untrusted-content isolation + Gmail / Microsoft Outlook (Graph) / Google Drive / Moodle Web Services clients (`sidecar/jarvis_connectors.mjs`), plus zero-dependency KOI-formatted `DOCX`, `PDF`, `XLSX`, `PPTX` generator with Harvard referencing (`sidecar/jarvis_docs.mjs`).
+- [x] **Phase 6 (AUD Personal Finance):** Implemented SQLite AUD personal finance & household expense-splitting module (`sidecar/jarvis_finance.mjs` — integer cents, repayment balances, bills, savings goals, zero autonomous transfers).
+- [x] Wired all JARVIS tools into the live agent (`sidecar/jarvis_tools.mjs` → `tools.mjs` & `sidekick.mjs`), set fresh-install defaults to `look: 'jarvis'`, `wakeWord: true`, `liveVoice: true`, `autoListen: true`, and created `.env.example`.
+- [x] Verified full sidecar test suite (`npm test`: **exit 0**, all existing + 4 new JARVIS test suites passed) and production sidecar bundle (`npm run build`: **exit 0**).
 
-### In Progress
-- [ ] Phase 1 wrap-up: commit milestone on `jarvis/dev`; optional noisy-corpus wake benchmark & UI controls for mic sensitivity/timeouts before starting Phase 2.
+### Blocked (Requires User Action / Windows Environment)
+- **Windows 11 `.exe` (NSIS) installer build:** This development VM runs Linux (Ubuntu 24.04). Compiling the Windows installer (`x86_64-pc-windows-msvc` + NSIS) requires pushing `jarvis/dev` to Pradip's GitHub fork to run `.github/workflows/release.yml` on `windows-latest`, OR running `cd showcase/tauri && ./build.sh` on Windows 11 with Rust + Node 22 + MSVC Build Tools.
+- **Live OAuth sign-in (Gmail / Outlook / Google Drive / Moodle):** Requires Pradip's own Google/Microsoft OAuth 2.0 Client IDs in `.env` and interactive browser sign-in on Windows 11 (never hardcoded or bypassed).
 
-### Blocked
-- None currently. (Note: Windows-only GUI/WASAPI verification and NSIS installer build will run via GitHub Actions `windows-latest` or on the user's Windows 11 PC; Linux VM tests all shared Rust/Node logic and real Parakeet STT end-to-end.)
-
-### Pending (Next Immediate Steps for Phase 1 → Phase 2)
-1. Run noisy-corpus wake check against updated `roamies-voice` and wire sensitivity/timeout UI controls in `showcase/panel/panel.js` + `wake_state` indicator in `showcase/roamies/`.
-2. Begin Phase 2: persistent 12-category encrypted SQLite memory (`memory.db`), Sydney/KOI/work context profile, and Windows startup verification.
+### Pending (Optional Polish & Windows Verification)
+1. Push `jarvis/dev` to Pradip's GitHub fork and run the `windows-latest` GitHub Actions workflow to produce the Windows 11 NSIS installer.
+2. Add interactive OAuth loopback login UI + dedicated Memory / Finance / Accounts dashboard tabs in `showcase/panel/panel.js` (Phase 7 UI polish).
+3. Test live WASAPI microphone + wake word + hands-win automation on Pradip's Windows 11 PC.
 
 ---
 

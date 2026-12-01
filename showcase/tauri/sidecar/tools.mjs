@@ -17,6 +17,7 @@ import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeat
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { createJarvisTools } from './jarvis_tools.mjs';
 
 const HOME = os.homedir();
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
@@ -295,7 +296,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {} }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {}, jarvis = null }) {
   // Relative paths (and run_command) start in workdir: ~/Roamies for the chat, its own folder for an agent.
   const at = (p) => { const s = String(p ?? ''); return /^~(?=$|\/|\\)/.test(s) || path.isAbsolute(s) || /^[a-z]:[\\/]/i.test(s) ? s : path.join(workdir, s); };
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -1306,6 +1307,16 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       parameters: z.object({}),
       execute: async () => focus.stop(),
     }] : []),
+    ...(jarvis ? createJarvisTools({
+      jarvisMemory: jarvis.memory,
+      jarvisFinance: jarvis.finance,
+      checkWritePath: async (p) => {
+        const target = expand(at(p));
+        const v = checkWrite(target, { home: HOME, exists: existsSync(target) });
+        if (v.level === BLOCK) throw new Error(v.reason || 'Blocked path');
+        return target;
+      },
+    }) : []),
   ];
 
   // What's in front, for the live state. Quick and never fails: '' if the helper is missing, slow or denied.

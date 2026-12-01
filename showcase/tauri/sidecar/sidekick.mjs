@@ -18,9 +18,11 @@ import {
 } from '@kenkaiiii/gg-core';
 import { execFile, execFileSync, fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createJarvisMemory } from './jarvis_memory.mjs';
+import { createJarvisFinance } from './jarvis_finance.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -135,7 +137,7 @@ const DEFAULTS = {
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
-  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, volume: 100, autoListen: false, listenEvery: false, listenSecs: 8, lite: false, wakeWord: false, setupVersion: 0, size: 'default', look: 'classic', introDone: false,
+  onboarded: false, onboardStep: 0, filesAsked: false, keys: DEFAULT_KEYS, muteWhileTalking: true, volume: 100, autoListen: true, liveVoice: true, listenEvery: false, listenSecs: 8, lite: false, wakeWord: true, setupVersion: 0, size: 'default', look: 'jarvis', introDone: false,
   replies: 'text', // 'voice': spoken (with Fish Audio or Gemini) as well as shown
   keepReplies: false, // replies, and the card, stay on screen until clicked away or Esc (#213)
   speechLang: 'auto', // the language talking is recognised in (macOS): 'auto' follows the Mac's language list, or a locale like 'ar-SA'
@@ -642,10 +644,32 @@ const userName = (() => {
   return os.userInfo().username;
 })();
 
+// ---------- Pradip JARVIS persistent SQLite memory & AUD finance ----------
+function loadOrCreateJarvisKey() {
+  const keyFile = path.join(DATA_DIR, '.jarvis-memory.key');
+  mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  if (existsSync(keyFile)) {
+    const hex = readFileSync(keyFile, 'utf8').trim();
+    if (/^[0-9a-f]{64}$/i.test(hex)) return hex;
+  }
+  const hex = randomBytes(32).toString('hex');
+  writeFileSync(keyFile, hex, { mode: 0o600 });
+  return hex;
+}
+let jarvisMemory = null, jarvisFinance = null;
+try {
+  jarvisMemory = createJarvisMemory({ dbPath: path.join(DATA_DIR, 'jarvis-memory.db'), encryptionKey: loadOrCreateJarvisKey() });
+  jarvisMemory.seedDefaultProfile();
+  jarvisFinance = createJarvisFinance({ dbPath: path.join(DATA_DIR, 'jarvis-finance.db') });
+} catch (e) {
+  console.error('[jarvis] sqlite init failed:', e);
+}
+
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply.
 let turnVoice = null;
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
+  jarvis: { memory: jarvisMemory, finance: jarvisFinance },
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ui, ask, openUrl, userName,
@@ -2401,7 +2425,9 @@ function panelState() {
     geminiModel: config.geminiModel, geminiModels: GEMINI_CHOICES,
     studio: tts().local ? studioState() : null,
     voice: VOICE_OK ? {
-      on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config),
+      on: !!config.voice, lang: speechLangId(), langOnline: langInfo && langInfo.id === speechLangId() ? langInfo.online : null, studioSpeak: config.studioSpeak === 'full' || config.studioSpeak === 'medium' ? config.studioSpeak : 'short', keys: HOTKEYS_OK ? talkSymbols() : null, ready: voiceReady(), mac: MAC, mute: config.muteWhileTalking !== false, autoListen: !!config.autoListen, liveVoice: !!config.liveVoice, listenEvery: !!config.listenEvery, listenSecs: listenSecs(), listenChoices: LISTEN_SECS, snoozeListen: !!config.snoozeListen, wake: WAKE_OK, wakeWord: !!config.wakeWord, wakeName: wakeName(config), wakeState,
+      micSensitivity: typeof config.micSensitivity === 'number' ? config.micSensitivity : 0.5,
+      pauseSecs: typeof config.pauseSecs === 'number' ? config.pauseSecs : 1.5,
       // The mic picker: what the voice helper lists, the pick ('' is automatic) and the mic automatic uses now.
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
@@ -2467,8 +2493,10 @@ const startVoiceDownload = () => {
 const PRIVACY = { microphone: 'Privacy_Microphone', speech: 'Privacy_SpeechRecognition' };
 // The mics the voice helper last listed (asked whenever the panel opens), and the pick sent to it ('' is automatic).
 let mics = { list: [], auto: '' };
+let wakeState = 'off';
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
 function onVoice(m) {
+  if (m.type === 'voice_wake_state') { wakeState = String(m.state || 'off'); panel(); return; }
   if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
   // Live conversation: a take the wake word started begins one (when it's switched on); a listen after a reply that
   // ends with no words ends it (they went quiet, or pressed Esc).
@@ -2778,7 +2806,9 @@ async function onMenu(id, via) {
   else if (id === 'keepreplies') { config.keepReplies = !config.keepReplies; saveConfig(); ui({ kind: 'keep_replies', on: config.keepReplies }); menu(); }
   else if (id === 'livevoice') { config.liveVoice = !config.liveVoice; if (!config.liveVoice) endLive('off'); saveConfig(); agentStale = true; menu(); }
   else if (id === 'listenevery') { config.listenEvery = !config.listenEvery; saveConfig(); agentStale = true; menu(); }
-  else if (id.startsWith('listensecs:') && LISTEN_SECS.includes(Number(id.slice(11)))) { config.listenSecs = Number(id.slice(11)); saveConfig(); menu(); }
+  else if (id.startsWith('listensecs:') && LISTEN_SECS.includes(Number(id.slice(11)))) { config.listenSecs = Number(id.slice(11)); saveConfig(); voiceConfig(); menu(); }
+  else if (id.startsWith('micsens:') && VOICE_OK) { const n = Number(id.slice(8)); if (Number.isFinite(n)) { config.micSensitivity = Math.max(0, Math.min(1, n)); saveConfig(); voiceConfig(); menu(); } }
+  else if (id.startsWith('pausesecs:') && VOICE_OK) { const n = Number(id.slice(10)); if (Number.isFinite(n)) { config.pauseSecs = Math.max(0.6, Math.min(4, n)); saveConfig(); voiceConfig(); menu(); } }
   else if (id === 'snoozelisten') { config.snoozeListen = !config.snoozeListen; saveConfig(); menu(); }
   else if (id === 'wakeword' && WAKE_OK) { config.wakeWord = !config.wakeWord; saveConfig(); agentStale = true; voiceConfig(); menu(); }
   else if (id === 'wakename' && WAKE_OK) {

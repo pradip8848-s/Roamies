@@ -545,6 +545,8 @@ console.log('safety loophole tests: passed');
   assert.equal(classifyCommand('rm -rf ~/Roamies/Data', H, { exists: () => true }).level, ASK, 'deleting asks first, as for ~/.gg');
   assert.equal(checkRead('~/Roamies/Data/secrets.json', H).level, BLOCK, 'the Windows key store');
   assert.equal(checkRead('C:\\Users\\ken\\Roamies\\Data\\secrets.json', WH).level, BLOCK);
+  assert.equal(checkRead('~/Roamies/Data/.jarvis-memory.key', H).level, BLOCK, 'JARVIS memory encryption key');
+  assert.equal(checkRead('C:\\Users\\pradip\\Roamies\\Data\\.jarvis-memory.key', WH).level, BLOCK);
   assert.equal(checkRead('~/Roamies/Data/logs/2026-11-18.log', H).level, SAFE, 'reading its own logs is fine');
   assert.equal(checkWrite('~/Roamies/Database/x.md', H).level, SAFE, 'only the Data folder itself');
   assert.equal(checkWrite('~/Roamies/Agents/a/files/Data/x.md', H).level, SAFE, 'an agent folder named Data is theirs');
