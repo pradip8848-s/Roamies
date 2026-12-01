@@ -498,6 +498,19 @@
           else J.body(k, bx / P, by / P, R / P, jst);
           return;
         }
+        if (look === 'jarvis' && window.Roamie.jarvisHolo) {
+          // Reserve clean high-DPI bounding box (including holographic bloom & full cursor velocity trail).
+          const [hx0, hy0, hx1, hy1] = window.Roamie.jarvisHolo.bounds(bx, by, R, form);
+          const x0 = Math.max(0, Math.floor(hx0 / P));
+          const y0 = Math.max(0, Math.floor(hy0 / P));
+          const x1 = Math.min(gw - 1, Math.ceil(hx1 / P));
+          const y1 = Math.min(gh - 1, Math.ceil(hy1 / P));
+          if (x0 < dx0) dx0 = x0;
+          if (y0 < dy0) dy0 = y0;
+          if (x1 > dx1) dx1 = x1;
+          if (y1 > dy1) dy1 = y1;
+          return;
+        }
         const k = { put: jput, L, th };
         if (form === 'cursor') J.cursor(k, Math.round(bx / P), Math.round(by / P), Math.round(bx / P) - AX, Math.round(by / P) - AY, jst);
         else {
@@ -868,7 +881,7 @@
           // A fingerprint of the picture: the lit cells, where the patch sits and the glide offset. NaN (never equal)
           // whenever something is also drawn outside the grid or the CRT effect is playing.
           let sig = NaN;
-          if (clear && pd && !performing && !crtXform() && !mo && (!plug || plug.quiet?.())) {
+          if (clear && pd && !performing && !crtXform() && !mo && !(look === 'jarvis' && window.Roamie.jarvisHolo) && (!plug || plug.quiet?.())) {
             let h = 2166136261 ^ (rect[0] * 73856093) ^ (rect[1] * 19349663) ^ (rect[2] * 83492791) ^ rect[3];
             for (let y = pd[1] * K; y < pd[3] * K; y++) for (let i = y * IW + pd[0] * K, e = y * IW + pd[2] * K; i < e; i++) h = Math.imul(h ^ u32[i], 16777619);
             const glide = !!m.drive && pres.state === 'shown';
@@ -895,7 +908,9 @@
           ctx.save();
           // Snapped to whole screen pixels: a part-pixel shift resamples the dots unevenly, so they'd shimmer.
           const dpr = env.dpr || 1;
-          if (glide) ctx.translate(Math.round((bx - Math.round(bx / P) * P) * dpr) / dpr, Math.round((by - Math.round(by / P) * P) * dpr) / dpr);
+          const glx = glide ? Math.round((bx - Math.round(bx / P) * P) * dpr) / dpr : 0;
+          const gly = glide ? Math.round((by - Math.round(by / P) * P) * dpr) / dpr : 0;
+          if (glide) ctx.translate(glx, gly);
           const crt = crtXform(), mx = morphXform();
           if (crt) {
             ctx.save();
@@ -905,6 +920,12 @@
             ctx.translate(bx, by - mx.lift); ctx.rotate(mx.rot); ctx.scale(Math.max(mx.sx, 0.0001), Math.max(mx.sy, 0.0001)); ctx.translate(-bx, -by);
           }
           if (!crt || crt.sx > 0.01) ctx.drawImage(off, sx, sy, sw, sh, X, Y, DW, DH);
+          if (look === 'jarvis' && window.Roamie.jarvisHolo && (!crt || crt.sx > 0.01)) {
+            ctx.save();
+            if (glide) ctx.translate(-glx, -gly);
+            window.Roamie.jarvisHolo.draw(ctx, { bx, by, R, form, hx: bx - AX * P, hy: by - AY * P, st: jst });
+            ctx.restore();
+          }
           if (crt && crt.flash > 0.01 && crt.sx > 0.01) {
             // over-exposed tube warming up / cooling down
             ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = crt.flash * 0.85;

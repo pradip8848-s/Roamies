@@ -102,6 +102,24 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'media', action: 'media_prev', repeat: 1, reply: 'Previous track.' };
   }
 
+  // Workplace HUD commands ("setup my workplace", "open workplace HUD on monitor 2", "close workplace HUD")
+  const wpOpen = /^(?:set\s*up|setup|open|launch|start|show)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)(?:\s+(?:on\s+)?(?:monitor|screen|display)\s*(\d))?$/.exec(t);
+  if (wpOpen) {
+    const mon = wpOpen[1] ? Math.max(0, Number(wpOpen[1]) - 1) : null;
+    return { kind: 'workplace', action: 'open', monitor: mon, reply: mon != null ? `Setting up your JARVIS workplace on monitor ${mon + 1}.` : 'Setting up your JARVIS workplace now.' };
+  }
+  const wpMove = /^(?:move|put|pin)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|hud)\s+(?:to|on)\s+(?:monitor|screen|display)\s*(\d)$/.exec(t);
+  if (wpMove) {
+    const mon = Math.max(0, Number(wpMove[1]) - 1);
+    return { kind: 'workplace', action: 'move', monitor: mon, reply: `Moving your JARVIS workplace to monitor ${mon + 1}.` };
+  }
+  if (/^(?:close|hide|exit|shut down|turn off)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)$/.test(t)) {
+    return { kind: 'workplace', action: 'close', monitor: null, reply: 'Closing your workplace HUD.' };
+  }
+  if (/^(?:switch|toggle)\s+(?:hud|centerpiece|jarvis)\s+(?:mode|core|bust|view)$/.test(t)) {
+    return { kind: 'workplace', action: 'toggle_center', monitor: null, reply: 'Switching HUD centerpiece view.' };
+  }
+
   return null;
 }
 

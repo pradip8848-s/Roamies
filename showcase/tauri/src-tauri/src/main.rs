@@ -1168,6 +1168,144 @@ fn move_sidekick_to(app: &AppHandle, x: f64, y: f64) {
     let _ = w.eval("window.__roamieMoved&&__roamieMoved()");
 }
 
+/// Pure check: should the floating JARVIS overlay seamlessly follow the cursor onto a new monitor?
+fn should_follow_screen(cur_x: f64, cur_y: f64, win_x: f64, win_y: f64, win_w: f64, win_h: f64, ink_wait: bool, typing: bool, elapsed_ms: u64) -> bool {
+    if ink_wait || typing || elapsed_ms < 120 || win_w <= 0.0 || win_h <= 0.0 {
+        return false;
+    }
+    cur_x < win_x || cur_x >= win_x + win_w || cur_y < win_y || cur_y >= win_y + win_h
+}
+
+/// Seamless 3-monitor handoff: moves the sidekick overlay onto the monitor containing (x, y) without hiding JARVIS.
+fn follow_sidekick_smooth(app: &AppHandle, x: f64, y: f64) {
+    let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
+    let Some(w) = app.get_webview_window(&label) else { return };
+    #[cfg(target_os = "linux")]
+    if LINUX_OVERLAY.lock().unwrap().is_some() {
+        return;
+    }
+    let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
+    if let Ok(Some(now)) = w.current_monitor() {
+        if now.position() == mon.position() && now.size() == mon.size() {
+            return;
+        }
+    }
+    let scale = mon.scale_factor();
+    #[cfg(target_os = "macos")]
+    let (lx, ly) = {
+        let p = mon.position().to_logical::<f64>(scale);
+        let _ = w.set_position(p);
+        let _ = w.set_size(mon.size().to_logical::<f64>(scale));
+        (x - p.x, y - p.y)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (lx, ly) = {
+        let p = *mon.position();
+        let _ = w.set_position(p);
+        let size = tauri::PhysicalSize::new(mon.size().width, mon.size().height.saturating_sub(1));
+        #[cfg(target_os = "linux")]
+        fix_overlay_size(&w, size);
+        let _ = w.set_size(size);
+        ((x - p.x as f64) / scale, (y - p.y as f64) / scale)
+    };
+    let _ = w.eval(safe_js(&mon));
+    let _ = w.eval(format!("window.__roamieScreenFollow&&__roamieScreenFollow({lx:.1},{ly:.1})"));
+}
+
+// ---------- Pradip JARVIS fixed-monitor full-screen Workplace HUD ----------
+
+const WORKPLACE_HUD_LABEL: &str = "jarvis-workplace-hud";
+
+/// Pick target monitor index for the fixed full-screen Workplace HUD (defaults to last external monitor when 2+ monitors exist).
+fn pick_workplace_monitor(count: usize, requested: Option<usize>) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match requested {
+        Some(i) => Some(i.min(count - 1)),
+        None => Some(if count > 1 { count - 1 } else { 0 }),
+    }
+}
+
+fn open_workplace_hud(app: &AppHandle, requested: Option<usize>) {
+    let Ok(monitors) = app.available_monitors() else { return };
+    let Some(idx) = pick_workplace_monitor(monitors.len(), requested) else { return };
+    let mon = &monitors[idx];
+    let scale = mon.scale_factor();
+
+    if let Some(w) = app.get_webview_window(WORKPLACE_HUD_LABEL) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = w.set_position(mon.position().to_logical::<f64>(scale));
+            let _ = w.set_size(mon.size().to_logical::<f64>(scale));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = w.set_position(*mon.position());
+            let _ = w.set_size(*mon.size());
+        }
+        let _ = w.show();
+        to_workplace_hud(app, &json!({ "kind": "monitor", "index": idx }));
+        to_sidecar(app, &json!({ "type": "hud_state", "open": true, "monitor": idx, "monitors": monitors.len() }));
+        return;
+    }
+
+    let pos = mon.position().to_logical::<f64>(scale);
+    let size = mon.size().to_logical::<f64>(scale);
+    let b = WebviewWindowBuilder::new(app, WORKPLACE_HUD_LABEL, WebviewUrl::App("hud/workplace.html".into()))
+        .title("Pradip JARVIS — Workplace Command Center")
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(false)
+        .focused(false)
+        .background_color(tauri::window::Color(3, 8, 16, 255))
+        .position(pos.x, pos.y)
+        .inner_size(size.width, size.height);
+    if let Ok(w) = b.build() {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = w.set_position(*mon.position());
+            let _ = w.set_size(*mon.size());
+        }
+        let app2 = app.clone();
+        w.on_window_event(move |e| {
+            if matches!(e, tauri::WindowEvent::Destroyed) {
+                to_sidecar(&app2, &json!({ "type": "hud_state", "open": false }));
+            }
+        });
+        to_sidecar(app, &json!({ "type": "hud_state", "open": true, "monitor": idx, "monitors": monitors.len() }));
+    }
+}
+
+fn close_workplace_hud(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window(WORKPLACE_HUD_LABEL) {
+        let _ = w.close();
+    }
+    to_sidecar(app, &json!({ "type": "hud_state", "open": false }));
+}
+
+fn to_workplace_hud(app: &AppHandle, msg: &Value) {
+    if let Some(w) = app.get_webview_window(WORKPLACE_HUD_LABEL) {
+        let _ = w.eval(format!("window.__jarvisHud&&__jarvisHud({msg})"));
+    }
+}
+
+#[tauri::command]
+fn hud_action(app: AppHandle, action: Value) {
+    match action.get("type").and_then(Value::as_str) {
+        Some("close_hud") => {
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || close_workplace_hud(&app2));
+        }
+        Some("move_hud") => {
+            let mon = action.get("monitor").and_then(Value::as_u64).map(|n| n as usize);
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || open_workplace_hud(&app2, mon));
+        }
+        _ => to_sidecar(&app, &json!({ "type": "hud_action", "action": action })),
+    }
+}
+
 /// Linux: the overlay's minimum and maximum size are its size. tao makes a window non-resizable only once it's up,
 /// and Mutter (GNOME) auto-maximizes a resizable window covering most of the screen as it maps; a maximized window
 /// above a fullscreen app keeps GNOME's top bar and dock up (#78). Size limits are in place before it maps.
@@ -1707,6 +1845,7 @@ fn pump_cursor(app: AppHandle) {
     let mut next = start;
     let mut sent: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
     let mut last_raw = (f64::NAN, f64::NAN);
+    let mut last_switch_ms: Option<u64> = None;
     let mut was_down = false;
     let mut tap = tap::Tap::new();
     thread::spawn(move || loop {
@@ -1768,6 +1907,8 @@ fn pump_cursor(app: AppHandle) {
         }
         last_raw = (raw.x, raw.y);
         let cur = cursor_from_raw(raw.x, raw.y, primary_scale);
+        let sidekick_label = SIDEKICK_OVERLAY.lock().unwrap().clone();
+        let now_ms = start.elapsed().as_millis() as u64;
         for (label, w) in app.webview_windows() {
             if !is_overlay(&label) {
                 continue;
@@ -1778,6 +1919,29 @@ fn pump_cursor(app: AppHandle) {
                 }
             }
             let (Ok(pos), Ok(scale)) = (w.inner_position(), w.scale_factor()) else { continue };
+            // 3-monitor roaming: seamlessly glide JARVIS's overlay onto whichever display the cursor crosses into.
+            if sidekick_label.as_deref() == Some(label.as_str()) {
+                if let Ok(size) = w.inner_size() {
+                    #[cfg(target_os = "macos")]
+                    let (wx, wy, ww, wh) = {
+                        let o = pos.to_logical::<f64>(scale);
+                        let s = size.to_logical::<f64>(scale);
+                        (o.x, o.y, s.width, s.height)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let (wx, wy, ww, wh) = (pos.x as f64, pos.y as f64, size.width as f64, size.height as f64);
+                    let elapsed = last_switch_ms.map_or(u64::MAX, |m| now_ms.saturating_sub(m));
+                    // +2px height tolerance covers the 1px shorter bottom edge used to avoid Windows fullscreen promotion.
+                    if should_follow_screen(cur.0, cur.1, wx, wy, ww, wh + 2.0, INK_WAIT.load(Ordering::Relaxed), TYPING.load(Ordering::Relaxed), elapsed) {
+                        last_switch_ms = Some(now_ms);
+                        sent.remove(&label);
+                        let app2 = app.clone();
+                        let (cx, cy) = cur;
+                        let _ = app.run_on_main_thread(move || follow_sidekick_smooth(&app2, cx, cy));
+                        continue;
+                    }
+                }
+            }
             // In the overlay's CSS px. macOS: global points minus the window's origin in points (screens
             // can have different scales). Windows: physical pixels, scaled by this window's screen.
             #[cfg(target_os = "macos")]
@@ -2125,6 +2289,13 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 let _ = build_overlays(app);
             }
         }
+        Some("workplace_open") => open_workplace_hud(app, msg.get("monitor").and_then(Value::as_u64).map(|n| n as usize)),
+        Some("workplace_close") => close_workplace_hud(app),
+        Some("workplace_hud") => {
+            if let Some(m) = msg.get("msg") {
+                to_workplace_hud(app, m);
+            }
+        }
         _ => {}
     }
 }
@@ -2171,7 +2342,7 @@ fn main() {
         .manage(TalkChord(Mutex::new(vec!["control".into(), "option".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_scale, esc_watch, relaunch, focus_guide, guide_aside, drag_window])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_scale, esc_watch, relaunch, focus_guide, guide_aside, drag_window, hud_action])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => app.exit(0),
             "restart" => spawn_sidecar(app),
@@ -2326,5 +2497,30 @@ mod tests {
         std::fs::create_dir_all(&fresh).unwrap();
         assert_eq!(log_path(&fresh, "sidekick-voice.log"), Some(fresh.join("Roamies").join("Data").join("logs").join("sidekick-voice.log")), "a fresh install");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn workplace_hud_picks_external_monitor_by_default_and_clamps_requests() {
+        assert_eq!(pick_workplace_monitor(0, None), None);
+        assert_eq!(pick_workplace_monitor(1, None), Some(0));
+        assert_eq!(pick_workplace_monitor(2, None), Some(1));
+        assert_eq!(pick_workplace_monitor(3, None), Some(2));
+        assert_eq!(pick_workplace_monitor(3, Some(0)), Some(0));
+        assert_eq!(pick_workplace_monitor(3, Some(1)), Some(1));
+        assert_eq!(pick_workplace_monitor(3, Some(9)), Some(2));
+    }
+
+    #[test]
+    fn sidekick_follows_cursor_across_monitors_when_safe() {
+        // Inside current monitor [0..1920, 0..1080]: stay put
+        assert!(!should_follow_screen(500.0, 500.0, 0.0, 0.0, 1920.0, 1080.0, false, false, 500));
+        // Crossed onto right external monitor (x = 2050)
+        assert!(should_follow_screen(2050.0, 500.0, 0.0, 0.0, 1920.0, 1080.0, false, false, 500));
+        // Crossed onto left external monitor (x = -120)
+        assert!(should_follow_screen(-120.0, 400.0, 0.0, 0.0, 1920.0, 1080.0, false, false, 500));
+        // Blocked while waiting for click on an annotation, typing, or inside 120ms debounce window
+        assert!(!should_follow_screen(2050.0, 500.0, 0.0, 0.0, 1920.0, 1080.0, true, false, 500));
+        assert!(!should_follow_screen(2050.0, 500.0, 0.0, 0.0, 1920.0, 1080.0, false, true, 500));
+        assert!(!should_follow_screen(2050.0, 500.0, 0.0, 0.0, 1920.0, 1080.0, false, false, 60));
     }
 }

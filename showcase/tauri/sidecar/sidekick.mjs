@@ -25,6 +25,7 @@ import { createJarvisMemory } from './jarvis_memory.mjs';
 import { createJarvisFinance } from './jarvis_finance.mjs';
 import { MEDIA_VK, matchFastCommand, redactSensitiveOutput } from './jarvis_fastpath.mjs';
 import { createWindowsSapiSpeaker } from './jarvis_sapi.mjs';
+import { createTelemetryCollector } from './jarvis_telemetry.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -667,6 +668,87 @@ try {
   console.error('[jarvis] sqlite init failed:', e);
 }
 const winSapi = createWindowsSapiSpeaker();
+
+// ---------- Pradip JARVIS Workplace Command Center HUD ----------
+const telemetry = createTelemetryCollector();
+const HUD_ALLOWED_APPS = new Set(['msedge', 'code', 'winword', 'excel', 'powerpnt', 'notepad', 'calc']);
+let hudOpen = false, hudTimer = null, hudSampling = false, hudCenterMode = 'bust';
+const sendHud = (msg) => { if (hudOpen) send({ type: 'workplace_hud', msg }); };
+async function pushHudTelemetry() {
+  if (!hudOpen || hudSampling) return;
+  hudSampling = true;
+  try {
+    const [t, w] = await Promise.all([telemetry.sample(), telemetry.weather()]);
+    if (hudOpen) {
+      sendHud({ kind: 'telemetry', data: t });
+      if (w) sendHud({ kind: 'weather', data: w });
+    }
+  } catch (e) {
+    console.error('[hud telemetry]', e?.message || e);
+  } finally {
+    hudSampling = false;
+  }
+}
+function pushHudPersonal() {
+  if (!hudOpen) return;
+  if (jarvisFinance) {
+    try { sendHud({ kind: 'finance', data: jarvisFinance.summary() }); } catch {}
+  }
+  if (jarvisMemory) {
+    try { sendHud({ kind: 'memories', data: jarvisMemory.list() }); } catch {}
+  }
+  sendHud({ kind: 'center_mode', mode: hudCenterMode });
+  sendHud({ kind: 'voice_status', mode: voiceBusy ? 'listening' : busy ? 'processing' : 'standby' });
+}
+function setHudState(open, monitor) {
+  const was = hudOpen;
+  hudOpen = !!open;
+  if (Number.isInteger(monitor) && monitor >= 0) {
+    config.workplaceMonitor = monitor;
+    saveConfig();
+    sendHud({ kind: 'monitor', index: monitor });
+  }
+  if (hudOpen && !hudTimer) {
+    pushHudPersonal();
+    pushHudTelemetry();
+    hudTimer = setInterval(pushHudTelemetry, 1500);
+  } else if (!hudOpen && hudTimer) {
+    clearInterval(hudTimer);
+    hudTimer = null;
+  }
+  if (was !== hudOpen) menu();
+}
+async function handleHudAction(action) {
+  if (!action || typeof action !== 'object') return;
+  const type = String(action.type ?? '');
+  if (type === 'hud_ready') {
+    if (Number.isInteger(config.workplaceMonitor)) sendHud({ kind: 'monitor', index: config.workplaceMonitor });
+    pushHudPersonal();
+    pushHudTelemetry();
+  } else if (type === 'open' && typeof action.target === 'string') {
+    const target = action.target.trim();
+    if (HUD_ALLOWED_APPS.has(target)) {
+      openUrl(target);
+    } else if (/^https?:\/\//i.test(target)) {
+      openLink(target).catch(() => {});
+    } else if (target.startsWith('~/')) {
+      const resolved = expand(target);
+      const v = checkOpen(resolved, HOME);
+      if (v.level === SAFE) openUrl(resolved);
+      else console.error('[hud open blocked]', v.reason);
+    }
+  } else if (type === 'media' && typeof action.action === 'string' && Object.hasOwn(MEDIA_VK, action.action)) {
+    winSapi.sendMediaKey(MEDIA_VK[action.action], action.action.startsWith('volume_') && action.action !== 'volume_mute' ? 3 : 1);
+  } else if (type === 'voice_toggle') {
+    onCli('talk').catch(() => {});
+  } else if (type === 'open_panel') {
+    send({ type: 'panel_show' });
+  } else if (type === 'prompt' && typeof action.text === 'string' && action.text.trim()) {
+    onSpoken(action.text.trim(), null, { byVoice: false });
+  } else if (type === 'lock_pc' && process.platform === 'win32') {
+    execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true }, () => {});
+  }
+}
 
 // ---------- tools ----------
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply.
@@ -1949,12 +2031,15 @@ async function setReplies(mode) {
 // A line from the app itself (not the model), shown and spoken.
 function speakLine(text, mood = 'happy') {
   say(text, mood);
+  sendHud({ kind: 'voice_status', mode: 'speaking', transcript: text });
   const v = config.replies === 'voice' ? speech.start() : null;
   if (v && onboarding) guideVoices.add(v.id); // heard in the setup guide, where it was switched on
   if (v) { v.say(text); v.end(); }
   else if (process.platform === 'win32' && config.freeWindowsVoice !== false) {
     holdWake(true);
-    winSapi.speak(text, { onDone: () => { if (!busy) holdWake(false); } });
+    winSapi.speak(text, { onDone: () => { if (!busy) holdWake(false); sendHud({ kind: 'voice_status', mode: 'standby' }); } });
+  } else {
+    setTimeout(() => { if (!busy && !voiceBusy) sendHud({ kind: 'voice_status', mode: 'standby' }); }, 1800);
   }
 }
 
@@ -2351,6 +2436,7 @@ function menu() {
     { id: 'status', label: status, enabled: false },
     { sep: true },
     { id: 'panel', label: 'Open Panel…' },
+    { id: 'workplace', label: hudOpen ? 'Close Workplace HUD' : 'Open Workplace HUD' },
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
@@ -2511,7 +2597,11 @@ let wakeState = 'off';
 const micPick = () => send({ type: 'voice_mic', id: config.mic ?? '' });
 function onVoice(m) {
   if (m.type === 'voice_wake_state') { wakeState = String(m.state || 'off'); panel(); return; }
-  if (m.type === 'voice_state') { voiceBusy = m.state === 'listening' || m.state === 'processing'; stir(); }
+  if (m.type === 'voice_state') {
+    voiceBusy = m.state === 'listening' || m.state === 'processing';
+    stir();
+    sendHud({ kind: 'voice_status', mode: m.state === 'listening' ? 'listening' : m.state === 'processing' ? 'processing' : busy ? 'processing' : 'standby' });
+  }
   // Live conversation: a take the wake word started begins one (when it's switched on); a listen after a reply that
   // ends with no words ends it (they went quiet, or pressed Esc).
   if (m.type === 'voice_state' && m.state === 'listening' && m.mode === 'wake') startLive('wake');
@@ -2524,6 +2614,7 @@ function onVoice(m) {
     live.heard = true; live.waiting = false;
     if (!live.on && wantsLive(m.text)) startLive('asked');
     else if (live.on && saysGoodbye(m.text)) live.ending = true;
+    sendHud({ kind: 'voice_status', mode: 'processing', transcript: m.text.trim() });
     onSpoken(m.text.trim(), m.area);
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
@@ -2539,6 +2630,7 @@ function onVoice(m) {
     if (m.code === 'nothing_heard' && live.on) { endLive('quiet'); return; } // the conversation just ran out: no telling-off
     if (m.code === 'model_missing') startVoiceDownload();
     else if (m.code === 'permission' && !MAC) {
+      sendHud({ kind: 'voice_status', mode: 'mic_denied' });
       say('Windows is blocking the microphone. In the Privacy settings I just opened, turn on microphone access and "Let desktop apps access your microphone".', 'concerned');
       openUrl('ms-settings:privacy-microphone');
     } else if (m.code === 'permission') {
@@ -2618,6 +2710,7 @@ async function onMenu(id, via) {
     say('Fresh start. What are we doing?', 'happy');
   } else if (id.startsWith('forget:')) { await forgetFact(id.slice(7)); menu(); }
   else if (id === 'panel') send({ type: 'panel_show' });
+  else if (id === 'workplace') send({ type: hudOpen ? 'workplace_close' : 'workplace_open', monitor: Number.isInteger(config.workplaceMonitor) ? config.workplaceMonitor : null });
   else if (id === 'quit') send({ type: 'quit' });
   // The panel asks first in its own words, so this one doesn't ask again.
   else if (id === 'forgetall:yes') { const n = await clearFacts(); menu(); panelNote(`Forgot ${n} thing${n === 1 ? '' : 's'}.`); }
@@ -2874,26 +2967,41 @@ async function areaSnap() {
 }
 let snapping = false;
 // Words said while ⌃⌥ was held, maybe with an area marked by drawing on the screen at the same time.
-async function onSpoken(text, area) {
+async function onSpoken(text, area, { byVoice = true } = {}) {
   if (!area?.file && !snap) {
     const fast = matchFastCommand(text);
     if (fast) {
       logLine('fast_cmd', { kind: fast.kind, text });
       if (fast.kind === 'open') openUrl(fast.target);
       else if (fast.kind === 'media') winSapi.sendMediaKey(MEDIA_VK[fast.action], fast.repeat);
+      else if (fast.kind === 'workplace') {
+        if (fast.action === 'open') {
+          const mon = fast.monitor ?? (Number.isInteger(config.workplaceMonitor) ? config.workplaceMonitor : null);
+          send({ type: 'workplace_open', monitor: mon });
+        } else if (fast.action === 'move') {
+          config.workplaceMonitor = fast.monitor;
+          saveConfig();
+          send({ type: 'workplace_open', monitor: fast.monitor });
+        } else if (fast.action === 'close') {
+          send({ type: 'workplace_close' });
+        } else if (fast.action === 'toggle_center') {
+          hudCenterMode = hudCenterMode === 'bust' ? 'core' : 'bust';
+          sendHud({ kind: 'center_mode', mode: hudCenterMode });
+        }
+      }
       speakLine(fast.reply, 'happy');
       return;
     }
   }
-  if (!area?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+  if (!area?.file) return enqueue(text, { interrupt: true, image: takeSnap(), byVoice });
   try {
     await fitImage(area.file);
     const image = await imageBlock(area.file, 'image/png');
     takeSnap(); // the drawing replaces an older ⌃⌥A snap
-    enqueue(text, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice: true });
+    enqueue(text, { interrupt: true, image, note: describeMarks(area.strokes, area.rect), byVoice });
   } catch {
     fs.unlink(area.file).catch(() => {});
-    enqueue(text, { interrupt: true, image: takeSnap(), byVoice: true });
+    enqueue(text, { interrupt: true, image: takeSnap(), byVoice });
   }
 }
 // A pending snap goes with the next spoken question, if it comes within two minutes.
@@ -3101,7 +3209,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     send({ type: 'listen', wait: live.on ? LIVE_WAIT : autoListenOn() ? listenSecs() : 8 });
   }
   else if (m.type === 'feedback') { if (m.good === true) onFeedback('good', '', 'button'); else wrongButton().catch((e) => console.error('feedback', e)); }
-  else if (m.type === 'reply_said') { live.last = Date.now(); if (!busy) { holdWake(false); saidPending = false; clearTimeout(saidCap); stir(); } }
+  else if (m.type === 'reply_said') { live.last = Date.now(); if (!busy) { holdWake(false); saidPending = false; clearTimeout(saidCap); stir(); sendHud({ kind: 'voice_status', mode: 'standby' }); } }
   else if (m.type === 'listen_cancel') { autoTurn = null; endLive('esc'); send({ type: 'listen_cancel' }); } // Esc while the mic is on
   // A link clicked on the research card: web and mail links only.
   else if (m.type === 'open_link') openLink(String(m.url ?? '')).catch((e) => console.error('open_link', e));
@@ -3140,8 +3248,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'agent_open') agents.openFile(String(m.id), String(m.path ?? '')).catch((e) => console.error('agent open', e));
   else if (m.type === 'agent_folder') agents.openFolder(String(m.id), { files: m.files === true }).catch((e) => console.error('agent folder', e));
   else if (m.type === 'agent_dismiss') agents.dismiss(String(m.id));
+  // Pradip JARVIS Workplace HUD window lifecycle and user actions.
+  else if (m.type === 'hud_state') setHudState(m.open === true, m.monitor);
+  else if (m.type === 'hud_action') handleHudAction(m.action).catch((e) => console.error('hud_action', e));
 }).on('close', () => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
+  if (hudTimer) { clearInterval(hudTimer); hudTimer = null; }
   if (busy) syncSession();
   agents.stopAll();
   mcp.dispose();

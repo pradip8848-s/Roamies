@@ -25,6 +25,25 @@ const volCmd = matchFastCommand('Volume up');
 assert.equal(volCmd.kind, 'media');
 assert.equal(MEDIA_VK[volCmd.action], 0xAF);
 
+const wp1 = matchFastCommand('Jarvis, setup my workplace');
+assert.equal(wp1.kind, 'workplace');
+assert.equal(wp1.action, 'open');
+assert.equal(wp1.monitor, null);
+
+const wp2 = matchFastCommand('Setup my workplace on monitor 3');
+assert.equal(wp2.kind, 'workplace');
+assert.equal(wp2.action, 'open');
+assert.equal(wp2.monitor, 2);
+
+const wp3 = matchFastCommand('Move workplace to monitor 2');
+assert.equal(wp3.kind, 'workplace');
+assert.equal(wp3.action, 'move');
+assert.equal(wp3.monitor, 1);
+
+const wp4 = matchFastCommand('Close workplace HUD');
+assert.equal(wp4.kind, 'workplace');
+assert.equal(wp4.action, 'close');
+
 // Complex questions must NOT be intercepted by fast-path
 assert.equal(matchFastCommand('Open my ICT301 proposal and tell me what is missing'), null);
 assert.equal(matchFastCommand('Did KOI send me anything important?'), null);

@@ -510,6 +510,7 @@
   addEventListener('resize', () => { if (pinAsk) requestAnimationFrame(() => pinAt(pinAsk)); });
 
   window.__roamieMoved = () => {
+    Roamie.jarvisHolo?.clearTrail?.();
     dropAutoListen();
     const a = getAgent();
     if (ask) finishAsk(null);
@@ -519,6 +520,14 @@
     if (held) return;
     held = { q: [], t: setTimeout(flush, 150) };
     addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(flush)), { once: true });
+  };
+
+  // Seamless 3-monitor cursor handoff: keeps JARVIS visible and active as the pointer moves across screens.
+  window.__roamieScreenFollow = (x, y) => {
+    Roamie.jarvisHolo?.clearTrail?.();
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      window.__roamiePtr?.(x, y, performance.now());
+    }
   };
 
   // Pin the Roamie: a corner (top-right, bottom-left, ...) or screen px, kept clear of the work area edges.

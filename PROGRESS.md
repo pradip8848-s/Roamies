@@ -3,7 +3,7 @@
 > Updated continuously after every milestone so any developer or coding agent can resume immediately.
 
 ## Current Status Summary
-- **Active Phase:** Phase 1 — Repository Audit, Baseline Build & Hands-Free Wake-Word Reliability
+- **Active Phase:** Phase 7 — Iron Man Stark HUD, High-DPI Holographic Optics & Seamless 3-Monitor Companion
 - **Active Branch:** `jarvis/dev` (base: `main` @ `a8f7211`, Roamies `v0.1.54`)
 - **Last Updated:** 2026-12-01 (UTC)
 
@@ -33,16 +33,20 @@
 - [x] **Phase 3 & 4 (Connectors & Academic Docs):** Implemented OAuth 2.0 PKCE + prompt-injection untrusted-content isolation + Gmail / Microsoft Outlook (Graph) / Google Drive / Moodle Web Services clients (`sidecar/jarvis_connectors.mjs`), plus zero-dependency KOI-formatted `DOCX`, `PDF`, `XLSX`, `PPTX` generator with Harvard referencing (`sidecar/jarvis_docs.mjs`).
 - [x] **Phase 6 (AUD Personal Finance):** Implemented SQLite AUD personal finance & household expense-splitting module (`sidecar/jarvis_finance.mjs` — integer cents, repayment balances, bills, savings goals, zero autonomous transfers).
 - [x] Wired all JARVIS tools into the live agent (`sidecar/jarvis_tools.mjs` → `tools.mjs` & `sidekick.mjs`), set fresh-install defaults to `look: 'jarvis'`, `wakeWord: true`, `liveVoice: true`, `autoListen: true`, and created `.env.example`.
-- [x] Verified full sidecar test suite (`npm test`: **exit 0**, all existing + 4 new JARVIS test suites passed) and production sidecar bundle (`npm run build`: **exit 0**).
+- [x] Added free offline Windows SAPI voice (`sidecar/jarvis_sapi.mjs`), sub-second fast-path voice commands (`sidecar/jarvis_fastpath.mjs`), and OTP/key/card redaction.
+- [x] **Phase 7 (Iron Man Stark HUD & 3-Monitor Holographic Overlay):**
+  - Built High-DPI anti-aliased Iron Man holographic optical renderer (`showcase/roamies/jarvis-holo.js`) replacing chunky 4px pixel rendering for `look === 'jarvis'` (3D geodesic neural sphere, 48-ray voice equalizer, Arc-Reactor core, cursor-pet targeting reticle with trail-aware bounds).
+  - Built Fixed-Monitor Full-Screen Workplace Command Center HUD (`showcase/hud/workplace.html`, `workplace.css`, `workplace.js`) triggered by `"Jarvis, setup my workplace"` (or `"on monitor 1/2/3"` / tray menu), with toggleable Iron Man Armor Bust / 3D Neural Core, live Sydney clock & weather, real Windows telemetry (`sidecar/jarvis_telemetry.mjs`), quick launchers, KOI/AUD Finance/Memory hub, media controls, and confirmation-gated Lock.
+  - Upgraded Rust Tauri shell (`showcase/tauri/src-tauri/src/main.rs`) with real-time 3-monitor cursor-pet roaming (`should_follow_screen`, `follow_sidekick_smooth`), `jarvis-workplace-hud` window lifecycle (`open_workplace_hud`, `close_workplace_hud`, `to_workplace_hud`, `hud_action`), and bundled `../hud` in `showcase/tauri/build.sh`.
+- [x] Verified full automated test suites:
+  - Sidecar (`npm test` + `npm run build`): **exit 0** (all Roamies tests + `jarvis_telemetry`, `jarvis_fastpath`, `jarvis_holo`, `jarvis_memory`, `jarvis_finance`, `jarvis_docs`, `jarvis_connectors`).
+  - Tauri shell (`cargo test --bin roamies`): **30 passed, 0 failed** (including `workplace_hud_picks_external_monitor_by_default_and_clamps_requests` and `sidekick_follows_cursor_across_monitors_when_safe`).
+  - Voice & Hands Rust helpers: `voice-win` **32 passed, 0 failed**; `hands-win` **1 passed, 0 failed**.
 
-### Blocked (Requires User Action / Windows Environment)
-- **Windows 11 `.exe` (NSIS) installer build:** This development VM runs Linux (Ubuntu 24.04). Compiling the Windows installer (`x86_64-pc-windows-msvc` + NSIS) requires pushing `jarvis/dev` to Pradip's GitHub fork to run `.github/workflows/release.yml` on `windows-latest`, OR running `cd showcase/tauri && ./build.sh` on Windows 11 with Rust + Node 22 + MSVC Build Tools.
-- **Live OAuth sign-in (Gmail / Outlook / Google Drive / Moodle):** Requires Pradip's own Google/Microsoft OAuth 2.0 Client IDs in `.env` and interactive browser sign-in on Windows 11 (never hardcoded or bypassed).
-
-### Pending (Optional Polish & Windows Verification)
-1. Push `jarvis/dev` to Pradip's GitHub fork and run the `windows-latest` GitHub Actions workflow to produce the Windows 11 NSIS installer.
-2. Add interactive OAuth loopback login UI + dedicated Memory / Finance / Accounts dashboard tabs in `showcase/panel/panel.js` (Phase 7 UI polish).
-3. Test live WASAPI microphone + wake word + hands-win automation on Pradip's Windows 11 PC.
+### Pending (Windows 11 Verification)
+1. Apply the exported patch on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`) and run `Build Pradip JARVIS (Windows 11 Installer)` in GitHub Actions to produce the updated `.exe`.
+2. Verify live 3-monitor cursor-pet roaming + fixed-monitor full-screen `"Jarvis, setup my workplace"` HUD + live Windows hardware sensors on Pradip's 3-display Windows 11 setup.
+3. Configure live OAuth 2.0 Client IDs in `.env` when ready to connect Gmail / Outlook / Google Drive / Moodle.
 
 ---
 

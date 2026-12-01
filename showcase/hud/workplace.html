@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pradip JARVIS — Workplace Command Center</title>
+  <link rel="stylesheet" href="workplace.css">
+</head>
+<body>
+  <div class="hud-shell">
+    <!-- Top Tactical Command Rail -->
+    <header class="hud-top">
+      <div class="brand-cluster">
+        <div class="emblem">PJ</div>
+        <div class="brand-meta">
+          <div class="brand-title">PRADIP // J.A.R.V.I.S. OS</div>
+          <div class="brand-sub" id="profile-sub">SYDNEY AU • KOI BIT • WORKPLACE ACTIVE</div>
+        </div>
+      </div>
+
+      <div class="command-bar">
+        <div class="command-status-row">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-label">J.A.R.V.I.S. — LISTENING FOR "HEY JARVIS"</span>
+        </div>
+        <form class="command-form" id="command-form">
+          <input class="command-input" id="command-input" type="text" autocomplete="off"
+                 placeholder="Say &quot;Hey Jarvis&quot; or type a command here...">
+        </form>
+      </div>
+
+      <div class="top-controls">
+        <button class="hud-btn active" id="btn-center-mode" title="Toggle Iron Man Bust / Neural Arc Core">BUST / CORE</button>
+        <button class="hud-btn" data-mon="0" title="Pin HUD to Monitor 1">M1</button>
+        <button class="hud-btn" data-mon="1" title="Pin HUD to Monitor 2">M2</button>
+        <button class="hud-btn" data-mon="2" title="Pin HUD to Monitor 3">M3</button>
+        <button class="hud-btn amber" id="btn-lock" title="Lock Windows PC (confirmation required)">LOCK</button>
+        <button class="hud-btn danger" id="btn-exit" title="Close Workplace HUD">EXIT</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Iron Man HUD -->
+    <main class="hud-main">
+      <!-- Left Rail: Launchers, Network I/O, Voice Ring -->
+      <aside class="rail">
+        <section class="panel-box">
+          <div class="panel-head"><span>Tactical Launch</span><span class="tag">QUICK</span></div>
+          <div class="chevron-grid">
+            <button class="chevron-btn" data-open="msedge"><span>Edge</span><span class="k">WEB</span></button>
+            <button class="chevron-btn" data-open="code"><span>VS Code</span><span class="k">DEV</span></button>
+            <button class="chevron-btn" data-open="https://moodle.koi.edu.au"><span>Moodle</span><span class="k">KOI</span></button>
+            <button class="chevron-btn" data-open="https://mail.google.com"><span>Gmail</span><span class="k">MAIL</span></button>
+            <button class="chevron-btn" data-open="https://outlook.office.com/mail/"><span>Outlook</span><span class="k">UNI</span></button>
+            <button class="chevron-btn" data-open="https://drive.google.com"><span>Drive</span><span class="k">DOCS</span></button>
+            <button class="chevron-btn" data-open="winword"><span>Word</span><span class="k">DOCX</span></button>
+            <button class="chevron-btn" data-open="excel"><span>Excel</span><span class="k">XLSX</span></button>
+          </div>
+        </section>
+
+        <section class="panel-box">
+          <div class="panel-head"><span>Network Telemetry</span><span class="tag" id="net-ip">LOCAL</span></div>
+          <div class="net-stats">
+            <div class="net-stat"><span>DOWNLOAD</span><strong id="net-down">0.0 KB/s</strong></div>
+            <div class="net-stat up"><span>UPLOAD</span><strong id="net-up">0.0 KB/s</strong></div>
+          </div>
+          <canvas id="net-canvas" width="254" height="54"></canvas>
+        </section>
+
+        <section class="panel-box voice-box" id="voice-trigger" title="Click to trigger hands-free listen">
+          <canvas id="voice-ring-canvas" width="168" height="168"></canvas>
+          <div class="voice-caption" id="voice-caption">WAKE WORD ARMED</div>
+        </section>
+      </aside>
+
+      <!-- Centerpiece: High-DPI Holographic Iron Man Bust / Neural Core + Sydney Clock -->
+      <section class="center-stage">
+        <canvas id="center-canvas"></canvas>
+        <div class="center-footer">
+          <div class="power-line" id="power-line">System power at <strong>100%</strong> • AC Power Connected • Uptime <strong id="uptime-val">--</strong></div>
+          <div class="clock-row">
+            <div class="clock-big" id="clock-time">00:00:00</div>
+            <div class="clock-ampm" id="clock-ampm">AEST</div>
+          </div>
+          <div class="week-strip" id="week-strip"></div>
+        </div>
+      </section>
+
+      <!-- Right Rail: Sydney Weather, Hardware Telemetry, Radial Utilities -->
+      <aside class="rail">
+        <section class="panel-box">
+          <div class="panel-head"><span>Sydney Weather</span><span class="tag">AU/SYD</span></div>
+          <div class="weather-date-grid">
+            <div>
+              <div class="weather-now">
+                <span class="weather-temp" id="w-temp">--°C</span>
+                <span class="weather-cond" id="w-cond">Syncing...</span>
+              </div>
+              <div class="weather-meta">
+                <span id="w-hum">Hum --%</span>
+                <span id="w-wind">Wind -- km/h</span>
+              </div>
+              <div class="weather-days" id="w-days"></div>
+            </div>
+            <div class="date-badge">
+              <div class="date-daynum" id="date-num">--</div>
+              <div class="date-month" id="date-mon">---</div>
+              <div class="date-weekday" id="date-day">---</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel-box">
+          <div class="panel-head"><span>System Diagnostics</span><span class="tag" id="sys-temp">TEMP --°C</span></div>
+          <div class="gauge-grid">
+            <div class="gauge-card">
+              <svg class="gauge-svg" viewBox="0 0 80 80">
+                <circle cx="40" cy="40" r="31" fill="none" stroke="rgba(0,229,255,0.14)" stroke-width="6"/>
+                <circle id="arc-cpu" cx="40" cy="40" r="31" fill="none" stroke="#00e5ff" stroke-width="6"
+                        stroke-dasharray="194.8" stroke-dashoffset="194.8" stroke-linecap="round" transform="rotate(-90 40 40)"/>
+                <text id="val-cpu" x="40" y="44" text-anchor="middle" fill="#ffffff" font-family="Martian Mono,monospace" font-size="14" font-weight="700">--%</text>
+              </svg>
+              <div class="gauge-label">CPU</div>
+              <div class="gauge-sub" id="sub-cpu">-- cores</div>
+            </div>
+            <div class="gauge-card">
+              <svg class="gauge-svg" viewBox="0 0 80 80">
+                <circle cx="40" cy="40" r="31" fill="none" stroke="rgba(255,152,0,0.16)" stroke-width="6"/>
+                <circle id="arc-gpu" cx="40" cy="40" r="31" fill="none" stroke="#ff9800" stroke-width="6"
+                        stroke-dasharray="194.8" stroke-dashoffset="194.8" stroke-linecap="round" transform="rotate(-90 40 40)"/>
+                <text id="val-gpu" x="40" y="44" text-anchor="middle" fill="#ffffff" font-family="Martian Mono,monospace" font-size="14" font-weight="700">N/A</text>
+              </svg>
+              <div class="gauge-label">GPU</div>
+              <div class="gauge-sub" id="sub-gpu">--°C</div>
+            </div>
+            <div class="gauge-card">
+              <svg class="gauge-svg" viewBox="0 0 80 80">
+                <circle cx="40" cy="40" r="31" fill="none" stroke="rgba(0,229,255,0.14)" stroke-width="6"/>
+                <circle id="arc-ram" cx="40" cy="40" r="31" fill="none" stroke="#38bdf8" stroke-width="6"
+                        stroke-dasharray="194.8" stroke-dashoffset="194.8" stroke-linecap="round" transform="rotate(-90 40 40)"/>
+                <text id="val-ram" x="40" y="44" text-anchor="middle" fill="#ffffff" font-family="Martian Mono,monospace" font-size="14" font-weight="700">--%</text>
+              </svg>
+              <div class="gauge-label">RAM</div>
+              <div class="gauge-sub" id="sub-ram">-- / -- GB</div>
+            </div>
+          </div>
+          <div class="disk-list" id="disk-list"></div>
+        </section>
+
+        <section class="panel-box utility-box">
+          <div class="panel-head"><span>Utilities & Personal Hub</span><span class="tag" id="drawer-tag">KOI UNI</span></div>
+          <div class="radial-grid">
+            <button class="radial-btn active" data-tab="koi">KOI UNI</button>
+            <button class="radial-btn" data-tab="finance">AUD FIN</button>
+            <button class="radial-btn" data-tab="memory">MEMORY</button>
+            <button class="radial-btn" data-open="~/Documents">DOCS</button>
+            <button class="radial-btn" data-open="~/Downloads">DOWNLOADS</button>
+            <button class="radial-btn" data-cmd="open_panel">SETTINGS</button>
+          </div>
+          <div class="drawer-content" id="drawer-content">
+            Loading Pradip's KOI subjects & personal context...
+          </div>
+          <div class="media-row">
+            <button class="hud-btn" data-media="media_prev" title="Previous Track">PREV</button>
+            <button class="hud-btn" data-media="media_play_pause" title="Play / Pause">PLAY</button>
+            <button class="hud-btn" data-media="media_next" title="Next Track">NEXT</button>
+            <button class="hud-btn" data-media="volume_down" title="Volume Down">VOL-</button>
+            <button class="hud-btn" data-media="volume_up" title="Volume Up">VOL+</button>
+            <button class="hud-btn amber" data-media="volume_mute" title="Mute / Unmute">MUTE</button>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Bottom Status Ticker -->
+    <footer class="hud-bottom">
+      <div id="ticker-left"><strong>KOI BIT:</strong> ICT201 • ICT274 • ICT301 (AI Governance Australia) • ICT303</div>
+      <div id="ticker-right"><span class="amber">3-MONITOR COMPANION:</span> ACTIVE ACROSS ALL DISPLAYS</div>
+    </footer>
+  </div>
+
+  <!-- Explicit Confirmation Modal for Sensitive System Actions -->
+  <div class="modal-backdrop" id="confirm-modal">
+    <div class="modal-card">
+      <h3 class="modal-title" id="modal-title">CONFIRM ACTION</h3>
+      <p class="modal-body" id="modal-body">Are you sure?</p>
+      <div class="modal-actions">
+        <button class="hud-btn" id="modal-cancel">CANCEL</button>
+        <button class="hud-btn amber" id="modal-confirm">CONFIRM</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="workplace.js"></script>
+</body>
+</html>
