@@ -1,4 +1,4 @@
-name: Build Pradip JARVIS (Windows 11 Installer)
+﻿name: Build Pradip JARVIS (Windows 11 Installer)
 
 on:
   workflow_dispatch:
@@ -44,14 +44,12 @@ jobs:
       - name: Build Windows 11 NSIS installer
         env:
           TAURI_BUNDLES: nsis
-        run: |
-          node -e "const fs=require('fs'),p='src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8')); c.bundle.createUpdaterArtifacts=false; fs.writeFileSync(p,JSON.stringify(c,null,2));"
-          ./build.sh release --target x86_64-pc-windows-msvc
+        run: ./build.sh release --target x86_64-pc-windows-msvc --no-sign
 
       - name: Upload Windows 11 Installer (.exe)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Pradip-JARVIS-Windows-11-Installer
           path: showcase/tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
-
