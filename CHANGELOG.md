@@ -10,6 +10,9 @@ All notable changes to the JARVIS personal AI assistant fork of [Roamies](https:
 - Configurable microphone sensitivity (`sensitivity`) and listening timeouts (`timeouts`) in `voice-win`, forwarded from `sidecar/sidekick.mjs` through `src-tauri/src/main.rs`.
 - Explicit `wake_state` telemetry (`listening`, `paused`, `off`, `mic_denied`, `backoff`) emitted by `voice-win` and forwarded to overlays and sidecar via `src-tauri/src/voice.rs`.
 - `"ok"` / `"okay"` greetings in `voice-win/src/wake.rs` (e.g., `"Okay Jarvis"`).
+- Free 100% offline Windows SAPI voice synthesis (`sidecar/jarvis_sapi.mjs`) so JARVIS speaks replies for \$0 without requiring a paid Fish Audio or Gemini TTS key.
+- Sub-second local fast-path commands (`sidecar/jarvis_fastpath.mjs`) for Sydney time/date, quick app/URL opens (Edge, Word, Excel, PowerPoint, Moodle, Gmail, Outlook, Drive), and Windows volume/media controls (~0.1s, offline, \$0 LLM cost).
+- Sensitive output redactor (`redactSensitiveOutput`) scrubbing API keys, JWTs, OTP verification codes, and 16-digit card numbers from tool logs.
 
 ### Fixed (Phase 1)
 - Re-sync `voiceConfig()`, `micPick()`, and `wake_hold` on `voice_ready` in `sidecar/sidekick.mjs` so `roamies-voice` restarts never silently disable wake-word listening.

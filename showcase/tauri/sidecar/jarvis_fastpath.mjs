@@ -1,0 +1,123 @@
+// JARVIS Sub-Second Local Fast-Path (~0.1s, $0, works offline) + Sensitive Output Redaction.
+// Handles instant time/date (Australia/Sydney), app/web launches, and Windows media/volume controls
+// without spending LLM latency or tokens, and scrubs secrets/OTPs/cards before cloud LLM calls.
+
+const SYDNEY_TZ = 'Australia/Sydney';
+
+const QUICK_OPENS = {
+  edge: { target: 'msedge', label: 'Microsoft Edge' },
+  'microsoft edge': { target: 'msedge', label: 'Microsoft Edge' },
+  word: { target: 'winword', label: 'Microsoft Word' },
+  'microsoft word': { target: 'winword', label: 'Microsoft Word' },
+  excel: { target: 'excel', label: 'Microsoft Excel' },
+  'microsoft excel': { target: 'excel', label: 'Microsoft Excel' },
+  powerpoint: { target: 'powerpnt', label: 'Microsoft PowerPoint' },
+  'microsoft powerpoint': { target: 'powerpnt', label: 'Microsoft PowerPoint' },
+  notepad: { target: 'notepad', label: 'Notepad' },
+  calculator: { target: 'calc', label: 'Calculator' },
+  calc: { target: 'calc', label: 'Calculator' },
+  moodle: { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
+  'koi moodle': { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
+  gmail: { target: 'https://mail.google.com', label: 'Gmail' },
+  outlook: { target: 'https://outlook.office.com/mail/', label: 'Microsoft Outlook' },
+  'google drive': { target: 'https://drive.google.com', label: 'Google Drive' },
+  drive: { target: 'https://drive.google.com', label: 'Google Drive' },
+  'google calendar': { target: 'https://calendar.google.com', label: 'Google Calendar' },
+};
+
+// Windows virtual-key codes for media/volume control (no external deps).
+export const MEDIA_VK = {
+  volume_up: 0xAF,
+  volume_down: 0xAE,
+  volume_mute: 0xAD,
+  media_play_pause: 0xB3,
+  media_next: 0xB0,
+  media_prev: 0xB1,
+};
+
+const clean = (t) => String(t ?? '')
+  .toLowerCase()
+  .replace(/[’']/g, "'")
+  .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+export function formatSydneyTime(now = new Date()) {
+  return new Intl.DateTimeFormat('en-AU', {
+    timeZone: SYDNEY_TZ,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(now);
+}
+
+export function formatSydneyDate(now = new Date()) {
+  return new Intl.DateTimeFormat('en-AU', {
+    timeZone: SYDNEY_TZ,
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(now);
+}
+
+/**
+ * Matches obvious sub-second local voice commands.
+ * Returns null for anything complex so the full AI agent handles it normally.
+ */
+export function matchFastCommand(rawText, now = new Date()) {
+  const t = clean(rawText).replace(/^(?:please\s+|can you\s+|could you\s+|jarvis\s+)+/, '').trim();
+  if (!t || t.length > 80) return null;
+
+  if (/^(?:what(?:'s| is) the time|what time is it|current time|tell me the time)(?: in sydney| now)?$/.test(t)) {
+    return { kind: 'reply', reply: `It's ${formatSydneyTime(now)} in Sydney.` };
+  }
+  if (/^(?:what(?:'s| is) (?:the |today'?s )?date|what day is (?:it|today)|today'?s date)$/.test(t)) {
+    return { kind: 'reply', reply: `Today is ${formatSydneyDate(now)}.` };
+  }
+
+  const openMatch = /^(?:open|launch|start)\s+(.+)$/.exec(t);
+  if (openMatch) {
+    const key = openMatch[1].replace(/^the\s+/, '').trim();
+    const item = QUICK_OPENS[key];
+    if (item) return { kind: 'open', target: item.target, label: item.label, reply: `Opening ${item.label}.` };
+  }
+
+  if (/^(?:volume up|turn (?:the )?volume up|louder)$/.test(t)) {
+    return { kind: 'media', action: 'volume_up', repeat: 4, reply: 'Turning the volume up.' };
+  }
+  if (/^(?:volume down|turn (?:the )?volume down|quieter|softer)$/.test(t)) {
+    return { kind: 'media', action: 'volume_down', repeat: 4, reply: 'Turning the volume down.' };
+  }
+  if (/^(?:mute|unmute|mute (?:audio|sound|volume)|unmute (?:audio|sound|volume))$/.test(t)) {
+    return { kind: 'media', action: 'volume_mute', repeat: 1, reply: 'Toggled mute.' };
+  }
+  if (/^(?:pause|resume|play|pause music|play music|resume music)$/.test(t)) {
+    return { kind: 'media', action: 'media_play_pause', repeat: 1, reply: 'Done.' };
+  }
+  if (/^(?:next track|next song|skip track|skip song)$/.test(t)) {
+    return { kind: 'media', action: 'media_next', repeat: 1, reply: 'Next track.' };
+  }
+  if (/^(?:previous track|previous song|last song)$/.test(t)) {
+    return { kind: 'media', action: 'media_prev', repeat: 1, reply: 'Previous track.' };
+  }
+
+  return null;
+}
+
+/**
+ * Redacts API keys, bearer/JWT tokens, OTP verification codes, and 16-digit card numbers
+ * before tool results or text are sent to a cloud AI model.
+ */
+export function redactSensitiveOutput(text) {
+  let s = String(text ?? '');
+  // Provider keys & JWTs
+  s = s.replace(/\b(?:sk-[a-zA-Z0-9_-]{20,}|sk-ant-[a-zA-Z0-9_-]{20,}|sk-or-[a-zA-Z0-9_-]{20,}|nvapi-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_KEY]');
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]');
+  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+  // OTP / verification / security codes (4-8 digits next to OTP keywords)
+  s = s.replace(/(\b(?:otp|one[- ]time(?: pass)?code|verification code|security code|passcode|pin)\b[^\n\d]{0,20})\b\d{4,8}\b/gi, '$1[REDACTED_OTP]');
+  // 16-digit payment card numbers (spaced or dashed)
+  s = s.replace(/\b(?:\d{4}[ -]?){3}\d{4}\b/g, '[REDACTED_CARD]');
+  return s;
+}
