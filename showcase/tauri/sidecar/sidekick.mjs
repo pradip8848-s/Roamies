@@ -32,7 +32,7 @@ import { feedbackOf, foldInput, rateTarget, foldPrompt, lessonInput, lessonPromp
 import { briefNote } from './brief.mjs';
 import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions, startBlock } from './focus.mjs';
 import { saveCardImage } from './cardimage.mjs';
-import { cleanWakeName, wakeName } from './wakename.mjs';
+import { DEFAULT_WAKE_NAME, cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
 import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
@@ -1889,6 +1889,7 @@ function setLook(l) {
   else if (tts().id === 'gemini') speech.setVoice(geminiVoice());
   else speech.setLocalVoice(studioVoice());
   ui({ kind: 'look', look: l }); menu();
+  if (changed) voiceConfig();
   // Spoken only: the picker shows the words. Not over a reply, and a quick run of picks only says the last one.
   if (changed && VOICE_ON() && !busy) {
     speech.stop();
@@ -2420,7 +2421,10 @@ const SPEECH_LANGS = ['auto', 'en-US', 'ar-SA', 'he-IL', 'es-ES', 'fr-FR', 'de-D
 const speechLangId = () => (SPEECH_LANGS.includes(config.speechLang) ? config.speechLang : 'auto');
 let langInfo = null; // what the voice helper settled on for it: { id, engine, online }
 const voiceConfig = () => {
-  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: config.wakeName || '', lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
+  const wn = wakeName(config);
+  const sensitivity = typeof config.micSensitivity === 'number' ? Math.max(0, Math.min(1, config.micSensitivity)) : 0.5;
+  const pauseSecs = typeof config.pauseSecs === 'number' ? Math.max(0.6, Math.min(4, config.pauseSecs)) : 1.5;
+  send({ type: 'voice_config', enabled: VOICE_OK && config.voice && voiceReady(), mute: config.muteWhileTalking !== false, sound: !!config.sound, wake: WAKE_OK && !!config.wakeWord, wakeName: wn === DEFAULT_WAKE_NAME ? '' : wn, sensitivity, pauseSecs, listenSecs: listenSecs(), lang: MAC ? speechLangId() : 'auto', ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}) });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
   send({ type: 'pill', on: notchMode() === 'off' });
 };
@@ -2481,7 +2485,11 @@ function onVoice(m) {
     onSpoken(m.text.trim(), m.area);
   }
   else if (m.type === 'voice_state' && m.state === 'idle' && snap?.waitingVoice) snap.waitingVoice = false;
-  else if (m.type === 'voice_ready') micPick();
+  else if (m.type === 'voice_ready') {
+    voiceConfig();
+    micPick();
+    if (wakeHeld && WAKE_OK) send({ type: 'wake_hold', on: true });
+  }
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
   else if (m.type === 'voice_lang') { langInfo = { id: String(m.id ?? ''), engine: String(m.engine ?? ''), online: !!m.online }; logLine('speech_lang', langInfo); panel(); }
   else if (m.type === 'voice_error') {

@@ -3,7 +3,7 @@
 // count too ("Romies", "Roamie's", "Roomies"). The name can be the user's own ("Hey Jarvis"); the greeting stays, so
 // the name alone in a sentence never wakes it.
 
-const GREETINGS: [&str; 5] = ["hey", "hi", "hay", "heya", "hiya"];
+const GREETINGS: [&str; 7] = ["hey", "hi", "hay", "heya", "hiya", "ok", "okay"];
 const DEFAULT_NAMES: [&str; 2] = ["roamies", "roamie"];
 
 pub struct WakeWord {
@@ -245,10 +245,13 @@ mod tests {
             ("Hey Jarvis", Some("")),
             ("Hey Jarvis, open Safari.", Some("open Safari.")),
             ("hi jarvis what time is it", Some("what time is it")),
+            ("Okay Jarvis, check my email.", Some("check my email.")),
+            ("OK Jarvis", Some("")),
             ("Hey Jervis, open Notes", Some("open Notes")),
             ("Hey Jar vis, hello", Some("hello")),
             ("Hey Travis", None),
             ("Hey Service", None),
+            ("Okay there", None),
             ("Hey Roamies", None),
             ("Jarvis is great", None),
             ("I told him hey Jarvis", None),

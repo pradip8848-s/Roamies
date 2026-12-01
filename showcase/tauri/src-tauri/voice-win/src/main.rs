@@ -175,27 +175,44 @@ const WAKE_COOLDOWN: f64 = 2.0;
 /// and keep a hands-free take open (#64). It starts at the take's first reading, falls almost at once to a quieter
 /// level and rises slowly to a louder one: speech dips between words, so it barely moves the floor, while noise that
 /// stays up soon becomes it.
-#[derive(Default)]
 struct NoiseFloor {
     level: f64,
     at: Option<f64>,
+    /// 0.0 (less sensitive, noisy room) to 1.0 (more sensitive, quiet mic); 0.5 matches the original defaults.
+    sensitivity: f64,
+}
+
+impl Default for NoiseFloor {
+    fn default() -> Self {
+        NoiseFloor { level: 0.0, at: None, sensitivity: 0.5 }
+    }
 }
 
 impl NoiseFloor {
     const FALL: f64 = 0.05;
     const RISE: f64 = 4.0;
-    // A voice is at least this far above the floor (0.25 is 10 dB) and above the old fixed bar.
-    const ABOVE: f64 = 0.25;
-    const VOICE: f64 = 0.2;
+
+    fn set_sensitivity(&mut self, s: f64) {
+        self.sensitivity = s.clamp(0.0, 1.0);
+    }
+
+    fn above(&self) -> f64 {
+        0.35 - 0.20 * self.sensitivity
+    }
+
+    fn voice_min(&self) -> f64 {
+        0.28 - 0.16 * self.sensitivity
+    }
 
     /// Takes the next level reading; true when it's loud enough over the room to be someone talking.
     fn is_voice(&mut self, v: f64, now: f64) -> bool {
+        let vmin = self.voice_min();
         let Some(at) = self.at.replace(now) else {
             self.level = v;
-            return v > Self::VOICE;
+            return v > vmin;
         };
         let dt = (now - at).clamp(0.0, 1.0);
-        let voice = v > Self::VOICE.max(self.level + Self::ABOVE);
+        let voice = v > vmin.max(self.level + self.above());
         let tau = if v < self.level { Self::FALL } else { Self::RISE };
         self.level += (v - self.level) * (dt / tau).min(1.0);
         voice
@@ -214,6 +231,9 @@ struct Voice {
     listen_at: f64,
     /// How long a hands-free take waits for words before giving up (auto-listen's setting; 8 s otherwise).
     nothing_wait: f64,
+    /// Configurable default listening timeout (3..=15 s) and end-of-speech pause (0.6..=4.0 s).
+    default_nothing_wait: f64,
+    pause_ends: f64,
     heard_at: f64,
     voice_at: f64,
     floor: NoiseFloor,
@@ -247,6 +267,7 @@ struct Voice {
     // Wake word: on in settings; held off while Roamies answers and speaks; resting just after a take.
     wake_on: bool,
     wake_hold: bool,
+    wake_state: &'static str,
     wake: wake::WakeWord,
     wake_cooldown_until: f64,
     wake_retry_at: f64,
@@ -272,6 +293,8 @@ impl Voice {
             chord_at: 0.0,
             listen_at: 0.0,
             nothing_wait: 8.0,
+            default_nothing_wait: 8.0,
+            pause_ends: PAUSE_ENDS,
             heard_at: 0.0,
             voice_at: 0.0,
             floor: NoiseFloor::default(),
@@ -300,6 +323,7 @@ impl Voice {
             ink: ink::Ink::default(),
             wake_on: false,
             wake_hold: false,
+            wake_state: "off",
             wake: wake::WakeWord::default(),
             wake_cooldown_until: 0.0,
             wake_retry_at: 0.0,
@@ -419,13 +443,13 @@ impl Voice {
                 }
                 let quiet = now - self.heard_at.max(self.voice_at);
                 let stale = self.read_len.saturating_sub(self.heard_len) as f64 / RATE as f64;
-                if !self.best.is_empty() && quiet > PAUSE_ENDS {
+                if !self.best.is_empty() && quiet > self.pause_ends {
                     self.end("pause", now);
                     self.finish();
                 } else if !self.best.is_empty() && stale > STALE_ENDS {
                     self.end("no new words", now);
                     self.finish();
-                } else if self.best.is_empty() && !self.reading && now - self.listen_at > self.nothing_wait && now - self.voice_at > PAUSE_ENDS {
+                } else if self.best.is_empty() && !self.reading && now - self.listen_at > self.nothing_wait && now - self.voice_at > self.pause_ends {
                     self.end("nothing heard", now);
                     self.cancel();
                 } else if now - self.listen_at > MAX_SESSION {
@@ -443,7 +467,7 @@ impl Voice {
 
     fn arm(&mut self, now: f64) {
         self.phase = Phase::Armed;
-        self.nothing_wait = 8.0;
+        self.nothing_wait = self.default_nothing_wait;
         self.chord_at = now;
         self.best.clear();
         self.spoke = false;
@@ -698,6 +722,13 @@ impl Voice {
 
     // ---------- wake word ----------
 
+    fn emit_wake_state(&mut self, state: &'static str) {
+        if self.wake_state != state {
+            self.wake_state = state;
+            emit(json!({ "type": "wake_state", "state": state }));
+        }
+    }
+
     fn set_wake(&mut self, on: bool) {
         if on == self.wake_on {
             return;
@@ -710,6 +741,7 @@ impl Voice {
         log(&format!("wake word {}", if on { "on" } else { "off" }));
         if !on {
             self.stop_wake();
+            self.emit_wake_state("off");
         }
     }
 
@@ -720,6 +752,9 @@ impl Voice {
         self.wake_hold = on;
         if on {
             self.stop_wake();
+            if self.wake_on {
+                self.emit_wake_state("paused");
+            }
         }
     }
 
@@ -730,6 +765,7 @@ impl Voice {
         }
         if !keys::mic_allowed() {
             self.wake_retry_at = now + 5.0;
+            self.emit_wake_state("mic_denied");
             return false;
         }
         true
@@ -747,7 +783,10 @@ impl Voice {
         self.voice_at = now;
         self.heard_at = now;
         match self.open_audio() {
-            Ok(()) => log("wake: listening"),
+            Ok(()) => {
+                log("wake: listening");
+                self.emit_wake_state("listening");
+            }
             Err(e) => {
                 log(&format!("wake: couldn't open the mic: {} ({})", e.detail, e.reason));
                 self.stop_wake();
@@ -761,6 +800,7 @@ impl Voice {
         self.wake_drops = if now - self.wake_started_at < 20.0 { self.wake_drops + 1 } else { 1 };
         let wait = [5.0, 30.0, 120.0, 600.0][(self.wake_drops - 1).min(3)];
         self.wake_retry_at = now + wait;
+        self.emit_wake_state("backoff");
         if self.wake_drops > 1 {
             log(&format!("wake: stopped again soon after starting: next try in {wait} s"));
         }
@@ -794,8 +834,11 @@ impl Voice {
                 }
                 return;
             }
-            if self.utter_read && !self.wake_reading && quiet {
+            // Reset once quiet OR once the utterance window has elapsed after a non-matching read, so continuous
+            // background noise or prior speech cannot permanently lock out the wake phrase.
+            if self.utter_read && !self.wake_reading && (quiet || now - self.utter_at >= WAKE_LONGEST) {
                 self.utter = None;
+                self.utter_read = false;
             }
         }
         // Read and not the phrase (or nothing being said): the start of it is no longer needed.
@@ -833,7 +876,7 @@ impl Voice {
         self.woke = true;
         self.wake_words = wake::tokens(&text).len().saturating_sub(wake::tokens(&rest).len());
         self.phase = Phase::HandsFree;
-        self.nothing_wait = 8.0;
+        self.nothing_wait = self.default_nothing_wait;
         self.chord_at = now;
         self.take += 1;
         self.spoke = true;
@@ -870,6 +913,21 @@ impl Voice {
                 }
                 // Roamies is answering or speaking: don't listen for the phrase (it mustn't wake itself).
                 Some("wake_hold") => self.set_wake_hold(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("sensitivity") => {
+                    if let Some(val) = msg.get("value").and_then(Value::as_f64) {
+                        self.floor.set_sensitivity(val);
+                        log(&format!("mic sensitivity: {:.2}", self.floor.sensitivity));
+                    }
+                }
+                Some("timeouts") => {
+                    if let Some(pause) = msg.get("pause").and_then(Value::as_f64) {
+                        self.pause_ends = pause.clamp(0.6, 4.0);
+                    }
+                    if let Some(wait) = msg.get("wait").and_then(Value::as_f64) {
+                        self.default_nothing_wait = wait.clamp(3.0, 15.0);
+                    }
+                    log(&format!("timeouts: pause={:.1}s wait={:.1}s", self.pause_ends, self.default_nothing_wait));
+                }
                 Some("chord") => {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
@@ -1301,6 +1359,60 @@ mod tests {
         v.handle(Ev::AudioFailed(MicError::new("lost", "unplugged")));
         assert_eq!(v.phase, Phase::Idle, "the take ends");
         assert!(v.source.is_none(), "the microphone is off");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn continuous_noise_after_non_wake_read_does_not_lock_out_wake() {
+        let (mut v, jobs, wav) = voice();
+        v.handle(Ev::Cmd(json!({ "cmd": "wake_name", "word": "Jarvis" })));
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
+        assert_eq!(v.wake_state, "listening");
+        // First utterance is non-wake speech and does not have a 0.7s silent gap after it.
+        let job = heard_something(&mut v, &jobs);
+        v.handle(Ev::Text { take: job.take, text: "just talking in the room".into(), last: false, wake: true });
+        assert_eq!(v.phase, Phase::Wake);
+        // Voice stays active (no 0.7s silence), yet utter_at >= WAKE_LONGEST elapsed -> utter must reset!
+        v.voice_at = v.now();
+        v.tick();
+        assert!(v.utter.is_none(), "utter must reset after WAKE_LONGEST even without a silent gap");
+        // Now "Hey Jarvis" immediately starts a new wake read and wakes it.
+        let job2 = heard_something(&mut v, &jobs);
+        v.handle(Ev::Text { take: job2.take, text: "Hey Jarvis, check my email".into(), last: false, wake: true });
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert_eq!(v.best, "check my email");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn configurable_mic_sensitivity_changes_voice_threshold() {
+        let (mut v, _jobs, wav) = voice();
+        // At default sensitivity 0.5, a quiet 0.16 reading is below VOICE (0.20).
+        v.floor = NoiseFloor::default();
+        assert!(!v.floor.is_voice(0.16, 1.0));
+        // Raising sensitivity to 1.0 lowers voice_min to 0.12 so quiet mics trigger.
+        v.handle(Ev::Cmd(json!({ "cmd": "sensitivity", "value": 1.0 })));
+        v.floor.at = None;
+        assert!(v.floor.is_voice(0.16, 2.0));
+        // Lowering sensitivity to 0.0 raises voice_min to 0.28 for noisy rooms.
+        v.handle(Ev::Cmd(json!({ "cmd": "sensitivity", "value": 0.0 })));
+        v.floor.at = None;
+        assert!(!v.floor.is_voice(0.24, 3.0));
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn configurable_timeouts_control_hands_free_pause_and_wait() {
+        let (mut v, _jobs, wav) = voice();
+        v.handle(Ev::Cmd(json!({ "cmd": "timeouts", "pause": 2.5, "wait": 12.0 })));
+        assert_eq!(v.pause_ends, 2.5);
+        assert_eq!(v.default_nothing_wait, 12.0);
+        // Out-of-range values are clamped safely.
+        v.handle(Ev::Cmd(json!({ "cmd": "timeouts", "pause": 0.1, "wait": 99.0 })));
+        assert_eq!(v.pause_ends, 0.6);
+        assert_eq!(v.default_nothing_wait, 15.0);
         let _ = std::fs::remove_file(wav);
     }
 }

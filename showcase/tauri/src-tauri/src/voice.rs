@@ -316,6 +316,11 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             m["type"] = json!("voice_mics");
             to_sidecar(app, &m);
         }
+        // Wake-word status transitions (listening, paused, off, mic_denied, backoff) for clear UI status.
+        Some("wake_state") => {
+            to_overlays(app, &ui);
+            to_sidecar(app, &json!({ "type": "voice_wake_state", "state": msg.get("state") }));
+        }
         _ => {}
     }
 }

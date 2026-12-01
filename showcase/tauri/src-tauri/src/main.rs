@@ -2095,6 +2095,16 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 to_voice(app, &json!({ "cmd": "wake", "on": wake }));
                 let name = msg.get("wakeName").and_then(Value::as_str).unwrap_or("");
                 to_voice(app, &json!({ "cmd": "wake_name", "word": name }));
+                if let Some(sens) = msg.get("sensitivity").and_then(Value::as_f64) {
+                    to_voice(app, &json!({ "cmd": "sensitivity", "value": sens }));
+                }
+                if msg.get("pauseSecs").is_some() || msg.get("listenSecs").is_some() {
+                    to_voice(app, &json!({
+                        "cmd": "timeouts",
+                        "pause": msg.get("pauseSecs").and_then(Value::as_f64),
+                        "wait": msg.get("listenSecs").and_then(Value::as_f64),
+                    }));
+                }
                 // The language takes are recognised in ("auto": the Mac's own language list). macOS helper only.
                 let lang = msg.get("lang").and_then(Value::as_str).unwrap_or("auto");
                 to_voice(app, &json!({ "cmd": "lang", "id": lang }));

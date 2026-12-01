@@ -1,0 +1,15 @@
+# kind|text. pos: must wake (and send what follows). neg: must not wake.
+pos|Hey Jarvis.
+pos|Hey Jarvis, what time is it?
+pos|Hey Jarvis, check my email.
+pos|Hi Jarvis, open Microsoft Edge.
+pos|Hey Jarvis, what assignments are pending?
+pos|Hey, Jarvis. What's on today?
+pos|Okay. Hey Jarvis, did KOI send me anything important?
+neg|I watched a movie about Jarvis yesterday.
+neg|Hey Travis, how are you going?
+neg|Hey there, what's up?
+neg|Jarvis is a pretty cool name.
+neg|Hey guys, dinner is ready.
+neg|Can you check the service on Monday?
+neg|I told him hey Jarvis, but he did not hear me.
