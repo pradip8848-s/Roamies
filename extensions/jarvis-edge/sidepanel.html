@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pradip JARVIS — Edge Command Bridge</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Stark Header -->
+    <header class="top">
+      <div class="brand">
+        <div class="reactor" id="reactor-dot"></div>
+        <div>
+          <div class="title">J.A.R.V.I.S. // EDGE</div>
+          <div class="sub" id="status-sub">INITIALIZING LINK…</div>
+        </div>
+      </div>
+      <button class="kill-btn" id="btn-pause" title="Instantly pause/resume JARVIS browser control (or press Esc twice on any page)">
+        PAUSE
+      </button>
+    </header>
+
+    <!-- One-Time Pairing Card (auto-collapses once online, expandable anytime) -->
+    <section class="card" id="pair-card">
+      <div class="card-head">
+        <span>BRIDGE PAIRING</span>
+        <button class="link-btn" id="btn-toggle-pair">HIDE</button>
+      </div>
+      <p class="hint">
+        Right-click the <strong>JARVIS</strong> taskbar tray icon → <strong>Copy Edge Bridge Token</strong>, then paste below once:
+      </p>
+      <div class="pair-row">
+        <input id="inp-token" type="password" autocomplete="off" placeholder="Paste pairing token…">
+        <input id="inp-port" type="number" min="1024" max="65535" value="47321" title="Localhost bridge port">
+      </div>
+      <button class="primary-btn" id="btn-connect">CONNECT TO JARVIS</button>
+    </section>
+
+    <!-- Compact Connected Pill (shown when paired & online) -->
+    <div class="paired-bar hidden" id="paired-bar">
+      <span id="paired-info">127.0.0.1:47321 • PAIRED</span>
+      <button class="link-btn" id="btn-edit-pair">SETTINGS</button>
+    </div>
+
+    <!-- Active Tab & Site Shield -->
+    <section class="card">
+      <div class="card-head">
+        <span>ACTIVE TAB &amp; SHIELD</span>
+        <span class="tag" id="tab-count-tag">0 TABS</span>
+      </div>
+      <div class="tab-title" id="active-tab-title">No active tab</div>
+      <div class="tab-host" id="active-tab-host">—</div>
+      <div class="shield-row" id="shield-row">
+        <button class="seg active" data-rule="full">FULL CONTROL</button>
+        <button class="seg" data-rule="readonly">READ ONLY</button>
+        <button class="seg danger" data-rule="block">BLOCK SITE</button>
+      </div>
+      <div class="firewall-note">
+        <span class="lock-dot"></span> Password, OTP &amp; card fields are <strong>hard-blocked</strong> everywhere.
+      </div>
+    </section>
+
+    <!-- Talk / Command JARVIS Directly from Edge -->
+    <section class="card">
+      <div class="card-head">
+        <span>DIRECT COMMAND</span>
+        <span class="tag">LIVE</span>
+      </div>
+      <form class="cmd-form" id="cmd-form">
+        <input id="cmd-input" type="text" autocomplete="off" placeholder="Ask JARVIS to read, click, fill, or organize tabs…">
+        <button class="send-btn" type="submit">SEND</button>
+      </form>
+      <div class="chips">
+        <button class="chip" data-quick="summarize">Summarize Page</button>
+        <button class="chip" data-quick="group_tabs">Auto-Group Tabs</button>
+        <button class="chip" data-quick="find_audio">Find Audio Tab</button>
+        <button class="chip" data-quick="mute_active">Mute / Unmute</button>
+        <button class="chip" data-quick="reopen_closed">Reopen Closed</button>
+      </div>
+      <div class="jarvis-reply hidden" id="jarvis-reply"></div>
+    </section>
+
+    <!-- Live Action Feed -->
+    <section class="card log-card">
+      <div class="card-head">
+        <span>LIVE TELEMETRY LOG</span>
+        <button class="link-btn" id="btn-clear-log">CLEAR</button>
+      </div>
+      <div class="log-list" id="log-list">
+        <div class="empty">Waiting for JARVIS browser commands…</div>
+      </div>
+    </section>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

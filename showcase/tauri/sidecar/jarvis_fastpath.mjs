@@ -120,6 +120,76 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'workplace', action: 'toggle_center', monitor: null, reply: 'Switching HUD centerpiece view.' };
   }
 
+  // Microsoft Edge Extension fast-path commands (~0.1s, zero LLM tokens)
+  if (/^(?:open (?:a )?)?new tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'open' }, reply: 'Opening a new tab.' };
+  }
+  if (/^close (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'close' }, reply: 'Closing this tab.' };
+  }
+  if (/^(?:reopen|restore) (?:the )?(?:last |closed )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'reopen_closed' }, reply: 'Reopening your last closed tab.' };
+  }
+  if (/^(?:next tab|switch to next tab)$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'next' }, reply: 'Next tab.' };
+  }
+  if (/^(?:previous tab|prev tab|last tab|switch to previous tab)$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'prev' }, reply: 'Previous tab.' };
+  }
+  if (/^(?:mute|silence) (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'mute' }, reply: 'Tab muted.' };
+  }
+  if (/^unmute (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'unmute' }, reply: 'Tab unmuted.' };
+  }
+  if (/^pin (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'pin' }, reply: 'Tab pinned.' };
+  }
+  if (/^unpin (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'unpin' }, reply: 'Tab unpinned.' };
+  }
+  if (/^(?:refresh|reload)(?: (?:this |the )?(?:page|tab))?$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'reload' }, reply: 'Refreshing page.' };
+  }
+  if (/^(?:go back|browser back|previous page)$/.test(t)) {
+    return { kind: 'edge', method: 'act', params: { action: 'go_back' }, reply: 'Going back.' };
+  }
+  if (/^(?:go forward|browser forward|next page)$/.test(t)) {
+    return { kind: 'edge', method: 'act', params: { action: 'go_forward' }, reply: 'Going forward.' };
+  }
+  if (/^scroll (?:down|up)$/.test(t)) {
+    const dir = t.endsWith('up') ? 'up' : 'down';
+    return { kind: 'edge', method: 'act', params: { action: 'scroll', direction: dir }, reply: `Scrolling ${dir}.` };
+  }
+  if (/^scroll (?:to )?(?:the )?(top|bottom)$/.test(t)) {
+    const dir = t.endsWith('top') ? 'top' : 'bottom';
+    return { kind: 'edge', method: 'act', params: { action: 'scroll', direction: dir }, reply: `Scrolling to the ${dir}.` };
+  }
+  const switchTab = /^(?:switch|go)\s+to\s+(?:my\s+|the\s+)?(.+?)\s+tab$/.exec(t);
+  if (switchTab && switchTab[1]) {
+    const q = switchTab[1].trim();
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'switch', query: q }, reply: `Switching to ${q}.` };
+  }
+  if (/^(?:auto\s*)?group (?:my |all )?tabs$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'group' }, reply: 'Grouping your Edge tabs.' };
+  }
+  if (/^(?:pause|stop) (?:the )?video$/.test(t)) {
+    return { kind: 'edge', method: 'media', params: { command: 'pause' }, reply: 'Video paused.' };
+  }
+  if (/^(?:play|resume) (?:the )?video$/.test(t)) {
+    return { kind: 'edge', method: 'media', params: { command: 'play' }, reply: 'Playing video.' };
+  }
+  if (/^(?:normal|regular)\s+(?:video\s+)?speed$/.test(t)) {
+    return { kind: 'edge', method: 'media', params: { command: 'set_speed', speed: 1 }, reply: 'Video speed set to 1x.' };
+  }
+  const speedMatch = /^(?:set\s+)?(?:video\s+|playback\s+)?speed(?:\s+to)?\s+(\d)(?:\s+(\d{1,2}))?\s*x?$/.exec(t);
+  if (speedMatch) {
+    const speed = speedMatch[2] ? Number(`${speedMatch[1]}.${speedMatch[2]}`) : Number(speedMatch[1]);
+    if (speed >= 0.25 && speed <= 4) {
+      return { kind: 'edge', method: 'media', params: { command: 'set_speed', speed }, reply: `Video speed set to ${speed}x.` };
+    }
+  }
+
   return null;
 }
 

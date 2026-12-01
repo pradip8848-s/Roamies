@@ -3,8 +3,9 @@
 import { z } from 'zod';
 import { MEMORY_CATEGORIES } from './jarvis_memory.mjs';
 import { generateDocx, generatePdf, generatePptx, generateXlsx } from './jarvis_docs.mjs';
+import { createEdgeBrowserTools } from './jarvis_browser_tools.mjs';
 
-export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath }) {
+export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath, edgeBridge, ask, isYes }) {
   const tools = [];
 
   if (jarvisMemory) {
@@ -134,6 +135,10 @@ export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath 
       return JSON.stringify(generatePptx({ ...args, filePath: safePath }));
     },
   });
+
+  if (edgeBridge) {
+    tools.push(...createEdgeBrowserTools({ edgeBridge, ask, isYes }));
+  }
 
   return tools;
 }

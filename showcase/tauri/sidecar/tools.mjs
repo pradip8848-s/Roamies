@@ -1310,6 +1310,9 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
     ...(jarvis ? createJarvisTools({
       jarvisMemory: jarvis.memory,
       jarvisFinance: jarvis.finance,
+      edgeBridge: jarvis.edgeBridge,
+      ask,
+      isYes,
       checkWritePath: async (p) => {
         const target = expand(at(p));
         const v = checkWrite(target, { home: HOME, exists: existsSync(target) });

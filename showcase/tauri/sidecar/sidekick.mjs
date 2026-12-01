@@ -26,6 +26,7 @@ import { createJarvisFinance } from './jarvis_finance.mjs';
 import { MEDIA_VK, matchFastCommand, redactSensitiveOutput } from './jarvis_fastpath.mjs';
 import { createWindowsSapiSpeaker } from './jarvis_sapi.mjs';
 import { createTelemetryCollector } from './jarvis_telemetry.mjs';
+import { createEdgeBrowserBridge } from './jarvis_browser_bridge.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -669,8 +670,20 @@ try {
 }
 const winSapi = createWindowsSapiSpeaker();
 
-// ---------- Pradip JARVIS Workplace Command Center HUD ----------
+// ---------- Pradip JARVIS Workplace Command Center HUD & Edge Bridge ----------
 const telemetry = createTelemetryCollector();
+const edgeBridge = createEdgeBrowserBridge({
+  dataDir: DATA_DIR,
+  onStatus: (st) => {
+    sendHud({ kind: 'edge_status', data: st });
+    try { menu(); } catch {}
+  },
+  onPrompt: (text) => {
+    onSpoken(text, null, { byVoice: false });
+  },
+});
+edgeBridge.start().catch((e) => console.error('[edge bridge]', e?.message || e));
+
 const HUD_ALLOWED_APPS = new Set(['msedge', 'code', 'winword', 'excel', 'powerpnt', 'notepad', 'calc']);
 let hudOpen = false, hudTimer = null, hudSampling = false, hudCenterMode = 'bust';
 const sendHud = (msg) => { if (hudOpen) send({ type: 'workplace_hud', msg }); };
@@ -699,6 +712,7 @@ function pushHudPersonal() {
   }
   sendHud({ kind: 'center_mode', mode: hudCenterMode });
   sendHud({ kind: 'voice_status', mode: voiceBusy ? 'listening' : busy ? 'processing' : 'standby' });
+  sendHud({ kind: 'edge_status', data: edgeBridge.status() });
 }
 function setHudState(open, monitor) {
   const was = hudOpen;
@@ -754,7 +768,7 @@ async function handleHudAction(action) {
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply.
 let turnVoice = null;
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
-  jarvis: { memory: jarvisMemory, finance: jarvisFinance },
+  jarvis: { memory: jarvisMemory, finance: jarvisFinance, edgeBridge },
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ui, ask, openUrl, userName,
@@ -2437,6 +2451,12 @@ function menu() {
     { sep: true },
     { id: 'panel', label: 'Open Panel…' },
     { id: 'workplace', label: hudOpen ? 'Close Workplace HUD' : 'Open Workplace HUD' },
+    {
+      id: 'copy_edge_token',
+      label: edgeBridge.status().connected
+        ? `Edge Bridge: Online (${edgeBridge.status().tabCount} tabs) · Copy Token`
+        : 'Copy Edge Bridge Token',
+    },
     { id: 'show', label: `Show ${lookName()}`, ...(HOTKEYS_OK ? { accel: keys().summon } : {}) },
     { id: 'ask', label: `Ask ${lookName()}…`, enabled: !busy },
     ...(SNAP_OK ? [{ id: 'snap', label: 'Ask About an Area…', accel: keys().snap }] : []),
@@ -2711,6 +2731,11 @@ async function onMenu(id, via) {
   } else if (id.startsWith('forget:')) { await forgetFact(id.slice(7)); menu(); }
   else if (id === 'panel') send({ type: 'panel_show' });
   else if (id === 'workplace') send({ type: hudOpen ? 'workplace_close' : 'workplace_open', monitor: Number.isInteger(config.workplaceMonitor) ? config.workplaceMonitor : null });
+  else if (id === 'copy_edge_token') {
+    copyText(edgeBridge.token, shellCall).then((ok) => {
+      say(ok ? 'Edge bridge token copied to clipboard. Paste it once into your JARVIS Edge sidebar.' : 'Could not copy the Edge bridge token.', ok ? 'happy' : 'concerned');
+    });
+  }
   else if (id === 'quit') send({ type: 'quit' });
   // The panel asks first in its own words, so this one doesn't ask again.
   else if (id === 'forgetall:yes') { const n = await clearFacts(); menu(); panelNote(`Forgot ${n} thing${n === 1 ? '' : 's'}.`); }
@@ -2988,6 +3013,18 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
           hudCenterMode = hudCenterMode === 'bust' ? 'core' : 'bust';
           sendHud({ kind: 'center_mode', mode: hudCenterMode });
         }
+      } else if (fast.kind === 'edge') {
+        if (!edgeBridge.status().connected) {
+          return enqueue(text, { interrupt: true, image: takeSnap(), byVoice });
+        }
+        try {
+          await edgeBridge.call(fast.method, fast.params || {});
+          edgeBridge.notify(fast.reply, 'fast');
+          speakLine(fast.reply, 'happy');
+        } catch (err) {
+          speakLine(err?.message || 'Could not complete that Edge action.', 'concerned');
+        }
+        return;
       }
       speakLine(fast.reply, 'happy');
       return;
@@ -3254,6 +3291,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 }).on('close', () => {
   // The app quit (or is restarting for an update): save a reply still running, let the last saves land, never hang.
   if (hudTimer) { clearInterval(hudTimer); hudTimer = null; }
+  edgeBridge.close();
   if (busy) syncSession();
   agents.stopAll();
   mcp.dispose();

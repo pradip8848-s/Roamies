@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "Pradip JARVIS — Edge Command Bridge",
+  "version": "1.0.0",
+  "description": "High-speed Iron Man browser control bridge for Pradip JARVIS: tabs, tab groups, semantic DOM reading, React-safe automation, media control, and hardcoded password firewall.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Pradip JARVIS — Open Edge HUD Sidebar",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "sidePanel",
+    "alarms",
+    "storage",
+    "bookmarks",
+    "history",
+    "sessions",
+    "downloads"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "safety.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

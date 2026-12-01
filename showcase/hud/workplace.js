@@ -548,6 +548,19 @@
     else if (msg.kind === 'monitor') {
       state.activeMonitor = Number(msg.index) || 0;
       document.querySelectorAll('[data-mon]').forEach((b) => b.classList.toggle('active', Number(b.dataset.mon) === state.activeMonitor));
+    } else if (msg.kind === 'edge_status' && msg.data) {
+      const pill = $('btn-edge-link');
+      if (pill) {
+        const d = msg.data;
+        pill.classList.toggle('online', !!d.connected && !d.paused);
+        pill.classList.toggle('paused', !!d.connected && !!d.paused);
+        pill.textContent = d.connected
+          ? (d.paused ? 'EDGE: PAUSED' : `EDGE: ${d.tabCount || 0} TABS`)
+          : 'EDGE: STANDBY';
+        pill.title = d.activeTab?.title
+          ? `Edge Linked • Active: ${d.activeTab.title}`
+          : 'Microsoft Edge Extension Bridge (click to focus Edge)';
+      }
     }
   };
 

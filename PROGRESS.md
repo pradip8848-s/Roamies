@@ -3,7 +3,7 @@
 > Updated continuously after every milestone so any developer or coding agent can resume immediately.
 
 ## Current Status Summary
-- **Active Phase:** Phase 7 — Iron Man Stark HUD, High-DPI Holographic Optics & Seamless 3-Monitor Companion
+- **Active Phase:** Phase 8 — Microsoft Edge MV3 Command Bridge Extension & Deep Browser Automation
 - **Active Branch:** `jarvis/dev` (base: `main` @ `a8f7211`, Roamies `v0.1.54`)
 - **Last Updated:** 2026-12-01 (UTC)
 
@@ -43,10 +43,14 @@
   - Tauri shell (`cargo test --bin roamies`): **30 passed, 0 failed** (including `workplace_hud_picks_external_monitor_by_default_and_clamps_requests` and `sidekick_follows_cursor_across_monitors_when_safe`).
   - Voice & Hands Rust helpers: `voice-win` **32 passed, 0 failed**; `hands-win` **1 passed, 0 failed**.
 
+- [x] **Phase 8 (Microsoft Edge MV3 Command Bridge Extension):**
+  - Built `extensions/jarvis-edge/` (MV3 `manifest.json`, resilient `background.js` with 20s heartbeat + `chrome.alarms` keepalive, `content.js` semantic DOM/Shadow-DOM reader + React-safe form actor + HTML5 media controller + cyan Iron Man reticle + double-Esc kill switch, `safety.js` hardcoded password/OTP/card firewall, Stark-themed `sidepanel.{html,css,js}`, and high-DPI arc-reactor icons).
+  - Built zero-dependency authenticated `127.0.0.1` RFC 6455 WebSocket bridge (`sidecar/jarvis_browser_bridge.mjs`) and 7-tool Edge AI suite (`sidecar/jarvis_browser_tools.mjs`).
+  - Wired fast-path Edge voice shortcuts (`sidecar/jarvis_fastpath.mjs`), tray `Copy Edge Bridge Token`, and live Workplace HUD `EDGE LINK` badge (`showcase/hud/workplace.{html,css,js}`).
+
 ### Pending (Windows 11 Verification)
-1. Apply the exported patch on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`) and run `Build Pradip JARVIS (Windows 11 Installer)` in GitHub Actions to produce the updated `.exe`.
-2. Verify live 3-monitor cursor-pet roaming + fixed-monitor full-screen `"Jarvis, setup my workplace"` HUD + live Windows hardware sensors on Pradip's 3-display Windows 11 setup.
-3. Configure live OAuth 2.0 Client IDs in `.env` when ready to connect Gmail / Outlook / Google Drive / Moodle.
+1. Apply the Edge extension patch on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`), rebuild the Windows installer, load `extensions\jarvis-edge` unpacked in `edge://extensions`, and pair once via tray **"Copy Edge Bridge Token"**.
+2. Configure live OAuth 2.0 Client IDs in `.env` when ready to connect Gmail / Outlook / Google Drive / Moodle.
 
 ---
 

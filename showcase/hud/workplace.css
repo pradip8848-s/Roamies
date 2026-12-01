@@ -226,6 +226,22 @@ body::before {
   border-color: var(--crimson);
 }
 
+.hud-btn.edge-pill {
+  color: #88a8bc;
+  border-color: rgba(136, 168, 188, 0.35);
+}
+.hud-btn.edge-pill.online {
+  color: #dffcff;
+  border-color: var(--cyan);
+  background: rgba(0, 229, 255, 0.16);
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.28);
+}
+.hud-btn.edge-pill.paused {
+  color: #ffd08a;
+  border-color: var(--amber);
+  background: rgba(255, 152, 0, 0.16);
+}
+
 /* ---------- Main 3-Column Workspace ---------- */
 .hud-main {
   display: grid;
