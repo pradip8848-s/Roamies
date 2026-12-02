@@ -5,7 +5,7 @@ import { MEMORY_CATEGORIES } from './jarvis_memory.mjs';
 import { generateDocx, generatePdf, generatePptx, generateXlsx } from './jarvis_docs.mjs';
 import { createEdgeBrowserTools } from './jarvis_browser_tools.mjs';
 
-export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath, edgeBridge, ask, isYes }) {
+export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath, edgeBridge, ask, isYes, onVisibleTarget }) {
   const tools = [];
 
   if (jarvisMemory) {
@@ -137,7 +137,7 @@ export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath,
   });
 
   if (edgeBridge) {
-    tools.push(...createEdgeBrowserTools({ edgeBridge, ask, isYes }));
+    tools.push(...createEdgeBrowserTools({ edgeBridge, ask, isYes, onVisibleTarget }));
   }
 
   return tools;

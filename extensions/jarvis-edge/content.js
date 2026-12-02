@@ -457,11 +457,23 @@
 
     const desc = describeElement(el);
     el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-    highlightElement(el, action === 'highlight' ? 2000 : 850);
+    const rect = el.getBoundingClientRect();
+    const chromeOffsetY = Math.max(0, window.outerHeight - window.innerHeight);
+    const screenCenter = {
+      x: Math.round(window.screenX + rect.left + rect.width / 2),
+      y: Math.round(window.screenY + chromeOffsetY + rect.top + rect.height / 2),
+    };
+
+    if (action === 'locate') {
+      highlightElement(el, 1000);
+      return { ok: true, target: desc, screenCenter };
+    }
+
+    highlightElement(el, action === 'highlight' ? 2000 : 900);
 
     if (action === 'highlight') {
       showHudPill(`TARGET: ${desc.label || desc.tag}`);
-      return { ok: true, target: desc };
+      return { ok: true, target: desc, screenCenter };
     }
 
     if (action === 'click' || action === 'double_click') {

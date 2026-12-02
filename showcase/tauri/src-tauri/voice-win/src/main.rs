@@ -78,8 +78,8 @@ fn model_present(dir: &Path) -> bool {
 }
 
 fn load_model(dir: &Path) -> Result<ParakeetTDT, String> {
-    // Half the cores: quick enough to read a minute of speech in a second or two, without starving the PC.
-    let threads = thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 8);
+    // Cap at 4 threads: plenty fast for short commands while reducing ONNX arena RAM & CPU spikes.
+    let threads = thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4);
     let t0 = Instant::now();
     let env = onnx::environment()?;
     let config = ExecutionConfig::new().with_environment(env).with_intra_threads(threads);
@@ -88,6 +88,21 @@ fn load_model(dir: &Path) -> Result<ParakeetTDT, String> {
     let _ = asr.transcribe_samples(vec![0.0; RATE as usize / 2], RATE, 1, None);
     log(&format!("model ready in {:.1}s ({threads} threads)", t0.elapsed().as_secs_f64()));
     Ok(asr)
+}
+
+fn write_temp_wav(samples: &[f32], take: u64) -> Option<PathBuf> {
+    if samples.len() < RATE as usize / 5 {
+        return None;
+    }
+    let path = std::env::temp_dir().join(format!("jarvis-voice-{}-{take}.wav", std::process::id()));
+    let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(&path, spec).ok()?;
+    for &s in samples {
+        let clamped = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        w.write_sample(clamped).ok()?;
+    }
+    w.finalize().ok()?;
+    Some(path)
 }
 
 fn transcribe(asr: &mut ParakeetTDT, audio: Vec<f32>) -> String {
@@ -147,10 +162,10 @@ enum Phase {
 const TAP_LIMIT: f64 = 0.25;
 // A release must last this long to count, so one glitchy frame of key state can't end a session.
 const RELEASE_DEBOUNCE: f64 = 0.09;
-const PAUSE_ENDS: f64 = 1.5;
+const PAUSE_ENDS: f64 = 1.0;
 const MAX_SESSION: f64 = 60.0;
 // Keep the mic open a moment after release so a word said while letting go isn't clipped.
-const TAIL: f64 = 0.3;
+const TAIL: f64 = 0.15;
 const FINAL_TIMEOUT: f64 = 30.0;
 const READ_EVERY: f64 = 0.8;
 // Parakeet makes up words ("Thank you.") from silence, so a take is only read once the mic heard a voice:
@@ -167,9 +182,9 @@ const WAKE_KEEP: f64 = 0.5;
 const WAKE_PREROLL: f64 = 0.3;
 // Something said is read once for the phrase: at its first pause, or this long after it started (the phrase has to
 // come first, so a longer read wouldn't find it anyway).
-const WAKE_PAUSE: f64 = 0.7;
+const WAKE_PAUSE: f64 = 0.45;
 const WAKE_LONGEST: f64 = 2.5;
-const WAKE_COOLDOWN: f64 = 2.0;
+const WAKE_COOLDOWN: f64 = 1.5;
 
 /// The room's steady noise on the level scale, so background noise (a fan, a TV, a busy room) doesn't count as talking
 /// and keep a hands-free take open (#64). It starts at the take's first reading, falls almost at once to a quieter
@@ -194,6 +209,12 @@ impl NoiseFloor {
 
     fn set_sensitivity(&mut self, s: f64) {
         self.sensitivity = s.clamp(0.0, 1.0);
+    }
+
+    /// Clear learned floor state on mic reopen WITHOUT erasing the user's sensitivity setting.
+    fn reset(&mut self) {
+        self.level = 0.0;
+        self.at = None;
     }
 
     fn above(&self) -> f64 {
@@ -255,6 +276,9 @@ struct Voice {
     source: Option<Source>,
     engine: Option<Sender<Job>>,
     engine_error: Option<String>,
+    /// Cloud STT enabled (Groq/OpenAI/Deepgram): saves clean WAV clip on finalize and skips redundant slow final Parakeet pass.
+    cloud_stt: bool,
+    last_audio_file: Option<PathBuf>,
     reading: bool,
     read_at: f64,
     read_len: usize,
@@ -313,6 +337,8 @@ impl Voice {
             source: None,
             engine,
             engine_error: None,
+            cloud_stt: false,
+            last_audio_file: None,
             reading: false,
             read_at: 0.0,
             read_len: 0,
@@ -443,7 +469,8 @@ impl Voice {
                 }
                 let quiet = now - self.heard_at.max(self.voice_at);
                 let stale = self.read_len.saturating_sub(self.heard_len) as f64 / RATE as f64;
-                if !self.best.is_empty() && quiet > self.pause_ends {
+                let cloud_only_done = self.engine.is_none() && self.cloud_stt && self.spoke && now - self.voice_at > self.pause_ends;
+                if (!self.best.is_empty() && quiet > self.pause_ends) || cloud_only_done {
                     self.end("pause", now);
                     self.finish();
                 } else if !self.best.is_empty() && stale > STALE_ENDS {
@@ -470,6 +497,7 @@ impl Voice {
         self.nothing_wait = self.default_nothing_wait;
         self.chord_at = now;
         self.best.clear();
+        self.last_audio_file = None;
         self.spoke = false;
         self.needs_voice = false;
         self.voice_run = 0.0;
@@ -479,7 +507,7 @@ impl Voice {
         self.read_len = 0;
         self.heard_len = 0;
         // Start the mic now so the first word isn't lost (a shortcut cancels it a moment later).
-        if self.engine.is_some() && keys::mic_allowed() {
+        if (self.engine.is_some() || self.cloud_stt) && keys::mic_allowed() {
             self.start_audio();
         }
     }
@@ -489,7 +517,7 @@ impl Voice {
         self.heard_at = now;
         self.voice_at = now;
         self.read_at = now;
-        if self.engine.is_none() {
+        if self.engine.is_none() && !self.cloud_stt {
             let code = if self.engine_error.is_some() { "recognition" } else { "model_missing" };
             emit(json!({ "type": "error", "code": code, "message": self.engine_error.clone().unwrap_or_default() }));
             return self.cancel();
@@ -512,7 +540,8 @@ impl Voice {
 
     fn open_audio(&mut self) -> Result<(), MicError> {
         self.buf.lock().unwrap().clear();
-        self.floor = NoiseFloor::default();
+        // Preserve user-configured sensitivity across mic reopens!
+        self.floor.reset();
         let sink = Sink::new(self.buf.clone(), self.tx.clone());
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
@@ -566,10 +595,14 @@ impl Voice {
         self.tail_until = Some(self.now() + TAIL);
     }
 
-    // Mic off, then one last read of the whole take; its result ends the session.
+    // Mic off, export WAV clip when cloud STT is enabled (skipping redundant slow final Parakeet pass), else run final read.
     fn close_take(&mut self, now: f64) {
         self.stop_audio();
         let audio = std::mem::take(&mut *self.buf.lock().unwrap());
+        self.last_audio_file = if self.cloud_stt && self.spoke { write_temp_wav(&audio, self.take) } else { None };
+        if self.cloud_stt && self.last_audio_file.is_some() {
+            return self.finalize();
+        }
         match &self.engine {
             Some(engine) if self.spoke && engine.send(Job { take: self.take, audio, last: true, wake: false }).is_ok() => self.final_until = Some(now + FINAL_TIMEOUT),
             _ => self.finalize(),
@@ -642,13 +675,18 @@ impl Voice {
         self.final_until = None;
         self.take += 1;
         self.phase = Phase::Idle;
+        let woke = self.woke;
         self.woke = false;
         self.wake_cooldown_until = self.now() + WAKE_COOLDOWN;
         let text = self.best.trim().to_string();
+        let audio_file = self.last_audio_file.take();
         let area = self.ink.take();
-        if !text.is_empty() {
+        if !text.is_empty() || audio_file.is_some() {
             // What was circled on screen while talking rides along with the words.
-            let mut msg = json!({ "type": "final", "text": text });
+            let mut msg = json!({ "type": "final", "text": text, "woke": woke });
+            if let Some(ref f) = audio_file {
+                msg["audio_file"] = json!(f.to_string_lossy());
+            }
             if let Some(a) = area {
                 msg["area"] = a;
                 log("sent what was said, with the circled area");
@@ -662,7 +700,7 @@ impl Voice {
         }
         emit(json!({ "type": "state", "state": "idle" }));
         // Listened but got no words: say so instead of closing silently.
-        if text.is_empty() && self.report_empty {
+        if text.is_empty() && audio_file.is_none() && self.report_empty {
             emit(json!({ "type": "error", "code": "nothing_heard", "spoke": self.voice_at > self.listen_at + 0.05 }));
         }
         self.report_empty = false;
@@ -671,6 +709,9 @@ impl Voice {
     fn cancel(&mut self) {
         self.stop_audio();
         self.buf.lock().unwrap().clear();
+        if let Some(f) = self.last_audio_file.take() {
+            let _ = std::fs::remove_file(f);
+        }
         self.tail_until = None;
         self.final_until = None;
         self.take += 1;
@@ -928,6 +969,10 @@ impl Voice {
                     }
                     log(&format!("timeouts: pause={:.1}s wait={:.1}s", self.pause_ends, self.default_nothing_wait));
                 }
+                Some("cloud_stt") => {
+                    self.cloud_stt = msg.get("on").and_then(Value::as_bool) == Some(true);
+                    log(&format!("cloud_stt: {}", if self.cloud_stt { "on" } else { "off" }));
+                }
                 Some("chord") => {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
@@ -988,6 +1033,7 @@ fn main() {
         return;
     }
     let model = arg(&args, "--model").map(PathBuf::from);
+    let no_model = args.iter().any(|a| a == "--no-model");
     // Cursor positions and captures in real pixels on every monitor (ink.rs turns them into screen points).
     #[cfg(windows)]
     // SAFETY: a plain call at startup, before any window or thread exists.
@@ -1006,17 +1052,25 @@ fn main() {
     }
 
     let (tx, rx): (Sender<Ev>, Receiver<Ev>) = mpsc::channel();
-    let (engine, engine_thread) = match &model {
-        Some(dir) if model_present(dir) => {
-            let (jobs, handle) = spawn_engine(dir.clone(), tx.clone());
-            (Some(jobs), Some(handle))
-        }
-        _ => {
-            log("speech model not downloaded yet");
-            (None, None)
+    let (engine, engine_thread) = if no_model {
+        log("low-RAM cloud-only mode: skipping local Parakeet model load");
+        (None, None)
+    } else {
+        match &model {
+            Some(dir) if model_present(dir) => {
+                let (jobs, handle) = spawn_engine(dir.clone(), tx.clone());
+                (Some(jobs), Some(handle))
+            }
+            _ => {
+                log("speech model not downloaded yet");
+                (None, None)
+            }
         }
     };
     let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
+    if no_model || args.iter().any(|a| a == "--cloud-stt") {
+        voice.cloud_stt = true;
+    }
     if args.iter().any(|a| a == "--wake") {
         voice.set_wake(true);
     }
@@ -1413,6 +1467,50 @@ mod tests {
         v.handle(Ev::Cmd(json!({ "cmd": "timeouts", "pause": 0.1, "wait": 99.0 })));
         assert_eq!(v.pause_ends, 0.6);
         assert_eq!(v.default_nothing_wait, 15.0);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn open_audio_preserves_user_mic_sensitivity() {
+        let (mut v, _jobs, wav) = voice();
+        v.handle(Ev::Cmd(json!({ "cmd": "sensitivity", "value": 0.95 })));
+        v.open_audio().expect("open test wav");
+        assert!((v.floor.sensitivity - 0.95).abs() < 1e-6, "open_audio must NOT erase user sensitivity");
+        assert_eq!(v.floor.level, 0.0, "floor baseline resets cleanly on reopen");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn jarvis_phonetic_aliases_wake_cleanly() {
+        let mut w = wake::WakeWord::default();
+        assert!(w.set_name(Some("Jarvis")));
+        assert_eq!(w.match_rest("Hey Jarvis open YouTube").as_deref(), Some("open YouTube"));
+        assert_eq!(w.match_rest("Hey Jervis check my mail").as_deref(), Some("check my mail"));
+        assert_eq!(w.match_rest("Okay Charvis what time is it").as_deref(), Some("what time is it"));
+        // Still requires a greeting word so normal sentences do not false-trigger.
+        assert_eq!(w.match_rest("I built Jarvis yesterday"), None);
+    }
+
+    #[test]
+    fn low_ram_cloud_stt_works_without_local_model() {
+        let (tx, _events) = mpsc::channel();
+        let wav = std::env::temp_dir().join(format!("roamies-voice-cloud-{}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&wav, spec).expect("test wav");
+        for i in 0..RATE / 2 {
+            w.write_sample(((i as f32 * 0.2).sin() * 8000.0) as i16).expect("sample");
+        }
+        w.finalize().expect("wav written");
+        let mut v = Voice::new(None, Some(wav.clone()), tx);
+        v.handle(Ev::Cmd(json!({ "cmd": "cloud_stt", "on": true })));
+        v.toggle();
+        assert_eq!(v.phase, Phase::HandsFree, "cloud_stt listens hands-free even with no local Parakeet model");
+        v.buf.lock().unwrap().extend(vec![0.1f32; RATE as usize / 2]);
+        v.spoke = true;
+        v.toggle();
+        assert_eq!(v.phase, Phase::Finishing);
+        v.close_take(v.now());
+        assert_eq!(v.phase, Phase::Idle, "cloud_stt finalizes immediately with WAV clip without waiting on local model");
         let _ = std::fs::remove_file(wav);
     }
 }

@@ -350,9 +350,11 @@ async function handleRpc(method, params) {
       addLog('go_forward', `Went forward in "${tab.title}"`);
       return { ok: true, tabId: tab.id };
     }
-    const isReadOnlyAct = action === 'scroll' || action === 'highlight' || action === 'wait_for';
+    const isReadOnlyAct = action === 'scroll' || action === 'highlight' || action === 'wait_for' || action === 'locate';
     const res = await sendToTabContent(tab, { type: 'jarvis_act', params }, { write: !isReadOnlyAct });
-    addLog(action, res.ok ? `${action} on "${tab.title}"` : (res.error || `${action} blocked`), !!res.ok);
+    if (action !== 'locate') {
+      addLog(action, res.ok ? `${action} on "${tab.title}"` : (res.error || `${action} blocked`), !!res.ok);
+    }
     return { tabId: tab.id, ...res };
   }
 

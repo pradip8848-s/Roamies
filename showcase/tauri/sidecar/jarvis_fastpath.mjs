@@ -23,6 +23,20 @@ const QUICK_OPENS = {
   'google drive': { target: 'https://drive.google.com', label: 'Google Drive' },
   drive: { target: 'https://drive.google.com', label: 'Google Drive' },
   'google calendar': { target: 'https://calendar.google.com', label: 'Google Calendar' },
+  calendar: { target: 'https://calendar.google.com', label: 'Google Calendar' },
+  youtube: { target: 'https://www.youtube.com', label: 'YouTube' },
+  github: { target: 'https://github.com', label: 'GitHub' },
+  chatgpt: { target: 'https://chatgpt.com', label: 'ChatGPT' },
+  google: { target: 'https://www.google.com', label: 'Google' },
+  whatsapp: { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
+  'whatsapp web': { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
+  instagram: { target: 'https://www.instagram.com', label: 'Instagram' },
+  spotify: { target: 'https://open.spotify.com', label: 'Spotify' },
+  netflix: { target: 'https://www.netflix.com', label: 'Netflix' },
+  canva: { target: 'https://www.canva.com', label: 'Canva' },
+  linkedin: { target: 'https://www.linkedin.com', label: 'LinkedIn' },
+  'vs code': { target: 'code', label: 'VS Code' },
+  vscode: { target: 'code', label: 'VS Code' },
 };
 
 // Windows virtual-key codes for media/volume control (no external deps).
@@ -188,6 +202,32 @@ export function matchFastCommand(rawText, now = new Date()) {
     if (speed >= 0.25 && speed <= 4) {
       return { kind: 'edge', method: 'media', params: { command: 'set_speed', speed }, reply: `Video speed set to ${speed}x.` };
     }
+  }
+
+  // Zero-token instant Google & YouTube searches
+  const ytSearch = /^(?:search\s+youtube(?:\s+for)?|youtube\s+search(?:\s+for)?)\s+(.+)$/.exec(t);
+  if (ytSearch && ytSearch[1]?.trim()) {
+    const q = ytSearch[1].trim();
+    return { kind: 'open', target: `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`, label: `YouTube: ${q}`, reply: `Searching YouTube for ${q}.` };
+  }
+  const gSearch = /^(?:search\s+(?:google|the web)(?:\s+for)?|google(?:\s+search)?(?:\s+for)?)\s+(.+)$/.exec(t);
+  if (gSearch && gSearch[1]?.trim()) {
+    const q = gSearch[1].trim();
+    return { kind: 'open', target: `https://www.google.com/search?q=${encodeURIComponent(q)}`, label: `Google: ${q}`, reply: `Searching Google for ${q}.` };
+  }
+
+  // Zero-token local PC health / telemetry queries
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?battery(?:\s+(?:level|percentage|status))?$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'battery', reply: 'Checking battery.' };
+  }
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:ram|memory)(?:\s+usage)?$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'ram', reply: 'Checking memory.' };
+  }
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:cpu|processor)(?:\s+usage)?$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'cpu', reply: 'Checking CPU.' };
+  }
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:system|pc)\s+status$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'all', reply: 'Checking system status.' };
   }
 
   return null;

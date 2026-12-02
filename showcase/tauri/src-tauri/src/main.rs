@@ -96,6 +96,8 @@ static INK_WAIT: AtomicBool = AtomicBool::new(false);
 static WRITE_CHORD: AtomicU8 = AtomicU8::new(0);
 /// The cursor is over something clickable in an overlay (a card, its buttons): a click there is on Roamies, not the app below.
 pub(crate) static OVERLAY_HOT: AtomicBool = AtomicBool::new(false);
+/// Low-RAM Cloud Voice mode: launches voice helper with --no-model --cloud-stt to save ~900 MB RAM.
+pub(crate) static VOICE_NO_MODEL: AtomicBool = AtomicBool::new(false);
 
 fn is_overlay(label: &str) -> bool {
     label.starts_with("overlay-")
@@ -1212,6 +1214,77 @@ fn follow_sidekick_smooth(app: &AppHandle, x: f64, y: f64) {
     let _ = w.eval(format!("window.__roamieScreenFollow&&__roamieScreenFollow({lx:.1},{ly:.1})"));
 }
 
+/// Smoothly glide the visible OS cursor along a curved ease-out path onto (tx, ty) and pulse a Stark cyan
+/// click shockwave on the holographic overlay so Pradip literally sees JARVIS fly over and click targets.
+fn jarvis_glide_cursor(app: AppHandle, tx_css: f64, ty_css: f64, ripple: bool) {
+    thread::spawn(move || {
+        // Convert CSS screen coords (e.g. Edge screenCenter) into physical px on Windows.
+        #[cfg(target_os = "windows")]
+        let (tx, ty) = {
+            let primary_scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+            ((tx_css * primary_scale).round() as i32, (ty_css * primary_scale).round() as i32)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (tx, ty) = (tx_css.round() as i32, ty_css.round() as i32);
+
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetCursorPos(x: i32, y: i32) -> i32;
+            }
+            if let Ok(raw) = app.cursor_position() {
+                let sx = raw.x;
+                let sy = raw.y;
+                let dx = tx as f64 - sx;
+                let dy = ty as f64 - sy;
+                let dist = dx.hypot(dy);
+                if dist > 16.0 {
+                    let steps = (dist / 32.0).clamp(8.0, 20.0) as i32;
+                    let arc = (dist * 0.06).min(28.0);
+                    let nx = -dy / dist;
+                    let ny = dx / dist;
+                    for i in 1..=steps {
+                        let u = i as f64 / steps as f64;
+                        let ease = 1.0 - (1.0 - u).powi(3);
+                        let curve = (std::f64::consts::PI * u).sin() * arc;
+                        let ix = (sx + dx * ease + nx * curve).round() as i32;
+                        let iy = (sy + dy * ease + ny * curve).round() as i32;
+                        unsafe { SetCursorPos(ix, iy); }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    unsafe { SetCursorPos(tx, ty); }
+                }
+            } else {
+                unsafe { SetCursorPos(tx, ty); }
+            }
+        }
+
+        if ripple {
+            let app2 = app.clone();
+            let (fx, fy) = (tx as f64, ty as f64);
+            let _ = app.run_on_main_thread(move || {
+                follow_sidekick_smooth(&app2, fx, fy);
+                if let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() {
+                    if let Some(w) = app2.get_webview_window(&label) {
+                        if let (Ok(pos), Ok(scale)) = (w.inner_position(), w.scale_factor()) {
+                            #[cfg(target_os = "macos")]
+                            let (lx, ly) = {
+                                let o = pos.to_logical::<f64>(scale);
+                                (fx - o.x, fy - o.y)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let (lx, ly) = ((fx - pos.x as f64) / scale, (fy - pos.y as f64) / scale);
+                            let _ = w.eval(format!("window.__jarvisClickRipple&&__jarvisClickRipple({lx:.1},{ly:.1})"));
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 // ---------- Pradip JARVIS fixed-monitor full-screen Workplace HUD ----------
 
 const WORKPLACE_HUD_LABEL: &str = "jarvis-workplace-hud";
@@ -1844,6 +1917,8 @@ fn pump_cursor(app: AppHandle) {
     let start = std::time::Instant::now();
     let mut next = start;
     let mut sent: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
+    // Cache (pos_x, pos_y, width, height, scale) per overlay to avoid ~180 Win32 IPC round trips/sec on mouse move.
+    let mut geom_cache: std::collections::HashMap<String, (f64, f64, f64, f64, f64, u32)> = std::collections::HashMap::new();
     let mut last_raw = (f64::NAN, f64::NAN);
     let mut last_switch_ms: Option<u64> = None;
     let mut was_down = false;
@@ -1918,39 +1993,43 @@ fn pump_cursor(app: AppHandle) {
                     let _ = w.eval(safe_js(&mon));
                 }
             }
-            let (Ok(pos), Ok(scale)) = (w.inner_position(), w.scale_factor()) else { continue };
-            // 3-monitor roaming: seamlessly glide JARVIS's overlay onto whichever display the cursor crosses into.
-            if sidekick_label.as_deref() == Some(label.as_str()) {
-                if let Ok(size) = w.inner_size() {
+            let cached = geom_cache.get(&label).copied().filter(|g| n.wrapping_sub(g.5) < 60);
+            let (wx, wy, ww, wh, scale) = match cached {
+                Some((wx, wy, ww, wh, scale, _)) => (wx, wy, ww, wh, scale),
+                None => {
+                    let (Ok(pos), Ok(size), Ok(scale)) = (w.inner_position(), w.inner_size(), w.scale_factor()) else { continue };
                     #[cfg(target_os = "macos")]
-                    let (wx, wy, ww, wh) = {
+                    let g = {
                         let o = pos.to_logical::<f64>(scale);
                         let s = size.to_logical::<f64>(scale);
-                        (o.x, o.y, s.width, s.height)
+                        (o.x, o.y, s.width, s.height, scale)
                     };
                     #[cfg(not(target_os = "macos"))]
-                    let (wx, wy, ww, wh) = (pos.x as f64, pos.y as f64, size.width as f64, size.height as f64);
-                    let elapsed = last_switch_ms.map_or(u64::MAX, |m| now_ms.saturating_sub(m));
-                    // +2px height tolerance covers the 1px shorter bottom edge used to avoid Windows fullscreen promotion.
-                    if should_follow_screen(cur.0, cur.1, wx, wy, ww, wh + 2.0, INK_WAIT.load(Ordering::Relaxed), TYPING.load(Ordering::Relaxed), elapsed) {
-                        last_switch_ms = Some(now_ms);
-                        sent.remove(&label);
-                        let app2 = app.clone();
-                        let (cx, cy) = cur;
-                        let _ = app.run_on_main_thread(move || follow_sidekick_smooth(&app2, cx, cy));
-                        continue;
-                    }
+                    let g = (pos.x as f64, pos.y as f64, size.width as f64, size.height as f64, scale);
+                    geom_cache.insert(label.clone(), (g.0, g.1, g.2, g.3, g.4, n));
+                    g
+                }
+            };
+            // 3-monitor roaming: seamlessly glide JARVIS's overlay onto whichever display the cursor crosses into.
+            if sidekick_label.as_deref() == Some(label.as_str()) {
+                let elapsed = last_switch_ms.map_or(u64::MAX, |m| now_ms.saturating_sub(m));
+                // +2px height tolerance covers the 1px shorter bottom edge used to avoid Windows fullscreen promotion.
+                if should_follow_screen(cur.0, cur.1, wx, wy, ww, wh + 2.0, INK_WAIT.load(Ordering::Relaxed), TYPING.load(Ordering::Relaxed), elapsed) {
+                    last_switch_ms = Some(now_ms);
+                    sent.remove(&label);
+                    geom_cache.remove(&label);
+                    let app2 = app.clone();
+                    let (cx, cy) = cur;
+                    let _ = app.run_on_main_thread(move || follow_sidekick_smooth(&app2, cx, cy));
+                    continue;
                 }
             }
             // In the overlay's CSS px. macOS: global points minus the window's origin in points (screens
             // can have different scales). Windows: physical pixels, scaled by this window's screen.
             #[cfg(target_os = "macos")]
-            let (x, y) = {
-                let o = pos.to_logical::<f64>(scale);
-                (cur.0 - o.x, cur.1 - o.y)
-            };
+            let (x, y) = (cur.0 - wx, cur.1 - wy);
             #[cfg(not(target_os = "macos"))]
-            let (x, y) = ((cur.0 - pos.x as f64) / scale, (cur.1 - pos.y as f64) / scale);
+            let (x, y) = ((cur.0 - wx) / scale, (cur.1 - wy) / scale);
             if sent.get(&label) == Some(&(x, y)) {
                 continue;
             }
@@ -2248,14 +2327,21 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
             if let Some(dir) = msg.get("model").and_then(Value::as_str) {
                 *app.state::<VoiceModel>().0.lock().unwrap() = Some(dir.to_owned());
             }
+            let want_no_model = msg.get("lowRamVoice").and_then(Value::as_bool).unwrap_or(false);
+            let prev_no_model = VOICE_NO_MODEL.swap(want_no_model, Ordering::Relaxed);
             if msg.get("enabled").and_then(Value::as_bool) == Some(true) {
+                if prev_no_model != want_no_model {
+                    stop_voice(app);
+                }
                 app.state::<Voice>().1.store(0, Ordering::Relaxed);
                 start_voice(app);
                 let mute = msg.get("mute").and_then(Value::as_bool).unwrap_or(true);
                 to_voice(app, &json!({ "cmd": "mute", "on": mute }));
                 let sound = msg.get("sound").and_then(Value::as_bool).unwrap_or(true);
                 to_voice(app, &json!({ "cmd": "sound", "on": sound }));
-                let wake = msg.get("wake").and_then(Value::as_bool).unwrap_or(false);
+                let cloud = msg.get("cloudStt").and_then(Value::as_bool).unwrap_or(false) || want_no_model;
+                to_voice(app, &json!({ "cmd": "cloud_stt", "on": cloud }));
+                let wake = !want_no_model && msg.get("wake").and_then(Value::as_bool).unwrap_or(false);
                 to_voice(app, &json!({ "cmd": "wake", "on": wake }));
                 let name = msg.get("wakeName").and_then(Value::as_str).unwrap_or("");
                 to_voice(app, &json!({ "cmd": "wake_name", "word": name }));
@@ -2294,6 +2380,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("workplace_hud") => {
             if let Some(m) = msg.get("msg") {
                 to_workplace_hud(app, m);
+            }
+        }
+        Some("jarvis_glide") => {
+            if let (Some(x), Some(y)) = (msg.get("x").and_then(Value::as_f64), msg.get("y").and_then(Value::as_f64)) {
+                let ripple = msg.get("ripple").and_then(Value::as_bool).unwrap_or(true);
+                jarvis_glide_cursor(app.clone(), x, y, ripple);
             }
         }
         _ => {}

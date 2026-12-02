@@ -530,6 +530,14 @@
     }
   };
 
+  // Visible JARVIS cursor click shockwave ripple triggered when JARVIS glides to & clicks a target.
+  window.__jarvisClickRipple = (x, y) => {
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      Roamie.jarvisHolo?.triggerClickRipple?.(x, y);
+      window.__roamiePtr?.(x, y, performance.now());
+    }
+  };
+
   // Pin the Roamie: a corner (top-right, bottom-left, ...) or screen px, kept clear of the work area edges.
   const pinAt = (m) => {
     const a = getAgent();

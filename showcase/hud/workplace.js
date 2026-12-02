@@ -32,19 +32,47 @@
     }
   }
 
-  // ---------- High-DPI Canvas Resize Helper ----------
+  // ---------- High-DPI Canvas Resize Cache (Zero per-frame layout reflows, DPR capped at 1.5) ----------
+  const canvasCache = new WeakMap();
+  const canvasObserver = typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const canvas = entry.target;
+          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+          const cw = Math.max(10, entry.contentRect.width || canvas.clientWidth || 10);
+          const ch = Math.max(10, entry.contentRect.height || canvas.clientHeight || 10);
+          const pw = Math.round(cw * dpr);
+          const ph = Math.round(ch * dpr);
+          if (canvas.width !== pw || canvas.height !== ph) {
+            canvas.width = pw;
+            canvas.height = ph;
+          }
+          const ctx = canvas.getContext('2d');
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          canvasCache.set(canvas, { ctx, w: cw, h: ch, dpr });
+        }
+      })
+    : null;
+
   function fitCanvas(canvas) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cached = canvasCache.get(canvas);
+    if (cached) return cached;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const r = canvas.getBoundingClientRect();
-    const w = Math.max(10, Math.round(r.width * dpr));
-    const h = Math.max(10, Math.round(r.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const cw = Math.max(10, r.width || canvas.width || 10);
+    const ch = Math.max(10, r.height || canvas.height || 10);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { ctx, w: r.width, h: r.height };
+    const info = { ctx, w: cw, h: ch, dpr };
+    canvasCache.set(canvas, info);
+    canvasObserver?.observe(canvas);
+    return info;
   }
 
   // ---------- Arc Reactor Core (shared between Bust chest & Pure Neural Core) ----------
@@ -561,12 +589,31 @@
           ? `Edge Linked • Active: ${d.activeTab.title}`
           : 'Microsoft Edge Extension Bridge (click to focus Edge)';
       }
+    } else if (msg.kind === 'core_health' && msg.data) {
+      const pill = $('btn-core-health');
+      if (pill) {
+        const h = msg.data;
+        const eng = String(h.sttEngine || 'local').toUpperCase();
+        const toks = Math.round(((h.sessionInTokens || 0) + (h.sessionOutTokens || 0)) / 100) / 10;
+        const tokStr = toks >= 0.1 ? ` • ${toks}K` : '';
+        pill.classList.toggle('cloud', eng !== 'LOCAL');
+        pill.textContent = `STT: ${eng}${tokStr}`;
+        pill.title = [
+          `Speech Engine: ${eng}${h.lastSttMs ? ` (${h.lastSttMs}ms)` : ''}`,
+          `Token Saver: ${h.tokenSaver ? 'ON' : 'OFF'} • Session: ${(h.sessionInTokens || 0).toLocaleString()} in / ${(h.sessionOutTokens || 0).toLocaleString()} out`,
+          `Zero-Token Fast Commands: ${h.fastPathCount || 0} • Last Reply: ${h.lastReplyMs || 0}ms`,
+          `Sidecar RAM: ${h.sidecarRssMb || 0} MB${h.lowRamVoice ? ' • Low-RAM Voice ON' : ''}`,
+        ].join('\n');
+      }
     }
   };
 
-  // ---------- 60 FPS Animation Loop ----------
+  // ---------- Visibility-Aware Animation Loop (pauses automatically when hidden) ----------
   let t0 = performance.now();
+  let rafId = 0;
   function frame(now) {
+    rafId = 0;
+    if (document.hidden) return;
     const t = (now - t0) / 1000;
     const target = state.voiceMode === 'speaking' ? 0.55 + 0.3 * Math.abs(Math.sin(t * 9))
       : state.voiceMode === 'listening' ? 0.42 + 0.25 * Math.abs(Math.sin(t * 5))
@@ -581,13 +628,24 @@
       else drawNeuralCore(ctx, w, h, t, state.audioLevel, state.voiceMode);
     }
     drawVoiceRing(t);
-    requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(frame);
   }
+  function startLoop() {
+    if (!rafId && !document.hidden) rafId = requestAnimationFrame(frame);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    } else if (!document.hidden) {
+      startLoop();
+    }
+  });
 
   updateClock();
   setInterval(updateClock, 1000);
   renderDrawer();
-  requestAnimationFrame(frame);
+  startLoop();
 
   // Ask sidecar for initial live snapshot when running inside Tauri
   invokeHud({ type: 'hud_ready' });

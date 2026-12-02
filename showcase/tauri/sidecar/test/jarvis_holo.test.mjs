@@ -63,4 +63,16 @@ holo.clearTrail();
 const [cx0, cy0] = holo.bounds(340, 220, 16, 'cursor');
 assert.ok(cx0 > 250 && cy0 > 140, 'clearTrail() must reset trail bounds on monitor switch');
 
+// 3. Visible click shockwave ripple renders, expands bounds, and expires cleanly after ~0.55s
+assert.equal(typeof holo.triggerClickRipple, 'function', 'triggerClickRipple must be exposed');
+holo.triggerClickRipple(780, 510);
+const [rx0, ry0, rx1, ry1] = holo.bounds(340, 220, 16, 'cursor');
+assert.ok(rx1 >= 830 && ry1 >= 560, 'bounds must expand to include active click ripple');
+const rCtx = makeMockCtx();
+for (let i = 0; i < 40; i++) {
+  holo.draw(rCtx, { bx: 340, by: 220, R: 16, form: 'cursor', hx: 324, hy: 204, st: { t: 2.1 + i * 0.02, dt: 0.02, mode: 'think' } });
+}
+const [, , afterX1, afterY1] = holo.bounds(340, 220, 16, 'cursor');
+assert.ok(afterX1 < 500 && afterY1 < 400, 'expired click ripple must clear from bounds');
+
 console.log('jarvis holo renderer tests: passed');

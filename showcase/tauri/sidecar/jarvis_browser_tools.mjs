@@ -1,5 +1,8 @@
 // Pradip JARVIS — AI tool suite for controlling Microsoft Edge through the MV3 Edge Command Bridge.
-// All page text is passed through redactSensitiveOutput, and high-impact actions require explicit confirmation.
+// v2 Upgrades:
+// - Concise provider-safe schemas (cuts token overhead on every turn).
+// - Visible Smooth Cursor-Head Glide before clicking/typing in Edge so Pradip sees JARVIS fly over and act.
+// - All page text scrubbed through redactSensitiveOutput + confirmation gate for high-impact clicks.
 import { z } from 'zod';
 import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
 
@@ -14,13 +17,15 @@ function scrubJson(value) {
   return value;
 }
 
-export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
+const VISIBLE_ACTIONS = new Set(['click', 'double_click', 'hover', 'type', 'select', 'check', 'highlight']);
+
+export function createEdgeBrowserTools({ edgeBridge, ask, isYes, onVisibleTarget = null }) {
   if (!edgeBridge) return [];
 
   return [
     {
       name: 'edge_list_tabs',
-      description: 'List all open Microsoft Edge windows, tabs, and tab groups across all monitors (including active tab, audio/muted state, and tab IDs). Prefer this over OS screenshots when inspecting Edge.',
+      description: 'List all Microsoft Edge windows, tabs, and tab groups across all monitors. Prefer this over OS screenshots for Edge.',
       parameters: z.object({}),
       async execute() {
         const res = await edgeBridge.call('list_tabs', {});
@@ -29,7 +34,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_manage_tabs',
-      description: 'Control Microsoft Edge tabs and tab groups: open, switch (by tabId or title/URL query), close, reload, duplicate, pin/unpin, mute/unmute, next/prev, reopen_closed, move_to_window, group (by tabIds, query, or auto-group by domain), or ungroup.',
+      description: 'Control Edge tabs & groups: open, switch (tabId or query), close, reload, duplicate, pin/unpin, mute/unmute, next/prev, reopen_closed, move_to_window, group, ungroup.',
       parameters: z.object({
         op: z.enum(['open', 'switch', 'close', 'reload', 'duplicate', 'pin', 'unpin', 'mute', 'unmute', 'next', 'prev', 'reopen_closed', 'move_to_window', 'group', 'ungroup']),
         tabId: z.number().int().optional(),
@@ -50,7 +55,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_read_page',
-      description: 'Read clean text, headings, scroll position, media state, and numbered interactive controls ([ref] IDs) from the active Edge tab or any background tabId. Password/OTP/card inputs are automatically protected and masked.',
+      description: 'Read clean text, headings, media state, and numbered controls ([ref]) from any Edge tab. Password/OTP fields are masked.',
       parameters: z.object({
         tabId: z.number().int().optional(),
         maxChars: z.number().int().optional(),
@@ -63,7 +68,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_act',
-      description: 'Perform a fast DOM/browser action on an Edge tab: click, double_click, hover, type, clear, select, check, press_key, scroll, wait_for, navigate, go_back, go_forward, or highlight. Call edge_read_page first to get [ref] IDs. Password fields are hard-blocked; payment/delete actions ask Pradip for confirmation.',
+      description: 'Act on an Edge tab: click, double_click, hover, type, clear, select, check, press_key, scroll, wait_for, navigate, go_back, go_forward, highlight. Use edge_read_page first for [ref]. Password fields are blocked; logins stop cleanly for Pradip.',
       parameters: z.object({
         action: z.enum(['click', 'double_click', 'hover', 'type', 'clear', 'select', 'check', 'press_key', 'scroll', 'wait_for', 'navigate', 'go_back', 'go_forward', 'highlight']),
         tabId: z.number().int().optional(),
@@ -81,6 +86,27 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
         timeoutMs: z.number().int().optional(),
       }),
       async execute(args) {
+        // Visible Iron Man cursor-head glide: locate element coordinates and visibly fly there before clicking!
+        if (typeof onVisibleTarget === 'function' && VISIBLE_ACTIONS.has(args.action) && (args.ref != null || args.text || args.selector)) {
+          try {
+            const loc = await edgeBridge.call('act', {
+              action: 'locate',
+              tabId: args.tabId,
+              ref: args.ref,
+              text: args.text,
+              selector: args.selector,
+            }, { timeoutMs: 2500 });
+            if (loc?.ok && loc.screenCenter && Number.isFinite(loc.screenCenter.x) && Number.isFinite(loc.screenCenter.y)) {
+              onVisibleTarget({
+                x: loc.screenCenter.x,
+                y: loc.screenCenter.y,
+                ripple: args.action === 'click' || args.action === 'double_click' || args.action === 'check',
+              });
+              await new Promise((r) => setTimeout(r, 230));
+            }
+          } catch {}
+        }
+
         let res = await edgeBridge.call('act', args);
         if (res?.needsConfirmation) {
           if (typeof ask === 'function') {
@@ -102,7 +128,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_media',
-      description: 'Control HTML5 video or audio playback inside Microsoft Edge (YouTube, Moodle lectures, Spotify Web): play, pause, toggle, seek (deltaSeconds or timeSeconds), set_speed (0.25-4.0), mute, unmute, fullscreen, captions, or status.',
+      description: 'Control HTML5 video/audio in Edge (YouTube, Moodle lectures, Spotify Web): play, pause, toggle, seek, set_speed, mute, unmute, fullscreen, captions, status.',
       parameters: z.object({
         command: z.enum(['play', 'pause', 'toggle', 'seek', 'set_speed', 'mute', 'unmute', 'fullscreen', 'captions', 'status']),
         tabId: z.number().int().optional(),
@@ -117,7 +143,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_history_bookmarks',
-      description: 'Search Microsoft Edge browsing history, search/add bookmarks, or inspect recent downloads.',
+      description: 'Search Edge history, search/add bookmarks, or list recent downloads.',
       parameters: z.object({
         source: z.enum(['history', 'bookmarks', 'downloads']),
         op: z.enum(['search', 'add', 'recent']).optional(),
@@ -136,7 +162,7 @@ export function createEdgeBrowserTools({ edgeBridge, ask, isYes }) {
     },
     {
       name: 'edge_screenshot',
-      description: 'Capture a PNG screenshot of the currently visible Microsoft Edge tab when visual layout or charts need to be inspected.',
+      description: 'Capture a PNG screenshot of the visible Edge tab when visual inspection is needed.',
       parameters: z.object({
         tabId: z.number().int().optional(),
       }),

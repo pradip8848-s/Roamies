@@ -1083,10 +1083,16 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       },
     },
     {
-      name: 'run_command', description: `Run a shell command in ${where} and return its output, for what other tools can't do (counting, sorting, mdfind to find files by name, git, moving or copying). Open things with open, and make or edit files with write_file (several: one call each, in the same turn): never sed -i or tee, and never a shell loop that makes files, which always needs a yes. A > redirect into a new file is fine; overwriting a file or changing things asks the user first, which is slow.`,
+      name: 'run_command', description: `Run a shell command in ${where} and return its output, for what other tools can't do (counting, sorting, git, moving or copying). NEVER use for opening websites, browsing, or logging into web accounts (use open or edge_* tools instead). Open things with open, and make or edit files with write_file: never sed -i or tee, and never a shell loop that makes files.`,
       parameters: z.object({ command: z.string() }), executionMode: 'sequential', timeoutMs: 190_000, // up to 2 min to answer, then the 60 s run
       execute: async ({ command }, ctx) => {
         if (!allowActions()) throw new Error(actionsOff);
+        const cmdTrim = String(command || '').trim();
+        // Prevent weird terminal attempts to open websites or log in via cmd/PowerShell/curl!
+        if (/^(?:start|cmd\s+\/c\s+start|explorer|msedge|chrome|Start-Process)\s+["']?https?:\/\//i.test(cmdTrim)
+          || /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b[\s\S]*\b(?:login|signin|sign-in|auth|password|oauth)\b/i.test(cmdTrim)) {
+          throw new Error('Do not use terminal/cmd for websites or logins. Use edge_manage_tabs / open to open the page in Microsoft Edge, then let the user sign in directly.');
+        }
         // With the Linux helper there is a real tool for this: one that respects the window the user means.
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd: workdir, own });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
@@ -1311,6 +1317,7 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       jarvisMemory: jarvis.memory,
       jarvisFinance: jarvis.finance,
       edgeBridge: jarvis.edgeBridge,
+      onVisibleTarget: jarvis.onVisibleTarget,
       ask,
       isYes,
       checkWritePath: async (p) => {

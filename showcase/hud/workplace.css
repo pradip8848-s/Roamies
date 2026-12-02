@@ -241,6 +241,16 @@ body::before {
   border-color: var(--amber);
   background: rgba(255, 152, 0, 0.16);
 }
+.hud-btn.core-pill {
+  color: #9ec0d4;
+  border-color: rgba(158, 192, 212, 0.35);
+}
+.hud-btn.core-pill.cloud {
+  color: #dffcff;
+  border-color: var(--cyan);
+  background: rgba(0, 229, 255, 0.14);
+  box-shadow: 0 0 10px rgba(0, 229, 255, 0.24);
+}
 
 /* ---------- Main 3-Column Workspace ---------- */
 .hud-main {

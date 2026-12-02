@@ -44,7 +44,9 @@ pub(crate) fn start_voice(app: &AppHandle) {
     let chord = app.state::<TalkChord>().0.lock().unwrap().join(",");
     let mut cmd = Command::new(bin);
     cmd.arg("--chord").arg(chord);
-    if let Some(dir) = app.state::<VoiceModel>().0.lock().unwrap().clone() {
+    if crate::VOICE_NO_MODEL.load(Ordering::Relaxed) {
+        cmd.arg("--no-model").arg("--cloud-stt");
+    } else if let Some(dir) = app.state::<VoiceModel>().0.lock().unwrap().clone() {
         cmd.arg("--model").arg(dir);
     }
     // Microsoft's ONNX Runtime, bundled as a resource (fetch-onnxruntime.sh); the helper loads it at run time.
@@ -297,7 +299,15 @@ fn handle_voice(app: &AppHandle, msg: Value) {
         Some("final") => {
             to_overlays(app, &ui);
             // area: the part of the screen marked with the pen while talking (a PNG, its rect and the strokes).
-            to_sidecar(app, &json!({ "type": "voice", "text": msg.get("text"), "area": msg.get("area"), "ms": msg.get("ms"), "via": msg.get("via") }));
+            to_sidecar(app, &json!({
+                "type": "voice",
+                "text": msg.get("text"),
+                "audio_file": msg.get("audio_file"),
+                "woke": msg.get("woke"),
+                "area": msg.get("area"),
+                "ms": msg.get("ms"),
+                "via": msg.get("via"),
+            }));
         }
         Some("error") => {
             let mut m = msg.clone();

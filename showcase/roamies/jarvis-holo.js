@@ -1,6 +1,6 @@
 // High-DPI Iron Man JARVIS Holographic Optical Renderer (replaces chunky LED pixel matrix for look === 'jarvis').
 // Renders razor-sharp anti-aliased Stark-tech concentric optical rings, 3D geodesic neural core,
-// live voice-reactive radial spectrum, and a smooth multi-monitor holographic targeting reticle cursor-pet.
+// live voice-reactive radial spectrum, and an animated Holographic JARVIS Cursor-Head with click ripples.
 (() => {
   const R = (window.Roamie = window.Roamie || {});
   const TAU = Math.PI * 2;
@@ -13,10 +13,6 @@
     const a = i * 2.3999632;
     return [Math.cos(a) * r, y, Math.sin(a) * r];
   });
-
-  // Smoothed velocity trail for the holographic cursor-pet
-  const trail = [];
-  const MAX_TRAIL = 14;
 
   function voiceLevel(st) {
     const t = st.t || 0;
@@ -206,14 +202,106 @@
     ctx.restore();
   }
 
-  function drawCursorReticle(ctx, bx, by, hx, hy, st) {
+  // Smoothed velocity trail & click shockwave ripples for visible JARVIS cursor actions
+  const trail = [];
+  const MAX_TRAIL = 16;
+  const ripples = []; // { x, y, age, dur }
+  let prevHead = null;
+  let smoothVx = 0, smoothVy = 0;
+
+  function drawRipples(ctx, dt) {
+    if (!ripples.length) return;
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      const u = clamp(rp.age / rp.dur, 0, 1);
+      const ease = 1 - Math.pow(1 - u, 3);
+      const alpha = (1 - u) * (1 - u);
+      const rOuter = 8 + ease * 36;
+      const rInner = 4 + ease * 22;
+
+      ctx.save();
+      ctx.translate(rp.x, rp.y);
+      ctx.globalCompositeOperation = 'lighter';
+
+      // Outer cyan plasma shockwave ring
+      ctx.strokeStyle = '#00e5ff';
+      ctx.globalAlpha = alpha * 0.92;
+      ctx.lineWidth = Math.max(0.8, 2.8 * (1 - u));
+      ctx.beginPath();
+      ctx.arc(0, 0, rOuter, 0, TAU);
+      ctx.stroke();
+
+      // Inner amber tactical lock ring
+      ctx.strokeStyle = '#ff9800';
+      ctx.globalAlpha = alpha * 0.8;
+      ctx.lineWidth = Math.max(0.7, 1.8 * (1 - u));
+      ctx.beginPath();
+      ctx.arc(0, 0, rInner, 0, TAU);
+      ctx.stroke();
+
+      // Central flash burst
+      if (u < 0.45) {
+        const flashA = (1 - u / 0.45) * 0.85;
+        const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 14 * (1 - u));
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.5, '#00e5ff');
+        g.addColorStop(1, 'rgba(0, 229, 255, 0)');
+        ctx.globalAlpha = flashA;
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, 14 * (1 - u), 0, TAU);
+        ctx.fill();
+      }
+
+      // 4 diagonal target lock chevrons snapping inward then fading
+      const br = 12 + (1 - ease) * 14;
+      ctx.strokeStyle = '#e0faff';
+      ctx.globalAlpha = alpha * 0.85;
+      ctx.lineWidth = 1.4;
+      for (let q = 0; q < 4; q++) {
+        ctx.save();
+        ctx.rotate(q * (TAU / 4) + TAU / 8);
+        ctx.beginPath();
+        ctx.moveTo(br + 4, -3);
+        ctx.lineTo(br, 0);
+        ctx.lineTo(br + 4, 3);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+      rp.age += dt;
+      if (rp.age >= rp.dur) ripples.splice(i, 1);
+    }
+    ctx.restore();
+  }
+
+  function drawCursorHead(ctx, bx, by, hx, hy, st) {
     const t = st.t || 0;
+    const dt = st.dt || 0.016;
     const v = voiceLevel(st);
     const pal = paletteFor(st);
     const busy = st.mode === 'think' || st.mode === 'talk' || st.mode === 'listen' || !!st.act;
-    const spinRate = st.mode === 'think' ? 2.6 : busy ? 1.2 : 0.45;
-    st.holoSpin = (st.holoSpin ?? 0) + spinRate * (st.dt || 0.016);
+    const spinRate = st.mode === 'think' ? 2.8 : busy ? 1.35 : 0.5;
+    st.holoSpin = (st.holoSpin ?? 0) + spinRate * dt;
     const spin = st.holoSpin;
+
+    // Smooth movement velocity for eye-tracking gaze & aerodynamic banking tilt
+    if (prevHead) {
+      const dxm = bx - prevHead.x;
+      const dym = by - prevHead.y;
+      const jump = Math.hypot(dxm, dym);
+      if (jump < 260) {
+        smoothVx = smoothVx * 0.78 + dxm * 0.22;
+        smoothVy = smoothVy * 0.78 + dym * 0.22;
+      } else {
+        smoothVx = 0;
+        smoothVy = 0;
+      }
+    }
+    prevHead = { x: bx, y: by };
 
     // Update smooth plasma velocity trail
     const last = trail[trail.length - 1];
@@ -227,16 +315,24 @@
     ctx.save();
     ctx.imageSmoothingEnabled = true;
 
-    // 1. Sleek tapered energy trail behind moving cursor-pet
+    // 1. Dual-layer tapered plasma trail behind moving JARVIS head
     if (trail.length > 2) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       for (let i = 1; i < trail.length; i++) {
         const u = i / trail.length;
         ctx.strokeStyle = pal.main;
-        ctx.globalAlpha = u * u * 0.36;
-        ctx.lineWidth = 0.8 + u * 2.6;
+        ctx.globalAlpha = u * u * 0.34;
+        ctx.lineWidth = 1.2 + u * 4.4;
         ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+        ctx.lineTo(trail[i].x, trail[i].y);
+        ctx.stroke();
+
+        ctx.strokeStyle = pal.bright;
+        ctx.globalAlpha = u * u * 0.45;
+        ctx.lineWidth = 0.5 + u * 1.4;
         ctx.beginPath();
         ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
         ctx.lineTo(trail[i].x, trail[i].y);
@@ -245,70 +341,162 @@
       ctx.restore();
     }
 
-    ctx.translate(bx, by);
+    const bob = Math.sin(t * 2.8) * (busy ? 0.8 : 1.5);
+    const tilt = clamp(smoothVx * 0.018, -0.22, 0.22);
+    const scale = 1 + (st.mode === 'talk' || st.mode === 'listen' ? v * 0.08 : 0);
+    const ringR = 23 * scale;
 
-    // 2. Subtle dark contrast disc + volumetric cyan glow
-    const r = 17 + (st.mode === 'talk' || st.mode === 'listen' ? v * 4.5 : 0);
-    const bg = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 1.45);
-    bg.addColorStop(0, 'rgba(0, 229, 255, 0.28)');
-    bg.addColorStop(0.55, 'rgba(3, 14, 24, 0.58)');
-    bg.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = bg;
+    ctx.translate(bx, by + bob);
+
+    // 2. Volumetric obsidian + Stark cyan holographic projection aura
+    const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, ringR * 1.5);
+    aura.addColorStop(0, 'rgba(0, 229, 255, 0.36)');
+    aura.addColorStop(0.55, 'rgba(3, 14, 26, 0.62)');
+    aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = aura;
     ctx.beginPath();
-    ctx.arc(0, 0, r * 1.45, 0, TAU);
+    ctx.arc(0, 0, ringR * 1.5, 0, TAU);
     ctx.fill();
 
-    // 3. Dual counter-rotating Stark optical reticle rings
-    drawSegmentedRing(ctx, r, 4, 0.36, spin, 1.7, pal.main, 0.92);
-    drawSegmentedRing(ctx, r * 0.68, 3, 0.62, -spin * 1.4, 1.15, pal.accent, busy ? 0.9 : 0.48);
-    drawTicks(ctx, r * 0.84, r * 0.94, 16, -spin * 0.3, 0.85, pal.bright, 0.5);
+    // 3. Counter-rotating holographic Stark halo rings & micro ticks
+    drawSegmentedRing(ctx, ringR, 4, 0.38, spin, 1.55, pal.main, 0.85);
+    drawSegmentedRing(ctx, ringR * 0.82, 3, 0.68, -spin * 1.45, 1.15, pal.accent, busy ? 0.92 : 0.48);
+    drawTicks(ctx, ringR * 1.06, ringR * 1.14, 16, -spin * 0.35, 0.85, pal.bright, 0.48);
 
-    // 4. Four diagonal lock-on targeting brackets (tighten when busy/acting)
-    const lock = busy ? r + 2.5 : r + 5.5;
+    // 4. Sculpted Animated Holographic JARVIS / Iron Man Head Silhouette
     ctx.save();
-    ctx.strokeStyle = pal.bright;
-    ctx.lineWidth = 1.4;
-    ctx.globalAlpha = 0.88;
-    for (let q = 0; q < 4; q++) {
-      const a = q * (TAU / 4) + TAU / 8;
-      ctx.save();
-      ctx.rotate(a);
+    ctx.rotate(tilt);
+    ctx.scale(scale, scale);
+
+    // Helmet outer contour (faceted Stark Mark faceplate)
+    const drawHelmetPath = () => {
       ctx.beginPath();
-      ctx.moveTo(lock, -3);
-      ctx.lineTo(lock + 3.5, 0);
-      ctx.lineTo(lock, 3);
+      ctx.moveTo(0, -16.5);      // top crown center
+      ctx.lineTo(9.5, -13.5);    // upper right brow bevel
+      ctx.lineTo(13.2, -5.5);    // right temple
+      ctx.lineTo(12.2, 4.2);     // right cheekbone
+      ctx.lineTo(7.4, 13.0);     // right jawline
+      ctx.lineTo(3.2, 16.0);     // right chin corner
+      ctx.lineTo(-3.2, 16.0);    // left chin corner
+      ctx.lineTo(-7.4, 13.0);    // left jawline
+      ctx.lineTo(-12.2, 4.2);    // left cheekbone
+      ctx.lineTo(-13.2, -5.5);   // left temple
+      ctx.lineTo(-9.5, -13.5);   // upper left brow bevel
+      ctx.closePath();
+    };
+
+    // Translucent holographic glass fill for contrast on light and dark wallpapers
+    const shell = ctx.createRadialGradient(0, -4, 1, 0, 2, 19);
+    shell.addColorStop(0, 'rgba(12, 54, 82, 0.86)');
+    shell.addColorStop(0.65, 'rgba(4, 18, 34, 0.90)');
+    shell.addColorStop(1, 'rgba(0, 210, 255, 0.32)');
+    drawHelmetPath();
+    ctx.fillStyle = shell;
+    ctx.fill();
+
+    // Glowing holographic helmet rim
+    ctx.strokeStyle = pal.main;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.95;
+    drawHelmetPath();
+    ctx.stroke();
+
+    // Inner forehead crest & faceted faceplate seam lines
+    ctx.strokeStyle = pal.bright;
+    ctx.lineWidth = 0.95;
+    ctx.globalAlpha = 0.62;
+    ctx.beginPath();
+    ctx.moveTo(-4.8, -14.8);
+    ctx.lineTo(-3.4, -7.2);
+    ctx.lineTo(3.4, -7.2);
+    ctx.lineTo(4.8, -14.8);
+    // Cheekplate seams
+    ctx.moveTo(-12.4, -2.5);
+    ctx.lineTo(-7.8, 3.2);
+    ctx.lineTo(-6.2, 11.2);
+    ctx.moveTo(12.4, -2.5);
+    ctx.lineTo(7.8, 3.2);
+    ctx.lineTo(6.2, 11.2);
+    ctx.stroke();
+
+    // Tactical amber cheek-vent accents (glow hot when thinking or acting)
+    ctx.strokeStyle = pal.accent;
+    ctx.lineWidth = 1.3;
+    ctx.globalAlpha = busy ? 0.92 : 0.46;
+    ctx.beginPath();
+    ctx.moveTo(-10.8, 1.8);
+    ctx.lineTo(-8.4, 5.4);
+    ctx.moveTo(10.8, 1.8);
+    ctx.lineTo(8.4, 5.4);
+    ctx.stroke();
+
+    // 5. Dual Glowing Optical Visor Eyes (track cursor movement + blink + flare)
+    const eyeOpen = clamp(st.open ?? 1, 0.14, 1);
+    const gazeX = clamp(smoothVx * 0.14 + (st.look?.[0] || 0) * 1.4, -1.9, 1.9);
+    const gazeY = clamp(smoothVy * 0.1 + (st.look?.[1] || 0) * 1.0, -1.2, 1.2);
+    const slant = st.mode === 'think' ? 1.4 : st.act === 'upset' ? 1.9 : 0.8;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const side of [-1, 1]) {
+      const ex = side * 5.2 + gazeX;
+      const ey = -2.2 + gazeY;
+      // Soft ocular bloom
+      const eg = ctx.createRadialGradient(ex, ey, 0.4, ex, ey, 5.6);
+      eg.addColorStop(0, '#ffffff');
+      eg.addColorStop(0.45, pal.main);
+      eg.addColorStop(1, 'rgba(0, 229, 255, 0)');
+      ctx.globalAlpha = 0.72 + v * 0.25;
+      ctx.fillStyle = eg;
+      ctx.beginPath();
+      ctx.arc(ex, ey, 5.6, 0, TAU);
+      ctx.fill();
+
+      // Razor-sharp angular Stark visor eye slit
+      const h = 1.85 * eyeOpen;
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.96;
+      ctx.beginPath();
+      ctx.moveTo(ex - side * 3.4, ey - h + slant * 0.4);
+      ctx.lineTo(ex + side * 3.1, ey - h - slant * 0.4);
+      ctx.lineTo(ex + side * 2.5, ey + h - slant * 0.25);
+      ctx.lineTo(ex - side * 2.9, ey + h + slant * 0.25);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 6. Voice-Reactive Holographic Jaw / Acoustic Core Equalizer
+    const bars = 5;
+    for (let i = 0; i < bars; i++) {
+      const off = (i - 2) * 2.3;
+      const wave = 0.35 + 0.65 * Math.abs(Math.sin(t * (st.mode === 'talk' ? 16 : 6) + i * 1.15));
+      const bh = 1.1 + v * 3.8 * wave * (1 - Math.abs(i - 2) * 0.18);
+      ctx.strokeStyle = i === 2 ? '#ffffff' : pal.main;
+      ctx.globalAlpha = 0.45 + v * 0.52;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(off, 8.6 - bh * 0.5);
+      ctx.lineTo(off, 8.6 + bh * 0.5);
       ctx.stroke();
-      ctx.restore();
     }
     ctx.restore();
 
-    // 5. Glowing center plasma aperture
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    const core = ctx.createRadialGradient(0, 0, 0, 0, 0, 6.5);
-    core.addColorStop(0, '#ffffff');
-    core.addColorStop(0.45, pal.main);
-    core.addColorStop(1, 'rgba(0, 229, 255, 0)');
-    ctx.fillStyle = core;
-    ctx.beginPath();
-    ctx.arc(0, 0, 6.5, 0, TAU);
-    ctx.fill();
-    ctx.restore();
+    ctx.restore(); // end helmet tilt/scale
 
-    // 6. Crisp directional laser pip toward click hotspot (hx, hy)
-    const dx = hx - bx, dy = hy - by;
+    // 7. Crisp directional targeting laser pip toward click hotspot (hx, hy)
+    const dx = hx - bx, dy = hy - (by + bob);
     const dist = Math.hypot(dx, dy);
-    if (dist > 4) {
+    if (dist > 5) {
       const ux = dx / dist, uy = dy / dist;
       ctx.save();
       ctx.strokeStyle = pal.accent;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.7;
       ctx.lineCap = 'round';
       ctx.shadowColor = pal.accent;
-      ctx.shadowBlur = 6;
+      ctx.shadowBlur = 7;
       ctx.beginPath();
-      ctx.moveTo(ux * (r + 1), uy * (r + 1));
-      ctx.lineTo(ux * Math.min(dist, r + 10), uy * Math.min(dist, r + 10));
+      ctx.moveTo(ux * (ringR + 1.5), uy * (ringR + 1.5));
+      ctx.lineTo(ux * Math.min(dist, ringR + 11), uy * Math.min(dist, ringR + 11));
       ctx.stroke();
       ctx.restore();
     }
@@ -319,28 +507,45 @@
   R.jarvisHolo = {
     draw(ctx, opts) {
       const { bx, by, R: rad, form, hx, hy, st } = opts;
+      const dt = st?.dt || 0.016;
+      drawRipples(ctx, dt);
       if (form === 'cursor') {
-        drawCursorReticle(ctx, bx, by, hx ?? bx - 14, hy ?? by - 14, st);
+        drawCursorHead(ctx, bx, by, hx ?? bx - 16, hy ?? by - 16, st);
       } else {
         drawSphere(ctx, bx, by, rad, st);
       }
     },
+    triggerClickRipple(x, y) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      ripples.push({ x, y, age: 0, dur: 0.55 });
+      if (ripples.length > 6) ripples.shift();
+    },
     bounds(bx, by, rad, form) {
-      const pad = form === 'cursor' ? 56 : Math.ceil(rad * 2.1 + 32);
+      const pad = form === 'cursor' ? 66 : Math.ceil(rad * 2.1 + 32);
       let x0 = bx - pad, y0 = by - pad, x1 = bx + pad, y1 = by + pad;
       if (form === 'cursor') {
         for (let i = 0; i < trail.length; i++) {
           const p = trail[i];
-          if (p.x - 16 < x0) x0 = p.x - 16;
-          if (p.y - 16 < y0) y0 = p.y - 16;
-          if (p.x + 16 > x1) x1 = p.x + 16;
-          if (p.y + 16 > y1) y1 = p.y + 16;
+          if (p.x - 18 < x0) x0 = p.x - 18;
+          if (p.y - 18 < y0) y0 = p.y - 18;
+          if (p.x + 18 > x1) x1 = p.x + 18;
+          if (p.y + 18 > y1) y1 = p.y + 18;
         }
+      }
+      for (let i = 0; i < ripples.length; i++) {
+        const rp = ripples[i];
+        if (rp.x - 56 < x0) x0 = rp.x - 56;
+        if (rp.y - 56 < y0) y0 = rp.y - 56;
+        if (rp.x + 56 > x1) x1 = rp.x + 56;
+        if (rp.y + 56 > y1) y1 = rp.y + 56;
       }
       return [x0, y0, x1, y1];
     },
     clearTrail() {
       trail.length = 0;
+      prevHead = null;
+      smoothVx = 0;
+      smoothVy = 0;
     },
   };
 })();

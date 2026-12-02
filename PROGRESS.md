@@ -3,9 +3,9 @@
 > Updated continuously after every milestone so any developer or coding agent can resume immediately.
 
 ## Current Status Summary
-- **Active Phase:** Phase 8 — Microsoft Edge MV3 Command Bridge Extension & Deep Browser Automation
+- **Active Phase:** Phase 9 — JARVIS v2 Deep Performance Optimization, Groq Cloud STT, Animated Cursor-Head & Future Backbone
 - **Active Branch:** `jarvis/dev` (base: `main` @ `a8f7211`, Roamies `v0.1.54`)
-- **Last Updated:** 2026-12-01 (UTC)
+- **Last Updated:** 2026-12-02 (UTC)
 
 ### Completed
 - [x] Cloned `https://github.com/KenKaiii/Roamies` to `/home/antigravity/Roamies` and created branch `jarvis/dev`.
@@ -47,10 +47,18 @@
   - Built `extensions/jarvis-edge/` (MV3 `manifest.json`, resilient `background.js` with 20s heartbeat + `chrome.alarms` keepalive, `content.js` semantic DOM/Shadow-DOM reader + React-safe form actor + HTML5 media controller + cyan Iron Man reticle + double-Esc kill switch, `safety.js` hardcoded password/OTP/card firewall, Stark-themed `sidepanel.{html,css,js}`, and high-DPI arc-reactor icons).
   - Built zero-dependency authenticated `127.0.0.1` RFC 6455 WebSocket bridge (`sidecar/jarvis_browser_bridge.mjs`) and 7-tool Edge AI suite (`sidecar/jarvis_browser_tools.mjs`).
   - Wired fast-path Edge voice shortcuts (`sidecar/jarvis_fastpath.mjs`), tray `Copy Edge Bridge Token`, and live Workplace HUD `EDGE LINK` badge (`showcase/hud/workplace.{html,css,js}`).
+- [x] **Phase 9 (JARVIS v2 Performance, Groq Cloud STT, Animated Cursor-Head & Future Backbone):**
+  - Fixed `voice-win/src/main.rs` `open_audio()` resetting user `micSensitivity` back to `0.5`, added Jarvis phonetic wake aliases (`wake.rs`), capped ONNX threads `8 -> 4`, tightened pause/tail timers, and added `--cloud-stt` / `--no-model` Low-RAM WAV export.
+  - Built multi-provider Cloud STT (`sidecar/jarvis_stt.mjs`: Groq `whisper-large-v3-turbo` default, OpenAI `gpt-transcribe`, Deepgram `nova-3`, instant local fallback + guaranteed temp WAV cleanup) and DPAPI key controls in `showcase/panel/panel.js`.
+  - Fixed SAPI/mic self-hearing & `nothing_heard` race (`sidecar/sidekick.mjs`) and upgraded `sidecar/jarvis_sapi.mjs` to a single persistent warm PowerShell SAPI worker with sentence-by-sentence streaming.
+  - Built `sidecar/jarvis_core.mjs` modular backbone (event bus, live token/latency/STT/RAM metrics, unified human-in-the-loop approval queue), live HUD `STT / TOKENS` pill, and cache-stable Token Saver (~60–65% fewer input tokens).
+  - Eliminated telemetry PowerShell/NVIDIA spikes (`sidecar/jarvis_telemetry.mjs`), HUD per-frame reflows (`showcase/hud/workplace.js` `ResizeObserver` + DPR 1.5 cap + hidden-tab pause), and cursor Win32 IPC spam (`src-tauri/src/main.rs` `geom_cache`).
+  - Upgraded cursor companion to animated High-DPI **Holographic JARVIS Cursor-Head** (`showcase/roamies/jarvis-holo.js`, `host.js`), smooth visible OS cursor glide + cyan click shockwaves (`hands-win/src/act.rs`, `src-tauri/src/main.rs`, `extensions/jarvis-edge/content.js`), and blocked terminal website/login commands (`sidecar/tools.mjs`, `sidecar/sidekick.mjs`).
 
 ### Pending (Windows 11 Verification)
-1. Apply the Edge extension patch on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`), rebuild the Windows installer, load `extensions\jarvis-edge` unpacked in `edge://extensions`, and pair once via tray **"Copy Edge Bridge Token"**.
-2. Configure live OAuth 2.0 Client IDs in `.env` when ready to connect Gmail / Outlook / Google Drive / Moodle.
+1. Apply `pradip-jarvis-v2-upgrade.patch` on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`), push to trigger GitHub Actions Build `#5`, install the new `.exe`, and reload `extensions\jarvis-edge` in `edge://extensions`.
+2. Paste free Groq API key (`https://console.groq.com/keys`) in **Settings → Listening → Speech Recognition → Groq → Add key**.
+3. Configure live OAuth 2.0 Client IDs / Cleaning Company automation bridge when ready for December–January deployment.
 
 ---
 

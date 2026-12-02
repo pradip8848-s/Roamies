@@ -71,12 +71,36 @@ pub fn type_text(s: &str) {
 
 pub fn move_to(x: f64, y: f64) {
     let (px, py) = pt_to_px(x, y);
+    let mut cur = POINT::default();
+    if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+        let dx = (px - cur.x) as f64;
+        let dy = (py - cur.y) as f64;
+        let dist = dx.hypot(dy);
+        if dist > 18.0 {
+            let steps = (dist / 28.0).clamp(8.0, 22.0) as i32;
+            // Subtle perpendicular arc gives an organic Iron Man glide instead of robotic straight teleport.
+            let arc = (dist * 0.06).min(28.0);
+            let nx = -dy / dist;
+            let ny = dx / dist;
+            for i in 1..=steps {
+                let u = i as f64 / steps as f64;
+                // Cubic ease-out
+                let ease = 1.0 - (1.0 - u).powi(3);
+                let curve = (std::f64::consts::PI * u).sin() * arc;
+                let ix = (cur.x as f64 + dx * ease + nx * curve).round() as i32;
+                let iy = (cur.y as f64 + dy * ease + ny * curve).round() as i32;
+                let _ = unsafe { SetCursorPos(ix, iy) };
+                ms(10);
+            }
+            return;
+        }
+    }
     let _ = unsafe { SetCursorPos(px, py) };
 }
 
 pub fn click(x: f64, y: f64) {
     move_to(x, y);
-    ms(40);
+    ms(45);
     send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
     ms(40);
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
@@ -233,8 +257,16 @@ impl Ctx {
         Ok(())
     }
     /// Presses an element, or clicks its middle if it can't be pressed. Scrolls it into view first.
+    /// When visible cursor mode is active (default unless ROAMIES_VISIBLE_CLICK=0), visibly glides to the
+    /// element and clicks it so Pradip sees JARVIS acting on screen rather than hidden background clicks.
     fn activate(&self, e: &Node) -> Result<(), String> {
         scroll_into_view(&e.el);
+        let visible = std::env::var("ROAMIES_VISIBLE_CLICK").map(|v| v != "0").unwrap_or(true);
+        if visible {
+            if let Some(f) = live_rect(&e.el).or(e.r) {
+                return self.real_click(f.mid_x(), f.mid_y());
+            }
+        }
         if press(&e.el) {
             return Ok(());
         }

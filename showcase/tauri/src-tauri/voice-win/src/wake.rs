@@ -49,15 +49,19 @@ impl WakeWord {
         }
         let mut cs = w.chars();
         self.custom = cs.next().map(|f| f.to_uppercase().chain(cs).collect());
-        self.names = vec![w];
+        self.names = if w == "jarvis" {
+            vec!["jarvis".into(), "jervis".into(), "jarviss".into(), "jarvas".into(), "jarviz".into(), "charvis".into()]
+        } else {
+            vec![w]
+        };
         true
     }
 
     /// Whether a heard word (within the allowed edits) is shaped like the name. Roamies keeps its own tuned rule.
     fn plausible(&self, heard: &str) -> bool {
-        match (&self.custom, self.names.first()) {
-            (Some(_), Some(n)) => heard.chars().next() == n.chars().next() && heard.chars().count() + 1 >= n.chars().count(),
-            _ => heard.starts_with('r') && heard.contains('m') && heard.chars().count() >= 5,
+        match &self.custom {
+            Some(_) => self.names.iter().any(|n| heard.chars().next() == n.chars().next() && heard.chars().count() + 1 >= n.chars().count()),
+            None => heard.starts_with('r') && heard.contains('m') && heard.chars().count() >= 5,
         }
     }
 

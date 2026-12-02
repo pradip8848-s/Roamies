@@ -929,17 +929,51 @@
     const v = state.voice;
     if (!v) return [group('Listening', 'Voice input isn’t available on this computer.', null)];
     const needs = (hint) => (v.on ? hint : 'Needs Voice control on');
+    const sttList = Array.isArray(v.sttProviders) && v.sttProviders.length
+      ? v.sttProviders
+      : [
+          { id: 'groq', name: 'Groq Whisper Large v3 Turbo', site: 'https://console.groq.com/keys', hasKey: false },
+          { id: 'openai', name: 'OpenAI GPT-Transcribe', site: 'https://platform.openai.com/api-keys', hasKey: false },
+          { id: 'deepgram', name: 'Deepgram Nova-3', site: 'https://console.deepgram.com/', hasKey: false },
+          { id: 'local', name: 'Local Parakeet (Offline)', site: null, hasKey: true },
+        ];
+    const sttId = v.sttProvider || 'groq';
+    const sttSel = sttList.find((p) => p.id === sttId) ?? sttList[0];
+    const sttKeyId = `stt-${sttSel.id}`;
     const tabs = [['talking', 'Talking'], ['handsfree', 'Hands-free']], t = pageTab('listening', tabs);
     const head = el('div', { className: 'mhead' }, tabRow('Listening', 'listen-panel', tabs, t, (id) => { ui.tabs.listening = id; }));
     return [head, tabPanel('listen-panel', t, t === 'talking'
-      ? group(null, 'Speak instead of typing.', null,
-        toggle('Voice control', v.download
-          ? (v.download.status === 'downloading' ? `Downloading the voice model… ${v.download.pct}%` : v.download.status === 'error' ? 'The download failed' : `Needs a ${v.download.size} download`)
-          : v.keys ? `Hold ${v.keys} to talk` : 'Press your talk shortcut to talk', v.on, () => act('voice'), 'voice'),
-        v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
-        micPicker(v),
-        v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
-        v.mac && v.on ? speakPicker(v) : null)
+      ? [
+          group(null, 'Speak instead of typing.', null,
+            toggle('Voice control', v.download
+              ? (v.download.status === 'downloading' ? `Downloading the voice model… ${v.download.pct}%` : v.download.status === 'error' ? 'The download failed' : `Needs a ${v.download.size} download`)
+              : v.keys ? `Hold ${v.keys} to talk` : 'Press your talk shortcut to talk', v.on, () => act('voice'), 'voice'),
+            v.download && v.download.status !== 'downloading' ? el('div', { className: 'links' }, link(v.download.status === 'error' ? 'Retry the download' : `Download (${v.download.size})`, () => act('voicedl'), { k: 'voicedl' })) : null,
+            micPicker(v),
+            v.mac ? toggle('Mute Mac while talking', 'Other sounds go quiet while you talk', v.mute, () => act('mutetalk'), 'mutetalk') : null,
+            v.mac && v.on ? speakPicker(v) : null),
+          group('Speech Recognition (Dictation)', 'ChatGPT-grade cloud accent recognition (~0.3 s) with instant offline fallback.', null,
+            picks('Speech engine', [
+              ['groq', 'Groq (Free/Fast)'],
+              ['openai', 'OpenAI'],
+              ['deepgram', 'Deepgram'],
+              ['local', 'Local Offline'],
+            ], sttId, (x) => act(`stt_provider:${x}`), 'stt_provider', {
+              groq: 'Whisper Large v3 Turbo (~0.3 s, free tier, best for English + accents).',
+              openai: 'OpenAI gpt-transcribe (~$0.0045/min).',
+              deepgram: 'Deepgram Nova-3 (~$0.0043/min, $200 free credit).',
+              local: '100% offline Parakeet ONNX on your PC.',
+            }),
+            sttSel.id !== 'local' ? el('div', { className: 'setting' },
+              el('span', {}, `${sttSel.name} key`,
+                el('small', { textContent: sttSel.hasKey ? `Saved & active (engine: ${(v.sttEngine || 'local').toUpperCase()})` : 'Not set — using Local Parakeet fallback until key is added' })),
+              el('span', { className: 'row-btns' },
+                sttSel.site ? link(sttSel.id === 'groq' ? 'Get free key' : 'Get key', () => send({ type: 'open_link', url: sttSel.site }), { k: `sttsite:${sttSel.id}` }) : null,
+                link(ui.key === sttKeyId ? 'Cancel' : sttSel.hasKey ? 'Change key' : 'Add key', () => toggleKey(sttKeyId), { k: `addkey:${sttKeyId}` }),
+                sttSel.hasKey ? link('Remove', () => act(`stt_key_clear:${sttSel.id}`), { k: `sttclear:${sttSel.id}`, danger: true }) : null)) : null,
+            sttSel.id !== 'local' ? keyForm(sttKeyId, sttSel.name, (key) => send({ type: 'panel_sttkey', provider: sttSel.id, key })) : null,
+            !v.mac ? toggle('Low-RAM Cloud Voice (saves ~900 MB)', 'Unloads the local speech model when Cloud STT is active (uses Talk keys & Auto-listen; disables wake word).', !!v.lowRamVoice, () => act('low_ram_voice'), 'low_ram_voice') : null),
+        ]
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         toggle('Live conversation', needs(v.wake ? 'Say the wake word or “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.' : 'Say “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.'), v.liveVoice, () => act('livevoice'), 'livevoice'),
@@ -948,19 +982,21 @@
           el('p', { className: 'sub', textContent: 'Mic waits for you' }),
           picks('Mic waits for you', v.listenChoices.map((s) => [String(s), `${s} s`]), String(v.listenSecs), (x) => act(`listensecs:${x}`), 'listensecs')) : null,
         toggle('Listen after reminders', needs('Mic opens after a reminder, so you can say “snooze 10 minutes”.'), v.snoozeListen, () => act('snoozelisten'), 'snoozelisten'),
-        v.wake ? toggle('Wake word', needs(v.wakeWord
-          ? (v.wakeState === 'listening' ? `Listening for “Hey ${v.wakeName || 'Roamies'}”.`
-            : v.wakeState === 'paused' ? `Paused while speaking (“Hey ${v.wakeName || 'Roamies'}”).`
-            : v.wakeState === 'mic_denied' ? 'Mic blocked — allow desktop apps in Windows Privacy.'
-            : v.wakeState === 'backoff' ? 'Retrying microphone…'
-            : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`)
-          : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
+        v.wake ? toggle('Wake word', needs(v.lowRamVoice && v.sttEngine !== 'local'
+          ? 'Disabled while Low-RAM Cloud Voice is on (turn off Low-RAM on Talking tab for “Hey Jarvis”).'
+          : v.wakeWord
+            ? (v.wakeState === 'listening' ? `Listening for “Hey ${v.wakeName || 'Roamies'}”.`
+              : v.wakeState === 'paused' ? `Paused while speaking (“Hey ${v.wakeName || 'Roamies'}”).`
+              : v.wakeState === 'mic_denied' ? 'Mic blocked — allow desktop apps in Windows Privacy.'
+              : v.wakeState === 'backoff' ? 'Retrying microphone…'
+              : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`)
+            : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
         v.wake ? el('div', { className: 'setting' }, el('span', {}, 'Wake word name', el('small', { textContent: `Hey ${v.wakeName || 'Roamies'}` })),
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null,
         v.wake ? el('p', { className: 'sub', textContent: 'Microphone sensitivity' }) : null,
         v.wake ? picks('Microphone sensitivity', [['0.2', 'Low'], ['0.5', 'Normal'], ['0.75', 'High'], ['0.95', 'Max']], String(v.micSensitivity ?? 0.5), (x) => act(`micsens:${x}`), 'micsens') : null,
         v.wake ? el('p', { className: 'sub', textContent: 'Pause before sending' }) : null,
-        v.wake ? picks('Pause before sending', [['1', '1 s'], ['1.5', '1.5 s'], ['2', '2 s'], ['3', '3 s']], String(v.pauseSecs ?? 1.5), (x) => act(`pausesecs:${x}`), 'pausesecs') : null))];
+        v.wake ? picks('Pause before sending', [['0.9', '0.9 s'], ['1', '1 s'], ['1.5', '1.5 s'], ['2', '2 s'], ['3', '3 s']], String(v.pauseSecs ?? 1), (x) => act(`pausesecs:${x}`), 'pausesecs') : null))];
   }
   // The keys that work from anywhere. On Wayland no app may hold its own, so it lists the commands to bind instead.
   const SHORTCUT_LABELS = { summon: 'Show or hide me', snap: 'Ask about an area', list: 'Your list' };
@@ -1065,6 +1101,8 @@
         state.gameMode != null ? toggle('Game mode', 'In a fullscreen game, I move to a panel at the edge of the screen.', state.gameMode, () => act('gamemode'), 'gamemode') : null,
         toggle('Allow file edits and commands', 'Change files and run commands', state.actions, () => act('actions'), 'actions'),
         state.actions ? toggle('Skip Allow prompts', 'Go ahead without asking first. Blocked steps stay blocked.', state.skipAllow, () => act('skipallow'), 'skipallow') : null,
+        toggle('Token Saver (~65% fewer tokens)', 'Trims heavy unused tool schemas & prompt size without breaking prompt caching.', state.tokenSaver !== false, () => act('token_saver'), 'token_saver'),
+        toggle('Visible Cursor Clicking', 'JARVIS glides visibly across the screen with a cyan click shockwave when acting.', state.visibleCursor !== false, () => act('visible_cursor'), 'visible_cursor'),
         state.recentActivity != null ? toggle('Recent activity', 'Keep a list of what you asked and what I did on Home, until I quit.', state.recentActivity, () => act('recentactivity'), 'recentactivity') : null,
         state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, I keep the how-to for next time.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
