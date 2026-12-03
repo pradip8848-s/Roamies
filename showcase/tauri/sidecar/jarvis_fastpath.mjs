@@ -16,8 +16,18 @@ const QUICK_OPENS = {
   notepad: { target: 'notepad', label: 'Notepad' },
   calculator: { target: 'calc', label: 'Calculator' },
   calc: { target: 'calc', label: 'Calculator' },
+  paint: { target: 'mspaint', label: 'Paint' },
+  'snipping tool': { target: 'ms-screenclip:', label: 'Snipping Tool' },
+  'task manager': { target: 'taskmgr', label: 'Task Manager' },
+  explorer: { target: 'explorer', label: 'File Explorer' },
+  'file explorer': { target: 'explorer', label: 'File Explorer' },
+  settings: { target: 'ms-settings:', label: 'Windows Settings' },
+  'windows settings': { target: 'ms-settings:', label: 'Windows Settings' },
+  terminal: { target: 'wt', label: 'Windows Terminal' },
+  powershell: { target: 'powershell', label: 'PowerShell' },
   moodle: { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
   'koi moodle': { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
+  canvas: { target: 'https://www.canva.com', label: 'Canva' },
   gmail: { target: 'https://mail.google.com', label: 'Gmail' },
   outlook: { target: 'https://outlook.office.com/mail/', label: 'Microsoft Outlook' },
   'google drive': { target: 'https://drive.google.com', label: 'Google Drive' },
@@ -25,8 +35,10 @@ const QUICK_OPENS = {
   'google calendar': { target: 'https://calendar.google.com', label: 'Google Calendar' },
   calendar: { target: 'https://calendar.google.com', label: 'Google Calendar' },
   youtube: { target: 'https://www.youtube.com', label: 'YouTube' },
+  'youtube music': { target: 'https://music.youtube.com', label: 'YouTube Music' },
   github: { target: 'https://github.com', label: 'GitHub' },
   chatgpt: { target: 'https://chatgpt.com', label: 'ChatGPT' },
+  claude: { target: 'https://claude.ai', label: 'Claude' },
   google: { target: 'https://www.google.com', label: 'Google' },
   whatsapp: { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
   'whatsapp web': { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
@@ -35,6 +47,9 @@ const QUICK_OPENS = {
   netflix: { target: 'https://www.netflix.com', label: 'Netflix' },
   canva: { target: 'https://www.canva.com', label: 'Canva' },
   linkedin: { target: 'https://www.linkedin.com', label: 'LinkedIn' },
+  discord: { target: 'https://discord.com/app', label: 'Discord' },
+  notion: { target: 'https://www.notion.so', label: 'Notion' },
+  teams: { target: 'https://teams.microsoft.com', label: 'Microsoft Teams' },
   'vs code': { target: 'code', label: 'VS Code' },
   vscode: { target: 'code', label: 'VS Code' },
 };
@@ -80,14 +95,59 @@ export function formatSydneyDate(now = new Date()) {
  * Returns null for anything complex so the full AI agent handles it normally.
  */
 export function matchFastCommand(rawText, now = new Date()) {
-  const t = clean(rawText).replace(/^(?:please\s+|can you\s+|could you\s+|jarvis\s+)+/, '').trim();
-  if (!t || t.length > 80) return null;
+  const t = clean(rawText)
+    .replace(/^(?:(?:hey|hi|ok|okay|yo)\s+)?(?:jarvis|jervis|jarviss|jarvas|jarviz|charvis|javis|jaris)\s+/, '')
+    .replace(/^(?:please\s+|can you\s+|could you\s+)+/, '')
+    .trim();
+  if (!t || t.length > 96) return null;
+
+  if (/^(?:stop|cancel|abort|never\s*mind|shut up|stop talking|be quiet|hold on|wait)$/.test(t)) {
+    return { kind: 'stop', reply: 'Stopped.' };
+  }
 
   if (/^(?:what(?:'s| is) the time|what time is it|current time|tell me the time)(?: in sydney| now)?$/.test(t)) {
     return { kind: 'reply', reply: `It's ${formatSydneyTime(now)} in Sydney.` };
   }
   if (/^(?:what(?:'s| is) (?:the |today'?s )?date|what day is (?:it|today)|today'?s date)$/.test(t)) {
     return { kind: 'reply', reply: `Today is ${formatSydneyDate(now)}.` };
+  }
+
+  // Instant screen drawing cleanup, Control Center, monitor layout, budget, lock screen & fresh chat
+  if (/^(?:clear|erase|wipe|hide|remove)\s+(?:all\s+)?(?:the\s+)?(?:drawing|drawings|ink|screen marks|annotations|blackboard|board)$/.test(t)) {
+    return { kind: 'clear_ink', reply: 'Wiped the board clean.' };
+  }
+  if (/^(?:open|show)\s+(?:the\s+)?(?:jarvis\s+)?(?:control\s*center|settings\s*panel|jarvis\s*panel|panel|jarvis\s*settings)$/.test(t)) {
+    return { kind: 'panel', action: 'open', reply: 'Opening the JARVIS Control Center.' };
+  }
+  if (/^(?:check|show|list)\s+(?:my\s+)?(?:monitors|displays|screens)$/.test(t)) {
+    return { kind: 'monitors', reply: 'Checking your display setup.' };
+  }
+  if (/^(?:check|show|what(?:'s| is))\s+(?:my\s+)?(?:token\s*(?:usage|budget|cost)|daily\s*(?:cost|budget)|api\s*spend)$/.test(t)) {
+    return { kind: 'budget', reply: 'Pulling up today’s token telemetry.' };
+  }
+  if (/^(?:lock\s+(?:my\s+|the\s+)?(?:pc|computer|screen|workstation))$/.test(t)) {
+    return { kind: 'lock', reply: 'Locking your workstation now.' };
+  }
+  if (/^(?:new\s+(?:chat|conversation|session)|fresh\s+start|clear\s+(?:this\s+)?chat)$/.test(t)) {
+    return { kind: 'new_chat', reply: 'Fresh slate ready, sir. What are we tackling?' };
+  }
+
+  // Workplace HUD commands ("setup my workplace", "open workplace HUD on monitor 2", "close workplace HUD")
+  const wpOpen = /^(?:set\s*up|setup|open|launch|start|show)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)(?:\s+(?:on\s+)?(?:monitor|screen|display)\s*(\d))?$/.exec(t);
+  if (wpOpen) {
+    const mon = wpOpen[1] ? Math.max(0, Number(wpOpen[1]) - 1) : null;
+    return { kind: 'workplace', action: 'open', monitor: mon, reply: mon != null ? `Setting up your JARVIS workplace on monitor ${mon + 1}.` : 'Setting up your JARVIS workplace now.' };
+  }
+  const wpMove = /^(?:move|put|pin)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|hud)\s+(?:to|on)\s+(?:monitor|screen|display)\s*(\d)$/.exec(t);
+  if (wpMove) {
+    const mon = Math.max(0, Number(wpMove[1]) - 1);
+    return { kind: 'workplace', action: 'move', monitor: mon, reply: `Moving your JARVIS workplace to monitor ${mon + 1}.` };
+  }
+  if (/^(?:close|hide|exit|shut down|turn off)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)$/.test(t)) {
+    return { kind: 'workplace', action: 'close', monitor: null, reply: 'Closing your workplace HUD.' };
+  }
+  if (/^(?:switch|toggle)\s+(?:hud|centerpiece|jarvis)\s+(?:mode|core|bust|view)$/.test(t)) {
+    return { kind: 'workplace', action: 'toggle_center', monitor: null, reply: 'Switching HUD centerpiece view.' };
   }
 
   const openMatch = /^(?:open|launch|start)\s+(.+)$/.exec(t);
@@ -116,30 +176,15 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'media', action: 'media_prev', repeat: 1, reply: 'Previous track.' };
   }
 
-  // Workplace HUD commands ("setup my workplace", "open workplace HUD on monitor 2", "close workplace HUD")
-  const wpOpen = /^(?:set\s*up|setup|open|launch|start|show)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)(?:\s+(?:on\s+)?(?:monitor|screen|display)\s*(\d))?$/.exec(t);
-  if (wpOpen) {
-    const mon = wpOpen[1] ? Math.max(0, Number(wpOpen[1]) - 1) : null;
-    return { kind: 'workplace', action: 'open', monitor: mon, reply: mon != null ? `Setting up your JARVIS workplace on monitor ${mon + 1}.` : 'Setting up your JARVIS workplace now.' };
-  }
-  const wpMove = /^(?:move|put|pin)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|hud)\s+(?:to|on)\s+(?:monitor|screen|display)\s*(\d)$/.exec(t);
-  if (wpMove) {
-    const mon = Math.max(0, Number(wpMove[1]) - 1);
-    return { kind: 'workplace', action: 'move', monitor: mon, reply: `Moving your JARVIS workplace to monitor ${mon + 1}.` };
-  }
-  if (/^(?:close|hide|exit|shut down|turn off)\s+(?:my\s+)?(?:(?:work\s*place|workspace)(?:\s+hud)?|jarvis\s+hud|command\s+center|hud)$/.test(t)) {
-    return { kind: 'workplace', action: 'close', monitor: null, reply: 'Closing your workplace HUD.' };
-  }
-  if (/^(?:switch|toggle)\s+(?:hud|centerpiece|jarvis)\s+(?:mode|core|bust|view)$/.test(t)) {
-    return { kind: 'workplace', action: 'toggle_center', monitor: null, reply: 'Switching HUD centerpiece view.' };
-  }
-
   // Microsoft Edge Extension fast-path commands (~0.1s, zero LLM tokens)
   if (/^(?:open (?:a )?)?new tab$/.test(t)) {
     return { kind: 'edge', method: 'manage_tabs', params: { op: 'open' }, reply: 'Opening a new tab.' };
   }
   if (/^close (?:this |current |the )?tab$/.test(t)) {
     return { kind: 'edge', method: 'manage_tabs', params: { op: 'close' }, reply: 'Closing this tab.' };
+  }
+  if (/^duplicate (?:this |current |the )?tab$/.test(t)) {
+    return { kind: 'edge', method: 'manage_tabs', params: { op: 'duplicate' }, reply: 'Duplicated that tab.' };
   }
   if (/^(?:reopen|restore) (?:the )?(?:last |closed )?tab$/.test(t)) {
     return { kind: 'edge', method: 'manage_tabs', params: { op: 'reopen_closed' }, reply: 'Reopening your last closed tab.' };
@@ -192,6 +237,22 @@ export function matchFastCommand(rawText, now = new Date()) {
   }
   if (/^(?:play|resume) (?:the )?video$/.test(t)) {
     return { kind: 'edge', method: 'media', params: { command: 'play' }, reply: 'Playing video.' };
+  }
+  if (/^(?:toggle|turn on|turn off)\s+(?:video\s+)?(?:captions|subtitles)$/.test(t)) {
+    return { kind: 'edge', method: 'media', params: { command: 'captions' }, reply: 'Toggled captions.' };
+  }
+  if (/^(?:full\s*screen|exit full\s*screen)\s+(?:the\s+)?video$/.test(t)) {
+    return { kind: 'edge', method: 'media', params: { command: 'fullscreen' }, reply: 'Toggled fullscreen.' };
+  }
+  if (/^(?:skip|jump)\s+(?:forward|ahead)(?:\s+(\d+)\s*seconds?)?$/.test(t)) {
+    const m = /(\d+)/.exec(t);
+    const sec = m ? Math.min(300, Math.max(5, Number(m[1]))) : 15;
+    return { kind: 'edge', method: 'media', params: { command: 'seek', deltaSeconds: sec }, reply: `Skipped ahead ${sec} seconds.` };
+  }
+  if (/^(?:rewind|go back|skip back)(?:\s+(\d+)\s*seconds?)?$/.test(t)) {
+    const m = /(\d+)/.exec(t);
+    const sec = m ? Math.min(300, Math.max(5, Number(m[1]))) : 15;
+    return { kind: 'edge', method: 'media', params: { command: 'seek', deltaSeconds: -sec }, reply: `Rewound ${sec} seconds.` };
   }
   if (/^(?:normal|regular)\s+(?:video\s+)?speed$/.test(t)) {
     return { kind: 'edge', method: 'media', params: { command: 'set_speed', speed: 1 }, reply: 'Video speed set to 1x.' };

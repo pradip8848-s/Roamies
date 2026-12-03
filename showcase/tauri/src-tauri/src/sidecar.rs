@@ -75,6 +75,7 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
             return;
         }
     };
+    assign_to_job(&child);
     *app.state::<Sidecar>().0.lock().unwrap() = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let pid = child.id();
@@ -108,6 +109,99 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
         let _ = app.run_on_main_thread(move || spawn_sidecar(&app2));
     });
 }
+
+// Windows: assign internal helper children (roamies-node, roamies-voice) to one Win32 Job Object with
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK so a crash or Task Manager kill
+// never leaves zombie helpers holding port 47321 or WASAPI locks, while apps opened by the user can break away.
+#[cfg(windows)]
+#[repr(C)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    _pad1: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    _pad2: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+fn win_job_handle() -> isize {
+    use std::sync::OnceLock;
+    static JOB: OnceLock<isize> = OnceLock::new();
+    *JOB.get_or_init(|| {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+        const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> isize;
+            fn SetInformationJobObject(job: isize, class: u32, info: *const std::ffi::c_void, len: u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return 0;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return 0;
+            }
+            job
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn assign_to_job(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    }
+    let job = win_job_handle();
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(job, child.as_raw_handle() as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn assign_to_job(_child: &std::process::Child) {}
 
 // macOS: the sidecar leads its own process group, so if it's killed outright (force quit, out of memory) the Claude
 // Code it started goes too; on any normal exit Node ends it itself. Not Linux: apps opened there with xdg-open or gio

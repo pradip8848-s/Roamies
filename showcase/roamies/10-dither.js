@@ -900,11 +900,14 @@
           const [cx0, cy0, cx1, cy1] = rect;
           const sx = cx0 * K, sy = cy0 * K, sw = (cx1 - cx0) * K, sh = (cy1 - cy0) * K;
           const X = cx0 * P, Y = cy0 * P, DW = (cx1 - cx0) * P, DH = (cy1 - cy0) * P;
-          octx.putImageData(img, 0, 0, sx, sy, sw, sh);
-          ctx.imageSmoothingEnabled = false;
+          const holoOnly = look === 'jarvis' && !!window.Roamie.jarvisHolo;
+          if (!holoOnly) {
+            octx.putImageData(img, 0, 0, sx, sy, sw, sh);
+            ctx.imageSmoothingEnabled = false;
+          }
           // Following the cursor: the whole LED layer (and the text drawn over it) slides by the part of a cell
           // the body is past its grid cell, so it glides with the cursor instead of hopping a cell at a time.
-          const glide = !!m.drive && (pres.state === 'shown' || pres.state === 'in');
+          const glide = !holoOnly && !!m.drive && (pres.state === 'shown' || pres.state === 'in');
           ctx.save();
           // Snapped to whole screen pixels: a part-pixel shift resamples the dots unevenly, so they'd shimmer.
           const dpr = env.dpr || 1;
@@ -919,19 +922,16 @@
             ctx.save();
             ctx.translate(bx, by - mx.lift); ctx.rotate(mx.rot); ctx.scale(Math.max(mx.sx, 0.0001), Math.max(mx.sy, 0.0001)); ctx.translate(-bx, -by);
           }
-          if (!crt || crt.sx > 0.01) ctx.drawImage(off, sx, sy, sw, sh, X, Y, DW, DH);
-          if (look === 'jarvis' && window.Roamie.jarvisHolo && (!crt || crt.sx > 0.01)) {
-            ctx.save();
-            if (glide) ctx.translate(-glx, -gly);
+          if (!holoOnly && (!crt || crt.sx > 0.01)) ctx.drawImage(off, sx, sy, sw, sh, X, Y, DW, DH);
+          if (holoOnly && (!crt || crt.sx > 0.01)) {
             window.Roamie.jarvisHolo.draw(ctx, { bx, by, R, form, hx: bx - AX * P, hy: by - AY * P, st: jst });
-            ctx.restore();
           }
-          if (crt && crt.flash > 0.01 && crt.sx > 0.01) {
+          if (!holoOnly && crt && crt.flash > 0.01 && crt.sx > 0.01) {
             // over-exposed tube warming up / cooling down
             ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = crt.flash * 0.85;
             ctx.drawImage(off, sx, sy, sw, sh, X, Y, DW, DH); ctx.restore();
           }
-          if (bloom && (!crt || crt.sx > 0.01)) {
+          if (!holoOnly && bloom && (!crt || crt.sx > 0.01)) {
             const bw = (cx1 - cx0) / 4, bh = (cy1 - cy0) / 4;
             bctx.clearRect(0, 0, Math.ceil(bw) + 1, Math.ceil(bh) + 1);
             bctx.imageSmoothingEnabled = true;

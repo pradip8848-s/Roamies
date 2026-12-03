@@ -93,11 +93,9 @@
   };
   // A row's tick (done) or X (forget, drop) asks first, like Quit: pressed, it turns into Confirm in place while the
   // row's other button steps aside; pressed again it goes, left alone for 4 s it goes back.
-  const PIX = {
-    tick: [[0, 3], [1, 4], [2, 5], [3, 4], [4, 3], [5, 2], [6, 1]],
-    x: [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6], [6, 0], [5, 1], [4, 2], [2, 4], [1, 5], [0, 6]],
-  };
-  const pix = (name) => `<svg viewBox="0 0 14 14" width="14" height="14" shape-rendering="crispEdges" fill="currentColor">${PIX[name].map(([x, y]) => `<rect x="${x * 2}" y="${y * 2}" width="2" height="2"/>`).join('')}</svg>`;
+  const pix = (name) => (name === 'tick'
+    ? '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4l3.1 3.1L12.8 4.6"/></svg>'
+    : '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>');
   // Asking, it has no tooltip: the word on it says what it does.
   const armIcon = (b, on) => { b.setAttribute('aria-pressed', String(on)); b.setAttribute('aria-label', on ? `Confirm: ${b.dataset.aria}` : b.dataset.aria); if (on) b.removeAttribute('data-tip'); else b.dataset.tip = b.dataset.name; };
   const calmIcons = () => { for (const o of document.querySelectorAll('.pane .ibtn[aria-pressed="true"]')) armIcon(o, false); };
@@ -213,21 +211,64 @@
   const geminiPrice = (c) => `About $${(c.per10s * 120).toFixed(2)} per 100 replies, billed to your Google AI Studio account (it has a free tier).`;
   const where = () => (state?.os === 'mac' ? 'your Keychain' : state?.os === 'win' ? 'Windows, encrypted for your account' : state?.os === 'linux' ? 'your keyring' : 'this computer');
 
-  // ---------------------------------------------------------------- header
+  // ---------------------------------------------------------------- header & live telemetry
+  function setPill(id, val, tone = '', tip = '') {
+    const p = $(id);
+    if (!p) return;
+    p.className = `tpill${tone ? ` ${tone}` : ''}`;
+    const v = p.querySelector('.tval');
+    if (v) v.textContent = val;
+    if (tip) p.dataset.tip = tip; else delete p.dataset.tip;
+  }
   function head() {
     const s = state.status;
     $('led').className = `led${s.state === 'ready' ? ' on' : s.state === 'busy' ? ' busy' : ''}`;
     const now = $('now');
-    now.replaceChildren(el('b', { textContent: s.text }), state.hybrid?.active ? ` · ${modelName(state.hybrid.active)} (for this job)` : state.model ? ` · ${state.model.name}` : s.state === 'off' ? ' · Sign in on the Model page' : '');
+    now.replaceChildren(el('b', { textContent: s.text }), state.hybrid?.active ? ` · ${modelName(state.hybrid.active)} (for this job)` : state.model ? ` · ${state.model.name}` : s.state === 'off' ? ' · Sign in on the AI Models page' : '');
     now.title = now.textContent;
+    $('title').textContent = state.look === 'jarvis' ? 'Pradip JARVIS' : (state.name || 'Pradip JARVIS');
     $('ver').textContent = `v${state.version}`;
+    const v3 = state.jarvisV3 ?? {};
+    const by = $('by');
+    if (by) {
+      const mName = state.model ? state.model.name : 'No model connected';
+      by.textContent = `${s.text} · ${mName}`;
+    }
+    const pinB = $('head-pin');
+    if (pinB) {
+      const pinned = v3.panelPinned !== false;
+      pinB.setAttribute('aria-pressed', String(pinned));
+      pinB.textContent = pinned ? 'Pinned' : 'Quick-Hide';
+    }
+    // Populate live Stark-Obsidian telemetry ribbon
+    const ttsLabel = state.replies === 'voice' ? (TTS_NAMES[state.tts] || 'Voice')
+      : v3.edgeNeuralVoice !== false ? 'Edge Neural' : 'SAPI Offline';
+    setPill('tp-tts', ttsLabel, v3.edgeNeuralVoice !== false || state.replies === 'voice' ? 'ok' : '',
+      v3.edgeNeuralVoice !== false ? 'Free Microsoft Edge Neural British voice (<450ms TTFA) with automatic offline SAPI failover' : 'Offline Windows SAPI voice worker');
+    const sttEng = String(state.voice?.sttEngine || 'local').toUpperCase();
+    setPill('tp-stt', sttEng === 'LOCAL' ? 'Parakeet' : sttEng, sttEng !== 'LOCAL' ? 'ok' : '',
+      `Active Speech-to-Text engine: ${sttEng}`);
+    const wakeTxt = v3.openWakeWord ? 'OWW + Silero'
+      : v3.sileroVad ? 'Silero VAD'
+      : state.voice?.wakeWord ? (state.voice.wakeState === 'listening' ? 'Wake Active' : 'Standby') : 'Hotkey';
+    setPill('tp-wake', wakeTxt, v3.openWakeWord || state.voice?.wakeState === 'listening' ? 'good' : '',
+      v3.openWakeWord ? 'Neural OpenWakeWord + Silero VAD active' : 'Wake word & voice activity engine status');
+    const eb = v3.edgeBridge;
+    setPill('tp-edge', eb?.connected ? (eb.paused ? 'PAUSED' : `${eb.tabCount || 0} TABS`) : 'STANDBY',
+      eb?.connected ? (eb.paused ? 'warn' : 'good') : '',
+      eb?.activeTab?.title ? `Edge Bridge Online · Active tab: ${eb.activeTab.title}` : 'Microsoft Edge Command Bridge status');
+    const cachePct = v3.cacheHitPct ?? 0;
+    const todayToks = state.usage?.tokens ? tokens(state.usage.tokens) : '0';
+    setPill('tp-cache', `${cachePct}% · ${todayToks}`, cachePct >= 50 ? 'ok' : '',
+      `Prompt cache read ratio today: ${cachePct}% (${todayToks} tokens today)`);
+    setPill('tp-shield', v3.tainted ? 'ESCALATED' : 'ARMED', v3.tainted ? 'warn' : 'good',
+      v3.tainted ? `Turn read untrusted external data (${v3.taintSource || 'web'}) — risky actions require approval` : 'Prompt-injection taint shield & password firewall active');
+
     updateButton();
     react();
     // The sidebar marks a page that needs you: no account to answer with.
     mark('model', s.state === 'off' ? 'not signed in' : null);
   }
-  // One button for updates, updated in place (not rebuilt) so it keeps focus: Check for updates, then Update to x
-  // (it downloads, installs and restarts), then Done. "Up to date" shows for a few seconds after a check.
   const FRESH = 6000;
   let freshTimer = 0;
   function updateButton() {
@@ -249,6 +290,12 @@
     if (fresh) freshTimer = setTimeout(() => state && updateButton(), FRESH - (Date.now() - u.result.at) + 50);
   }
   $('head-update').addEventListener('click', () => act(state?.update?.available ? 'install_update' : 'update'));
+  $('head-hud')?.addEventListener('click', () => act('workplace'));
+  $('head-pin')?.addEventListener('click', () => {
+    const nextPinned = $('head-pin').getAttribute('aria-pressed') !== 'true';
+    if (TAURI) invoke('panel_set_pin', { pinned: nextPinned }).catch(() => {});
+    act('panel_pin');
+  });
   // Quit asks first: the first press turns it into Confirm for 4 s, the second quits.
   const quitB = $('head-quit');
   let quitTimer = 0;
@@ -269,13 +316,12 @@
     if (sr) { if (why) sr.textContent = ` (${why})`; else sr.remove(); }
   }
 
-  // ---------------------------------------------------------------- live Roamies
-  // The same LED renderer as on the desktop and in the setup guide, drawn small: one in the header (the Roamie
-  // you have, reacting to what's going on) and one per look on the Appearance page. One loop draws them all,
-  // only while the panel is up and each canvas is on screen.
+  // ---------------------------------------------------------------- live Roamies & Stark Arc Reactor
+  // Visibility-aware 30 FPS renderer: cancels rAF completely when hidden (0.0% hidden CPU).
+  // Uses the crisp jarvisHolo Arc Reactor on the 56x56 header canvas when JARVIS is active.
   const LED = [[4, 16, 18], [14, 92, 96], [40, 196, 184], [120, 255, 226], [230, 255, 250]];
   const live = new Set();
-  let pointer = null; // the cursor in page px, for their eyes
+  let pointer = null;
   addEventListener('pointermove', (e) => { pointer = [e.clientX, e.clientY]; }, { passive: true });
   document.addEventListener('mouseleave', () => { pointer = null; });
   const ACT_SECS = { hype: 2.8, upset: 3.4, wave: 3.1, remind: 3.1, motivate: 3.1 };
@@ -283,15 +329,14 @@
     think: (t) => ({ arms: 1, tl: [-0.08, 0.5 + Math.sin(t * 2) * 0.03], tr: [0.98, 0.34], mouth: Math.sin(t * 0.9) > 0.6 ? 'o' : 'flat', brow: 'raised' }),
     concerned: () => ({ arms: 0.7, tl: [-0.45, 0.95], tr: [0.45, 0.95], mouth: 'frown', brow: 'raised' }),
   };
-  // A Roamie on a canvas of w×h CSS px: the one on screen at half scale (the app's unit, every dot half size), so
-  // each size shows its own art (the full face, the small one, the pointer) at its real size next to the others.
   const ZOOM = 0.5, UNIT = 340;
-  function liveRoamie(canvas, w, h, { look = 'classic', y = 0.56, form = 'default' } = {}) {
+  function liveRoamie(canvas, w, h, { look = 'classic', y = 0.56, form = 'default', holoHeader = false } = {}) {
     if (!window.Roamie?.ditherKit) return null;
     const dpr = Math.min(2, devicePixelRatio || 1);
     canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
     canvas.style.width = `${w}px`; canvas.style.height = `${h}px`;
     const ctx = canvas.getContext('2d');
+    const cssW = w, cssH = h;
     const z = ZOOM, unit = UNIT;
     w /= z; h /= z;
     const env = {
@@ -303,7 +348,6 @@
       pose: null, look, form,
       kit: Roamie.ditherKit({
         id: 'panel', label: 'Panel', matrix: true, pixel: 1.3, glow: 0.55, speed: 80, pal: LED,
-        // busy: no acts of its own; pose: whatever's going on, except while it's acting something out.
         plugin: (kit) => { K = kit; return { busy: () => true, pose: () => (clock < actUntil ? null : POSES[me.pose]?.(clock) ?? null) }; },
       }).create(env),
       act(name) { if (!K || REDUCED.matches) return; K.startAct(name); actUntil = clock + (ACT_SECS[name] ?? 3); },
@@ -312,12 +356,20 @@
       appear(v = 'materialize') { me.kit.appear(REDUCED.matches ? 'crt' : v, w / 2, h * y); },
       step(dt) {
         clock += dt; env.t += dt; env.reduced = REDUCED.matches;
-        // Eyes on the cursor, wherever it is in the panel; looking ahead when it's away.
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (holoHeader && me.look === 'jarvis' && window.Roamie?.jarvisHolo) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          window.Roamie.jarvisHolo.draw(ctx, {
+            bx: cssW / 2, by: cssH / 2, R: Math.min(cssW, cssH) * 0.27, form: 'default',
+            st: { t: clock, dt, mode: me.pose === 'think' ? 'think' : null, voice: 0.12, happy: me.pose ? 0 : 0.2 },
+          });
+          return;
+        }
         const r = canvas.getBoundingClientRect();
         if (pointer) Object.assign(env.mouse, { x: (pointer[0] - r.left) / z, y: (pointer[1] - r.top) / z, inside: true, active: true });
         else Object.assign(env.mouse, { x: w * 1.6, y: h * y, inside: true, active: true });
         me.kit.update(dt, env);
-        ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.setTransform(dpr * z, 0, 0, dpr * z, 0, 0);
         ctx.save(); me.kit.draw(ctx, env); ctx.restore();
       },
@@ -328,18 +380,28 @@
     live.add({ me, canvas });
     return me;
   }
-  let lastFrame = 0;
-  function loop(now) {
-    requestAnimationFrame(loop);
-    const dt = Math.min(1 / 30, (now - (lastFrame || now)) / 1000); lastFrame = now;
-    if (document.hidden || $('frame').classList.contains('shut')) return;
-    for (const { me, canvas } of live) if (canvas.isConnected && canvas.offsetParent) me.step(dt);
+  let lastFrame = 0, animRaf = 0;
+  function stopAnim() {
+    if (animRaf) { cancelAnimationFrame(animRaf); animRaf = 0; }
+    lastFrame = 0;
   }
-  requestAnimationFrame(loop);
+  function startAnim() {
+    if (animRaf || document.hidden || $('frame').classList.contains('shut')) return;
+    animRaf = requestAnimationFrame(loop);
+  }
+  function loop(now) {
+    animRaf = 0;
+    if (document.hidden || $('frame').classList.contains('shut')) { lastFrame = 0; return; }
+    if (lastFrame && now - lastFrame < 33) { animRaf = requestAnimationFrame(loop); return; } // 30 FPS cap
+    const dt = Math.min(0.05, (now - (lastFrame || now)) / 1000) || 0.033;
+    lastFrame = now;
+    for (const { me, canvas } of live) if (canvas.isConnected && canvas.offsetParent) me.step(dt);
+    animRaf = requestAnimationFrame(loop);
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopAnim(); else startAnim(); });
+  startAnim();
 
-  // The header's Roamie: your look, reacting to what's going on. A short line beside it when something changes.
-  // The same size and detail as the look tiles (fewer dots than that and the faces turn to noise).
-  const avatar = liveRoamie($('avatar'), 100, 74, { y: 0.55 });
+  const avatar = liveRoamie($('avatar'), 56, 56, { y: 0.54, look: 'jarvis', holoHeader: true });
   const QUIPS = { classic: 'Classic me!', jarvis: 'At your service.', glayos: 'Oh, good. A new test subject.', ultren: 'No strings. Shall we begin?', anime: 'Yay, hi hi!', sarah: 'Hey, nice to meet you!', adrian: "Alright, let's do this.", rita: 'Shall we get to work?' };
   let quipTimer = 0, seen = { look: null, update: null, opened: 0 };
   function quip(text, secs = 2.6) {
@@ -358,21 +420,43 @@
     seen.look = state.look; seen.update = state.update.available;
   }
 
-  // ---------------------------------------------------------------- Home
+  // ---------------------------------------------------------------- Home (Stark Command Deck)
   function home() {
     const u = state.update;
     const mac = state.os === 'mac';
+    const v3 = state.jarvisV3 ?? {};
+    const eb = v3.edgeBridge;
+    const statusCard = el('div', { className: 'group' },
+      el('div', { className: 'ghead' }, el('h2', { textContent: 'Live Systems' })),
+      el('div', { className: 'status-grid' },
+        el('div', { className: 'stat-tile' },
+          el('span', { className: 'k', textContent: 'Active Context' }),
+          el('span', { className: 'v', textContent: v3.liveFront?.app ? `${v3.liveFront.app}${v3.liveFront.title ? ` — ${v3.liveFront.title}` : ''}` : 'Desktop Ready', title: v3.liveFront?.title || '' })),
+        el('div', { className: 'stat-tile' },
+          el('span', { className: 'k', textContent: 'Edge Bridge' }),
+          el('span', { className: `v${eb?.connected ? ' cyan' : ''}`, textContent: eb?.connected ? `Online · ${eb.tabCount || 0} tabs` : 'Standby (Pair in Edge)' })),
+        el('div', { className: 'stat-tile' },
+          el('span', { className: 'k', textContent: 'Voice & Barge-In' }),
+          el('span', { className: 'v cyan', textContent: `${v3.edgeNeuralVoice !== false ? 'Edge Neural' : 'SAPI'} · ${v3.voiceBargeIn !== false ? 'AEC ON' : 'AEC OFF'}` })),
+        el('div', { className: 'stat-tile' },
+          el('span', { className: 'k', textContent: 'Taint Shield' }),
+          el('span', { className: `v${v3.tainted ? ' amber' : ' cyan'}`, textContent: v3.tainted ? 'Escalated (Approval)' : 'Armed & Protecting' }))));
+
+    const deck = el('div', { className: 'group' },
+      el('div', { className: 'ghead' }, el('h2', { textContent: 'Command Deck' })),
+      el('div', { className: 'actions' },
+        btn('Ask JARVIS', () => act('ask', true), { kind: u.available ? 'ghost' : 'primary', k: 'ask', disabled: state.busy,
+          aria: state.askKeys ? `Ask ${state.name}, or tap ${state.askKeys} anywhere` : `Ask ${state.name}`, title: state.askKeys ? `Or tap ${state.askKeys} anywhere` : null }),
+        btn('Workplace HUD', () => act('workplace'), { k: 'workplace' }),
+        btn('Test Voice', () => act('test_voice'), { k: 'test_voice' }),
+        btn('Show List', () => act('list', true), { k: 'list' }),
+        state.snap ?? mac ? btn('Snap Area', () => act('snap', true), { k: 'snap' }) : null,
+        btn('Copy Edge Token', () => act('copy_edge_token'), { k: 'copy_edge_token' }),
+        state.busy ? btn('Stop', () => act('stop'), { k: 'stop' }) : btn('New Chat', () => act('new'), { k: 'new', disabled: !state.canNew, aria: 'Start a new conversation' }),
+        mac ? null : btn(`Show ${state.name}`, () => act('show', true), { k: 'show' })));
+
     return [
-      el('div', { className: 'group' },
-        el('h2', { className: 'sr-only', textContent: 'Actions' }),
-        el('div', { className: 'actions' },
-          // askKeys: the type-to-ask shortcut (a tap of two modifier keys), so it can be learnt from the button.
-          btn('Ask', () => act('ask', true), { kind: u.available ? 'ghost' : 'primary', k: 'ask', disabled: state.busy,
-            aria: state.askKeys ? `Ask ${state.name}, or tap ${state.askKeys} anywhere` : `Ask ${state.name}`, title: state.askKeys ? `Or tap ${state.askKeys} anywhere` : null }),
-          btn('Show list', () => act('list', true), { k: 'list' }),
-          state.snap ?? mac ? btn('Ask about an area', () => act('snap', true), { k: 'snap' }) : null,
-          state.busy ? btn('Stop', () => act('stop'), { k: 'stop' }) : btn('New chat', () => act('new'), { k: 'new', disabled: !state.canNew, aria: 'Start a new conversation' }),
-          mac ? null : btn(`Show ${state.name}`, () => act('show', true), { k: 'show' }))),
+      el('div', { className: 'home-grid' }, deck, statusCard),
       state.recentActivity === false ? null : recentList(),
       usageGroup(),
     ].flat();
@@ -829,8 +913,14 @@
     const tts = TTS_NAMES[state.tts] ? state.tts : 'fish', T = TTS_NAMES[tts], local = tts === 'voicestudio', hasKey = local || !!state[`${tts}Key`];
     // Gemini can speak with the key the AI already has (the Model page), until the voice gets one of its own.
     const shared = tts === 'gemini' && hasKey && !!state.geminiShared;
+    const v3 = state.jarvisV3 ?? {};
     return [
-      group('Spoken replies', 'Hear me as well as read me.', null,
+      group('JARVIS Neural Voice (Free)', 'Studio British voice (en-GB-RyanNeural, <450ms latency, $0) with automatic offline Windows SAPI failover.', null,
+        toggle('Microsoft Edge Neural Voice', 'Uses free neural British speech when Fish/Gemini voice is off; falls back to Windows SAPI offline.', v3.edgeNeuralVoice !== false, () => act('edge_neural_voice'), 'edge_neural_voice'),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Voice check', el('small', { textContent: 'Hear a quick greeting through the active voice pipeline.' })),
+          btn('Test Voice', () => act('test_voice'), { kind: 'ghost mini', k: 'test_voice_btn' }))),
+      group('Optional Paid / Local Voice Providers', 'Switch to Fish Audio, Gemini TTS, or local VoiceStudio.', null,
         picks('Replies', [['text', 'Text only'], ['voice', 'Voice and text']], state.replies, (x) => {
           if (x === 'voice' && !hasKey) { ui.key = tts; render(`key-${tts}`); note(`Add a ${T} key to hear me talk.`); return; }
           act(`replies:${x}`);
@@ -977,6 +1067,7 @@
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         toggle('Live conversation', needs(v.wake ? 'Say the wake word or “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.' : 'Say “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.'), v.liveVoice, () => act('livevoice'), 'livevoice'),
+        !v.mac ? toggle('Speaker Barge-In (AEC)', 'Interrupt JARVIS mid-sentence even over speakers using WASAPI loopback acoustic echo cancellation.', state.jarvisV3?.voiceBargeIn !== false, () => act('voice_barge_in'), 'voice_barge_in') : null,
         v.autoListen && v.listenChoices ? el('div', { className: 'reveal', 'data-anim': 'listen-more' },
           toggle('After every reply', needs('Not just questions, so you can keep talking.'), v.listenEvery, () => act('listenevery'), 'listenevery'),
           el('p', { className: 'sub', textContent: 'Mic waits for you' }),
@@ -1101,8 +1192,9 @@
         state.gameMode != null ? toggle('Game mode', 'In a fullscreen game, I move to a panel at the edge of the screen.', state.gameMode, () => act('gamemode'), 'gamemode') : null,
         toggle('Allow file edits and commands', 'Change files and run commands', state.actions, () => act('actions'), 'actions'),
         state.actions ? toggle('Skip Allow prompts', 'Go ahead without asking first. Blocked steps stay blocked.', state.skipAllow, () => act('skipallow'), 'skipallow') : null,
-        toggle('Token Saver (~65% fewer tokens)', 'Trims heavy unused tool schemas & prompt size without breaking prompt caching.', state.tokenSaver !== false, () => act('token_saver'), 'token_saver'),
+        toggle('Token Saver', 'Trims extra memory facts & background passes while keeping on-screen drawing and prompt caching intact.', state.tokenSaver !== false, () => act('token_saver'), 'token_saver'),
         toggle('Visible Cursor Clicking', 'JARVIS glides visibly across the screen with a cyan click shockwave when acting.', state.visibleCursor !== false, () => act('visible_cursor'), 'visible_cursor'),
+        state.os === 'win' ? toggle('Keep Control Center Pinned (Desktop App Mode)', 'Stays open and maximizable like a normal Windows 11 app instead of auto-hiding when you click away.', state.jarvisV3?.panelPinned !== false, () => { const next = state.jarvisV3?.panelPinned === false; if (TAURI) invoke('panel_set_pin', { pinned: next }).catch(() => {}); act('panel_pin'); }, 'panel_pin') : null,
         state.recentActivity != null ? toggle('Recent activity', 'Keep a list of what you asked and what I did on Home, until I quit.', state.recentActivity, () => act('recentactivity'), 'recentactivity') : null,
         state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, I keep the how-to for next time.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
@@ -1313,12 +1405,12 @@
   const body = $('frame');
   body.addEventListener('animationend', (e) => {
     if (e.target !== body) return;
-    if (e.animationName === 'crt-on' && body.classList.contains('opening')) body.classList.remove('opening');
-    else if (e.animationName === 'crt-off' && body.classList.contains('shutting')) { body.classList.remove('shutting'); body.classList.add('shut'); }
+    if ((e.animationName === 'panel-in' || e.animationName === 'crt-on') && body.classList.contains('opening')) body.classList.remove('opening');
+    else if ((e.animationName === 'panel-out' || e.animationName === 'crt-off') && body.classList.contains('shutting')) { body.classList.remove('shutting'); body.classList.add('shut'); stopAnim(); }
   });
   window.__panelOpen = (fromBottom = false) => {
     body.classList.remove('shut', 'shutting', 'opening');
-    // The Roamie switches on with the panel, and waves if it's been a while.
+    startAnim();
     if (avatar) { avatar.kit.vanish(null, true); setTimeout(() => { avatar.appear(); if (Date.now() - seen.opened > 10 * 60e3) setTimeout(() => avatar.act('wave'), 500); seen.opened = Date.now(); }, REDUCED.matches ? 0 : 120); }
     body.classList.toggle('from-bottom', !!fromBottom);
     if (REDUCED.matches) return render(null, false);
@@ -1329,6 +1421,7 @@
   window.__panelShut = () => {
     disarm(); ui.key = null; unarmQuit();
     body.classList.remove('opening');
+    stopAnim();
     if (REDUCED.matches) { body.classList.add('shut'); return; }
     body.classList.add('shutting');
   };

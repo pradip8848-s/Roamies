@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
@@ -31,7 +31,9 @@ pub fn hwnd(id: i64) -> HWND {
 // ---------- monitors and units ----------
 // Screen points here are physical pixels divided by the scale of the monitor they're on: the units the overlays use
 // (an overlay's origin is its monitor's position ÷ that monitor's scale, see safe_js in src/main.rs).
+// Every window and screen capture ALSO carries exact physical pixels `boundsPx: [L, T, W, H]` for bijective mixed-DPI overlays!
 
+#[derive(Clone, Copy)]
 pub struct Mon {
     pub px: RECT,
     pub scale: f64,
@@ -42,6 +44,9 @@ impl Mon {
     pub fn pt(&self) -> Rect {
         let s = self.scale;
         Rect::new(self.px.left as f64 / s, self.px.top as f64 / s, (self.px.right - self.px.left) as f64 / s, (self.px.bottom - self.px.top) as f64 / s)
+    }
+    pub fn px_arr(&self) -> [i32; 4] {
+        [self.px.left, self.px.top, self.px.right - self.px.left, self.px.bottom - self.px.top]
     }
 }
 
@@ -65,8 +70,79 @@ pub fn monitors() -> Vec<Mon> {
     hs.into_iter().filter_map(mon_info).collect()
 }
 
+/// Monitors sorted deterministically left-to-right, top-to-bottom so screen:1, screen:2, screen:3 stay consistent.
+pub fn monitors_sorted() -> Vec<Mon> {
+    let mut ms = monitors();
+    ms.sort_by_key(|m| (m.px.left, m.px.top));
+    ms
+}
+
 pub fn primary() -> Mon {
     monitors().into_iter().find(|m| m.primary).unwrap_or(Mon { px: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0, primary: true })
+}
+
+pub fn monitor_at_px(x: i32, y: i32) -> Mon {
+    mon_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) }).unwrap_or_else(primary)
+}
+
+pub fn monitor_at_cursor() -> Mon {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        monitor_at_px(pt.x, pt.y)
+    } else {
+        primary()
+    }
+}
+
+/// Resolve screen spec: "screen" (primary), "screen:front" (active window or cursor monitor),
+/// "screen:cursor", or 1-indexed "screen:1", "screen:2", "screen:3". Returns (1-based monitorId, Mon).
+pub fn monitor_by_spec(spec: &str) -> Option<(usize, Mon)> {
+    let ms = monitors_sorted();
+    if ms.is_empty() {
+        return Some((1, primary()));
+    }
+    let find_id = |target: Mon| {
+        ms.iter()
+            .position(|m| m.px.left == target.px.left && m.px.top == target.px.top)
+            .map(|i| i + 1)
+            .unwrap_or(1)
+    };
+    if spec == "screen" {
+        let p = primary();
+        return Some((find_id(p), p));
+    }
+    if spec == "screen:cursor" {
+        let m = monitor_at_cursor();
+        return Some((find_id(m), m));
+    }
+    if spec == "screen:front" {
+        let m = resolve("front")
+            .map(|w| monitor_at_px(w.px[0] + w.px[2] / 2, w.px[1] + w.px[3] / 2))
+            .unwrap_or_else(monitor_at_cursor);
+        return Some((find_id(m), m));
+    }
+    if let Some(n) = spec.strip_prefix("screen:").and_then(|s| s.parse::<usize>().ok()) {
+        if n >= 1 && n <= ms.len() {
+            return Some((n, ms[n - 1]));
+        }
+    }
+    None
+}
+
+/// Virtual desktop union across all monitors in physical pixels (for "screen:all").
+pub fn all_monitors_bounds_px() -> RECT {
+    let ms = monitors();
+    if ms.is_empty() {
+        return primary().px;
+    }
+    let mut r = ms[0].px;
+    for m in ms.iter().skip(1) {
+        r.left = r.left.min(m.px.left);
+        r.top = r.top.min(m.px.top);
+        r.right = r.right.max(m.px.right);
+        r.bottom = r.bottom.max(m.px.bottom);
+    }
+    r
 }
 
 pub fn scale_at_px(x: i32, y: i32) -> f64 {
@@ -208,14 +284,15 @@ pub fn elevated_above_me(pid: u32) -> bool {
     el == Some(true)
 }
 
-/// Never point at Roamies itself (its overlay windows cover every screen).
+/// Never point at Roamies / Pradip JARVIS itself (its overlay windows cover every screen).
 pub fn is_roamies(pid: u32, exe: &str) -> bool {
     static ME: OnceLock<(u32, Option<u32>)> = OnceLock::new();
     let (me, parent) = *ME.get_or_init(|| {
         let me = std::process::id();
         (me, parent_pid(me))
     });
-    pid == me || Some(pid) == parent || ["roamies", "roamies-voice", "roamies-hands"].contains(&exe.to_lowercase().as_str())
+    let low = exe.to_lowercase();
+    pid == me || Some(pid) == parent || matches!(low.as_str(), "roamies" | "roamies-voice" | "roamies-hands" | "pradip-jarvis" | "jarvis")
 }
 
 // ---------- windows ----------
@@ -299,7 +376,8 @@ fn win_of(h: HWND, min: bool) -> Option<Win> {
     if SHELL.contains(&class.as_str()) {
         return None;
     }
-    let r = px_to_pt(frame_px(h));
+    let fr = frame_px(h);
+    let r = px_to_pt(fr);
     if !min && (r.w <= 80.0 || r.h <= 60.0) {
         return None;
     }
@@ -315,7 +393,8 @@ fn win_of(h: HWND, min: bool) -> Option<Win> {
     if exe.eq_ignore_ascii_case("ApplicationFrameHost") && !title.is_empty() {
         app = title.clone();
     }
-    Some(Win { id: h.0 as isize as i64, pid, app, exe, title, r })
+    let px = [fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top];
+    Some(Win { id: h.0 as isize as i64, pid, app, exe, title, r, px })
 }
 
 /// Visible app windows, front to back.
@@ -359,7 +438,7 @@ pub fn front_hands_off() -> Option<&'static str> {
 }
 
 pub fn win_info(w: &Win) -> Value {
-    json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints() })
+    json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints(), "boundsPx": w.px })
 }
 
 pub fn no_window(target: &str) -> String {

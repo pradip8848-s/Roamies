@@ -1,5 +1,6 @@
-// Pradip JARVIS v2 — Multi-Provider Cloud Speech-to-Text (Groq Whisper Large v3 Turbo, OpenAI gpt-transcribe, Deepgram Nova-3)
-// with domain vocabulary hints (Sydney, KOI, Jarvis, cleaning, Nepali/AU accents) and seamless offline Parakeet fallback.
+// Pradip JARVIS v3 — Multi-Provider Cloud Speech-to-Text (Groq Whisper Large v3 Turbo, OpenAI gpt-4o-transcribe, Deepgram Nova-3)
+// with domain vocabulary hints, WAV silence pre-gating, Whisper hallucination filtering (verbose_json),
+// bare wake-phrase stripping, and seamless offline Parakeet fallback.
 // Zero external npm dependencies (uses Node 22/24 native fetch, FormData, Blob).
 import fs from 'node:fs/promises';
 
@@ -14,9 +15,9 @@ export const STT_PROVIDERS = {
   },
   openai: {
     id: 'openai',
-    name: 'OpenAI GPT-Transcribe',
+    name: 'OpenAI GPT-4o Transcribe',
     secret: 'jarvis-stt-openai',
-    model: 'gpt-transcribe',
+    model: 'gpt-4o-transcribe',
     endpoint: 'https://api.openai.com/v1/audio/transcriptions',
     site: 'https://platform.openai.com/api-keys',
   },
@@ -45,18 +46,76 @@ export const DEFAULT_STT_VOCAB_PROMPT = [
   'Workplace HUD, WhatsApp, Instagram, Telegram, Parramatta, end of lease cleaning.',
 ].join(' ');
 
+// Classic Whisper silence/noise hallucinations when fed low-energy room noise.
+const PHANTOM_HALLUCINATIONS = new Set([
+  'thank you',
+  'thank you.',
+  'thank you for watching',
+  'thank you for watching.',
+  'thanks for watching',
+  'thanks for watching.',
+  'subtitles by',
+  'subscribe',
+  'you',
+  'you.',
+  'bye',
+  'bye.',
+  'mbc',
+  '...',
+  '.',
+]);
+
+/** Compute RMS energy (0..1) of a 16-bit PCM WAV buffer (after 44-byte RIFF header). Returns null for non-RIFF buffers. */
+export function wavPcmRms(wavBuffer) {
+  if (!Buffer.isBuffer(wavBuffer) || wavBuffer.length < 48) return null;
+  if (wavBuffer.toString('ascii', 0, 4) !== 'RIFF') return null;
+  let sumSq = 0;
+  let count = 0;
+  for (let i = 44; i + 1 < wavBuffer.length; i += 2) {
+    const s = wavBuffer.readInt16LE(i) / 32768;
+    sumSq += s * s;
+    count++;
+  }
+  return count > 0 ? Math.sqrt(sumSq / count) : 0;
+}
+
+/** Detect Whisper hallucinations using verbose_json segment metrics and known phantom phrases. */
+export function isWhisperHallucination(text, data = null) {
+  const clean = String(text ?? '').trim();
+  if (!clean) return true;
+  const norm = clean.toLowerCase().replace(/\s+/g, ' ');
+  if (Array.isArray(data?.segments) && data.segments.length > 0) {
+    const allLowConf = data.segments.every((seg) => {
+      const nsp = Number(seg?.no_speech_prob ?? 0);
+      const alp = Number(seg?.avg_logprob ?? 0);
+      return nsp > 0.72 || alp < -1.1;
+    });
+    if (allLowConf) return true;
+    const avgNoSpeech = data.segments.reduce((a, s) => a + Number(s?.no_speech_prob ?? 0), 0) / data.segments.length;
+    if (avgNoSpeech > 0.55 && PHANTOM_HALLUCINATIONS.has(norm)) return true;
+  }
+  if (/^(?:subtitles\s+by|captioned\s+by|amara\.org\b)/i.test(norm) && clean.length <= 64) {
+    return true;
+  }
+  if (PHANTOM_HALLUCINATIONS.has(norm) && clean.length <= 24) {
+    // Only reject bare "Thank you." / "Subtitles by" if no segments proved confident speech
+    if (!Array.isArray(data?.segments) || data.segments.length === 0) return true;
+  }
+  return false;
+}
+
 /**
- * Strip accidental leading wake-word ("Hey Jarvis, ...") from a cloud transcript
- * when a take began via the wake phrase.
+ * Strip accidental leading wake-word ("Hey Jarvis, ...") — AND bare wake-word ("Hey Jarvis") —
+ * from a cloud transcript when a take began via the wake phrase.
  */
 export function stripLeadingWake(text, wakeWord = 'jarvis') {
   const s = String(text ?? '').trim();
   if (!s) return '';
   const w = String(wakeWord || 'jarvis').toLowerCase().replace(/[^a-z]/g, '') || 'jarvis';
   const aliases = w === 'jarvis'
-    ? '(?:jarvis|jervis|jarviss|jarvas|jarviz|charvis|travis)'
+    ? '(?:jarvis|jervis|jarviss|jarvas|jarviz|charvis|travis|jaris)'
     : w;
-  const re = new RegExp(`^(?:(?:hey|hi|hay|heya|hiya|ok|okay)[,\\s]+)?${aliases}(?:['’]s)?[,.:!?\\s]+`, 'i');
+  const re = new RegExp(`^(?:(?:hey|hi|hay|heya|hiya|ok|okay)[,.:!?\\s]+)?${aliases}(?:['’]s)?(?:[,.:!?\\s]+|$)`, 'i');
   return s.replace(re, '').trim();
 }
 
@@ -67,7 +126,7 @@ export function createCloudStt({
   fetchImpl = fetch,
   timeoutMs = 7000,
 } = {}) {
-  async function transcribeBuffer(wavBuffer, { provider: forcedProvider = null, language = null, woke = false, wakeWord = 'jarvis' } = {}) {
+  async function transcribeBuffer(wavBuffer, { provider: forcedProvider = null, language = 'en', woke = false, wakeWord = 'jarvis' } = {}) {
     const providerId = forcedProvider || getProvider() || 'local';
     if (providerId === 'local' || !STT_PROVIDERS[providerId]) {
       return { ok: false, engine: 'local', text: '', reason: 'local_mode' };
@@ -80,20 +139,29 @@ export function createCloudStt({
     if (!wavBuffer || wavBuffer.length < 44) {
       return { ok: false, engine: providerId, text: '', reason: 'empty_audio' };
     }
+    // Pre-gate completely silent real RIFF WAV clips before wasting a cloud round-trip (prevents Whisper hallucinations)
+    const rms = wavPcmRms(wavBuffer);
+    if (rms !== null && rms < 0.0018) {
+      return { ok: false, engine: providerId, text: '', reason: 'silence_audio' };
+    }
 
     const t0 = Date.now();
     try {
       let rawText = '';
+      let rawData = null;
 
       if (providerId === 'groq' || providerId === 'openai') {
         const form = new FormData();
         form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'speech.wav');
         form.append('model', spec.model);
-        form.append('response_format', 'json');
+        // Groq Whisper supports verbose_json (exposing no_speech_prob & avg_logprob for hallucination filtering);
+        // OpenAI gpt-4o-transcribe supports json.
+        form.append('response_format', providerId === 'groq' ? 'verbose_json' : 'json');
         form.append('temperature', '0');
         const prompt = String(getPrompt?.() || DEFAULT_STT_VOCAB_PROMPT).trim();
         if (prompt) form.append('prompt', prompt.slice(0, 600));
-        if (language && language !== 'auto') form.append('language', String(language));
+        const lang = language === undefined || language === null ? 'en' : language;
+        if (lang && lang !== 'auto') form.append('language', String(lang));
 
         const res = await fetchImpl(spec.endpoint, {
           method: 'POST',
@@ -105,14 +173,18 @@ export function createCloudStt({
           const errBody = await res.text().catch(() => '');
           return { ok: false, engine: providerId, text: '', ms: Date.now() - t0, reason: `http_${res.status}`, detail: errBody.slice(0, 180) };
         }
-        const data = await res.json();
-        rawText = String(data?.text || '').trim();
+        rawData = await res.json();
+        rawText = String(rawData?.text || '').trim();
+        if (providerId === 'groq' && isWhisperHallucination(rawText, rawData)) {
+          return { ok: false, engine: providerId, text: '', rawText, ms: Date.now() - t0, reason: 'hallucination_filtered' };
+        }
       } else if (providerId === 'deepgram') {
+        const lang = language === undefined || language === null ? 'en' : language;
         const qs = new URLSearchParams({
           model: spec.model,
           smart_format: 'true',
           punctuate: 'true',
-          ...(language && language !== 'auto' ? { language } : { detect_language: 'true' }),
+          ...(lang && lang !== 'auto' ? { language: String(lang) } : { detect_language: 'true' }),
         });
         for (const kw of ['Jarvis', 'Pradip', 'Moodle', 'KOI', 'ICT301', 'Sydney']) {
           qs.append('keyterm', kw);
@@ -130,8 +202,8 @@ export function createCloudStt({
           const errBody = await res.text().catch(() => '');
           return { ok: false, engine: providerId, text: '', ms: Date.now() - t0, reason: `http_${res.status}`, detail: errBody.slice(0, 180) };
         }
-        const data = await res.json();
-        rawText = String(data?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '').trim();
+        rawData = await res.json();
+        rawText = String(rawData?.results?.channels?.[0]?.alternatives?.[0]?.transcript || '').trim();
       }
 
       const cleaned = woke ? stripLeadingWake(rawText, wakeWord) : rawText;
@@ -158,7 +230,7 @@ export function createCloudStt({
    * Read a temporary WAV clip from voice-win, transcribe via cloud STT if configured,
    * always delete the temp clip, and fall back gracefully to localText if needed.
    */
-  async function transcribeFile(audioFile, { fallbackText = '', woke = false, wakeWord = 'jarvis', language = null } = {}) {
+  async function transcribeFile(audioFile, { fallbackText = '', woke = false, wakeWord = 'jarvis', language = 'en' } = {}) {
     const localClean = String(fallbackText || '').trim();
     if (!audioFile || typeof audioFile !== 'string') {
       return { text: localClean, engine: 'local', ms: 0, fallback: true };
@@ -176,6 +248,7 @@ export function createCloudStt({
     if (res.ok && res.text) {
       return { text: res.text, engine: res.engine, ms: res.ms || 0, fallback: false };
     }
+    // If Whisper explicitly filtered silence/hallucination and local text was empty, do not resurrect noise
     return {
       text: localClean,
       engine: 'local',

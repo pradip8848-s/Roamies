@@ -560,7 +560,12 @@
       cw = ch = 0;
       for (const o of list) { o.env.w = W; o.env.h = H; o.env.dpr = dpr; o.c.resize?.(o.env); }
     };
+    const watchDpr = () => {
+      const mq = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`);
+      mq.addEventListener?.('change', () => { resize(); watchDpr(); }, { once: true });
+    };
     addEventListener('resize', resize);
+    watchDpr();
     resize();
     R.tiles = list.map((o) => ({ def: o.def, creature: o.c, env: o.env }));
 
@@ -579,8 +584,10 @@
     R.ptr = (x, y, t) => {
       if (t != null) {
         const nowMs = performance.now();
-        // Host clock → page clock: the smallest delay seen (the fastest delivery), creeping up slowly.
-        clockOff = Math.min(clockOff + 0.02, nowMs - t);
+        // Host clock → page clock: snap back cleanly if a pause/monitor switch shifted offset > 120 ms (prevents 500s lag poison!).
+        const sampleOff = nowMs - t;
+        if (!Number.isFinite(clockOff) || Math.abs(sampleOff - clockOff) > 120) clockOff = sampleOff;
+        else clockOff = Math.min(clockOff + 0.05, sampleOff);
         trail.push({ x, y, t: t + clockOff });
         if (trail.length > 48) trail.splice(0, trail.length - 48);
         if (!pointer.active || nowMs - pointer.last > 250) setPointer(x, y);

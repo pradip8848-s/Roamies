@@ -2,49 +2,58 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Roamies</title>
+<title>Pradip JARVIS — Control Center</title>
 <link rel="stylesheet" href="../onboarding/onboarding.css">
 <link rel="stylesheet" href="panel.css">
 </head>
 <body>
 <div class="frame shut" id="frame">
 <header class="head">
-  <!-- The Roamie itself, in its current look: it reacts to what's going on (decorative; the status line says it). -->
-  <canvas class="avatar" id="avatar" aria-hidden="true"></canvas>
+  <div class="avatar-wrap">
+    <canvas class="avatar" id="avatar" aria-hidden="true"></canvas>
+  </div>
   <div class="head-text">
     <div class="who">
       <span class="led" id="led" aria-hidden="true"></span>
-      <h1 id="title">Roamies</h1>
+      <h1 id="title">Pradip JARVIS</h1>
       <span class="ver" id="ver"></span>
-      <!-- Updates, on every page: Check for updates, then Update to x (it installs and restarts), then Done. -->
       <button class="px btn ghost mini" type="button" id="head-update" hidden></button>
-      <!-- Quit, at the end of the row: the first press turns it into Confirm for a few seconds. -->
-      <button class="link danger arm head-quit" type="button" id="head-quit" aria-pressed="false" aria-label="Quit Roamies"><span class="no" aria-hidden="true">Quit</span><span class="yes" aria-hidden="true">Confirm</span></button>
-      <!-- Close, last on the row: some Linux desktops never say the panel lost focus, so clicking away can't close it (#135). -->
-      <button class="link ibtn head-close" type="button" id="head-close" aria-label="Close the panel" data-tip="Close (Esc)"></button>
+      <div class="head-tools">
+        <button class="btn ghost mini head-chip" type="button" id="head-hud" data-tip="Launch or close the 3-monitor Workplace HUD">HUD</button>
+        <button class="btn ghost mini head-chip" type="button" id="head-pin" aria-pressed="true" data-tip="Pinned like a normal Windows app (click to switch to quick-hide popup)">Pinned</button>
+        <button class="link danger arm head-quit" type="button" id="head-quit" aria-pressed="false" aria-label="Quit Roamies"><span class="no" aria-hidden="true">Quit</span><span class="yes" aria-hidden="true">Confirm</span></button>
+        <button class="link ibtn head-close" type="button" id="head-close" aria-label="Hide to tray" data-tip="Hide to tray (Esc)"></button>
+      </div>
     </div>
-    <p class="by" id="by">By Ken Kai</p>
-    <!-- What it's doing and the model, for screen readers; on screen the LED shows it. -->
+    <p class="by" id="by">Control Center · Stark-Obsidian v3.0</p>
     <p class="sr-only" id="now" role="status" aria-live="polite"></p>
     <p class="saying" id="saying" aria-hidden="true"></p>
   </div>
 </header>
 
+<div class="telemetry-bar" id="telemetry-bar" aria-label="Live JARVIS telemetry">
+  <span class="tpill" id="tp-tts"><span class="tdot"></span><span class="tlabel">VOICE</span><strong class="tval">—</strong></span>
+  <span class="tpill" id="tp-stt"><span class="tdot"></span><span class="tlabel">STT</span><strong class="tval">—</strong></span>
+  <span class="tpill" id="tp-wake"><span class="tdot"></span><span class="tlabel">VAD/WAKE</span><strong class="tval">—</strong></span>
+  <span class="tpill" id="tp-edge"><span class="tdot"></span><span class="tlabel">EDGE</span><strong class="tval">—</strong></span>
+  <span class="tpill" id="tp-cache"><span class="tdot"></span><span class="tlabel">CACHE</span><strong class="tval">—</strong></span>
+  <span class="tpill" id="tp-shield"><span class="tdot"></span><span class="tlabel">SHIELD</span><strong class="tval">ARMED</strong></span>
+</div>
+
 <div class="split">
-  <!-- One page per concern: what's going on, what it remembers, then a page for each group of settings. -->
-  <nav class="side" aria-label="Panel">
+  <nav class="side" aria-label="Control Center navigation">
     <ul class="nav">
-      <li><button class="px navi" type="button" id="nav-home" data-page="home" aria-controls="pane-home" aria-current="page">Home<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-memory" data-page="memory" aria-controls="pane-memory">Memory<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-abilities" data-page="abilities" aria-controls="pane-abilities">Abilities<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-model" data-page="model" aria-controls="pane-model">Model<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-appearance" data-page="appearance" aria-controls="pane-appearance">Appearance<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-speaking" data-page="speaking" aria-controls="pane-speaking">Speaking<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-listening" data-page="listening" aria-controls="pane-listening">Listening<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-shortcuts" data-page="shortcuts" aria-controls="pane-shortcuts">Shortcuts<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-general" data-page="general" aria-controls="pane-general">General<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-about" data-page="about" aria-controls="pane-about">About<span class="dot" aria-hidden="true"></span></button></li>
-      <li><button class="px navi" type="button" id="nav-whatsnew" data-page="whatsnew" aria-controls="pane-whatsnew">What's new<span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-home" data-page="home" aria-controls="pane-home" aria-current="page"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 3l5.5 4.5v5.5a1 1 0 01-1 1h-9a1 1 0 01-1-1z"/><path d="M6.2 14V9.8h3.6V14"/></svg><span>Command Home</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-memory" data-page="memory" aria-controls="pane-memory"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.1 1.4"/></svg><span>Memory</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-abilities" data-page="abilities" aria-controls="pane-abilities"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 2L3.8 9h4.1l-1.1 5 5.4-7H8.1z"/></svg><span>Abilities</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-model" data-page="model" aria-controls="pane-model"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 6h4v4H6z"/></svg><span>AI Models</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-appearance" data-page="appearance" aria-controls="pane-appearance"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2"/></svg><span>Appearance</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-speaking" data-page="speaking" aria-controls="pane-speaking"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5z"/><path d="M11 5.6a3.5 3.5 0 010 4.8M13 3.8a6 6 0 010 8.4"/></svg><span>Voice Output</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-listening" data-page="listening" aria-controls="pane-listening"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="5.8" y="2.2" width="4.4" height="7" rx="2.2"/><path d="M3.5 8a4.5 4.5 0 009 0M8 12.5v1.8"/></svg><span>Listening &amp; Mic</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-shortcuts" data-page="shortcuts" aria-controls="pane-shortcuts"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="4" width="12" height="8" rx="1.8"/><path d="M4.8 7h.01M7.4 7h.01M10 7h.01M5.5 9.6h5"/></svg><span>Shortcuts</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-general" data-page="general" aria-controls="pane-general"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="5.2" cy="11.5" r="1.4" fill="currentColor"/></svg><span>System</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-about" data-page="about" aria-controls="pane-about"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 7.3v3.5M8 5.2h.01"/></svg><span>About</span><span class="dot" aria-hidden="true"></span></button></li>
+      <li><button class="px navi" type="button" id="nav-whatsnew" data-page="whatsnew" aria-controls="pane-whatsnew"><svg class="nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2l1.6 3.5 3.8.5-2.8 2.6.7 3.8L8 10.7l-3.3 1.9.7-3.8-2.8-2.6 3.8-.5z"/></svg><span>What's New</span><span class="dot" aria-hidden="true"></span></button></li>
     </ul>
   </nav>
   <main class="body">
@@ -62,12 +71,12 @@
   </main>
 </div>
 <p class="note" id="note" role="status" aria-live="polite" hidden></p>
-<!-- Tooltip: what a choice is for and what it costs. The same text is each option's description for screen readers. -->
 <div class="px tip" id="tip" aria-hidden="true" hidden></div>
 
 </div>
 <script src="../roamies/core.js"></script>
 <script src="../roamies/jarvis.js"></script>
+<script src="../roamies/jarvis-holo.js"></script>
 <script src="../roamies/people.js"></script>
 <script src="../roamies/10-dither.js"></script>
 <script src="panel.js"></script>

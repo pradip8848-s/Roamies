@@ -181,18 +181,20 @@
     ctx.stroke();
     ctx.restore();
 
-    // 7. Thinking orbital scanner beam
+    // 7. Thinking orbital scanner beam (layered additive glow — zero GPU shadowBlur stall!)
     if (st.mode === 'think') {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       const sweep = t * 3.6;
-      const grad = ctx.createConicGradient ? null : null;
-      void grad;
-      ctx.strokeStyle = pal.accent;
-      ctx.lineWidth = 2.4;
       ctx.lineCap = 'round';
-      ctx.shadowColor = pal.accent;
-      ctx.shadowBlur = 10;
+      ctx.strokeStyle = pal.accent;
+      ctx.globalAlpha = 0.28;
+      ctx.lineWidth = 6.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.12, sweep, sweep + 1.05);
+      ctx.stroke();
+      ctx.globalAlpha = 0.95;
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
       ctx.arc(0, 0, r * 1.12, sweep, sweep + 1.05);
       ctx.stroke();
@@ -489,14 +491,18 @@
     if (dist > 5) {
       const ux = dx / dist, uy = dy / dist;
       ctx.save();
-      ctx.strokeStyle = pal.accent;
-      ctx.lineWidth = 1.7;
       ctx.lineCap = 'round';
-      ctx.shadowColor = pal.accent;
-      ctx.shadowBlur = 7;
       ctx.beginPath();
       ctx.moveTo(ux * (ringR + 1.5), uy * (ringR + 1.5));
       ctx.lineTo(ux * Math.min(dist, ringR + 11), uy * Math.min(dist, ringR + 11));
+      ctx.save();
+      ctx.globalAlpha = 0.28;
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 4.6;
+      ctx.stroke();
+      ctx.restore();
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 1.7;
       ctx.stroke();
       ctx.restore();
     }

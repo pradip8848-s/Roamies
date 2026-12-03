@@ -65,26 +65,87 @@ export function createSecrets({ platform = process.platform, hands = '', dataDir
   }
 
   // Encrypted blobs (Windows) or, in test runs only, plain values: one JSON file, owner-only.
+  // Serialized per-file queue + unique temp file + fsync + .bak recovery prevents concurrent key clobbering
+  // and protects against silent key wipe if Windows briefly locks secrets.json.
   const fileStore = (file, seal, unseal, kind) => {
-    const read = async () => { try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return {}; } };
+    let queue = Promise.resolve();
+    const enqueue = (fn) => {
+      const next = queue.then(fn, fn);
+      queue = next.catch(() => {});
+      return next;
+    };
+    const read = async ({ strict = false } = {}) => {
+      const tryParse = async (f) => {
+        const raw = await fs.readFile(f, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Invalid secrets file format');
+        }
+        return parsed;
+      };
+      try {
+        return await tryParse(file);
+      } catch (e) {
+        if (e?.code === 'ENOENT') {
+          try { return await tryParse(`${file}.bak`); } catch { return {}; }
+        }
+        // Corrupt or temporarily unreadable primary: try backup before failing or returning {}.
+        try { return await tryParse(`${file}.bak`); } catch {}
+        if (strict) throw new Error(`Could not read ${path.basename(file)} safely (${e?.code || e?.message || 'error'})`);
+        return {};
+      }
+    };
     const write = async (all) => {
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-      const tmp = `${file}.${process.pid}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(all, null, 2), { mode: 0o600 });
+      const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+      const tmp = `${file}.${nonce}.tmp`;
+      const fh = await fs.open(tmp, 'w', 0o600);
+      try {
+        await fh.writeFile(JSON.stringify(all, null, 2));
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await fs.copyFile(file, `${file}.bak`).catch(() => {});
       await fs.rename(tmp, file);
     };
     return {
       kind,
       async get(name) { check(name); const v = (await read())[name]; return v == null ? null : unseal(v); },
-      async set(name, value) { check(name); const all = await read(); all[name] = await seal(value); await write(all); },
-      async delete(name) { check(name); const all = await read(); if (name in all) { delete all[name]; await write(all); } },
+      set(name, value) {
+        check(name);
+        return enqueue(async () => {
+          const sealed = await seal(value);
+          const all = await read({ strict: true });
+          all[name] = sealed;
+          await write(all);
+        });
+      },
+      delete(name) {
+        check(name);
+        return enqueue(async () => {
+          const all = await read({ strict: true });
+          if (name in all) { delete all[name]; await write(all); }
+        });
+      },
     };
   };
 
   if (platform === 'win32') {
     const ps = (script, input) => exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], input);
     const PRE = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $i=[Console]::In.ReadToEnd().Trim();";
-    const dpapi = async (script, input) => {
+    const nativeDpapi = async (cmd, input) => {
+      if (!hands) return null;
+      const r = await exec(hands, [cmd], input, 5000);
+      if (r.code === 0) {
+        const parsed = lastJson(r.stdout);
+        if (parsed?.ok && typeof parsed.value === 'string' && parsed.value) return parsed.value;
+      }
+      return null;
+    };
+    const dpapi = async (nativeCmd, script, input) => {
+      const fast = await nativeDpapi(nativeCmd, input);
+      if (fast != null) return fast;
       const r = await ps(`${PRE} ${script}`, input);
       const out = r.stdout.trim();
       if (r.code !== 0 || !out) throw new Error('Windows could not protect the key');
@@ -92,8 +153,8 @@ export function createSecrets({ platform = process.platform, hands = '', dataDir
     };
     return fileStore(
       path.join(dataDir, 'secrets.json'),
-      (v) => dpapi("[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($i),$null,'CurrentUser'))", v),
-      (b) => dpapi("[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($i),$null,'CurrentUser'))", b),
+      (v) => dpapi('dpapi-protect', "[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($i),$null,'CurrentUser'))", v),
+      (b) => dpapi('dpapi-unprotect', "[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($i),$null,'CurrentUser'))", b),
       'dpapi',
     );
   }

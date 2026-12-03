@@ -122,9 +122,42 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             }
             out(o)
         }
+        "media-key" => {
+            let Some(vk) = arg(1).and_then(|s| s.parse::<u16>().ok()) else { fail("usage: media-key <vk> [repeat]") };
+            let repeat = arg(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+            act::send_vk(vk, repeat);
+            out(json!({ "ok": true, "vk": vk, "repeat": repeat }))
+        }
+        "monitors" => {
+            let list: Vec<Value> = win::monitors_sorted()
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    json!({
+                        "id": i + 1,
+                        "leftPx": m.px.left,
+                        "topPx": m.px.top,
+                        "widthPx": m.px.right - m.px.left,
+                        "heightPx": m.px.bottom - m.px.top,
+                        "scale": m.scale,
+                        "primary": m.primary,
+                        "bounds": m.pt().ints(),
+                        "boundsPx": m.px_arr(),
+                    })
+                })
+                .collect();
+            out(json!({ "ok": true, "monitors": list }))
+        }
         "locate" => {
             let Some(t) = arg(1) else { fail("usage: locate <target>") };
-            if t == "screen" {
+            if t == "screen" || t.starts_with("screen:") {
+                if t == "screen:all" {
+                    let r = win::all_monitors_bounds_px();
+                    out(json!({ "ok": true, "what": "screen", "boundsPx": [r.left, r.top, r.right - r.left, r.bottom - r.top] }));
+                }
+                if let Some((mid, m)) = win::monitor_by_spec(t) {
+                    out(json!({ "ok": true, "what": "screen", "monitorId": mid, "scale": m.scale, "bounds": m.pt().ints(), "boundsPx": m.px_arr() }));
+                }
                 out(json!({ "ok": true, "what": "screen" }));
             }
             let Some(w) = resolve(t) else { fail(&no_window(t)) };
@@ -135,10 +168,29 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             let max = arg(3).and_then(|m| m.parse().ok());
             let thumb = arg(4);
             let thumb_max = arg(5).and_then(|m| m.parse().ok()).unwrap_or(900);
-            let (shot, mut o) = if target == "screen" {
-                let m = win::primary();
+            let (shot, mut o) = if target == "screen:all" {
+                let r = win::all_monitors_bounds_px();
+                let Some(s) = capture::grab_screen(r) else { fail("Screen capture failed.") };
+                let pt = win::px_to_pt(r);
+                (s, json!({
+                    "ok": true,
+                    "file": file,
+                    "what": "screen",
+                    "bounds": pt.ints(),
+                    "boundsPx": [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                }))
+            } else if target == "screen" || target.starts_with("screen:") {
+                let Some((mid, m)) = win::monitor_by_spec(target) else { fail(&format!("No monitor matches {target}.")) };
                 let Some(s) = capture::grab_screen(m.px) else { fail("Screen capture failed.") };
-                (s, json!({ "ok": true, "file": file, "what": "screen", "bounds": m.pt().ints() }))
+                (s, json!({
+                    "ok": true,
+                    "file": file,
+                    "what": "screen",
+                    "monitorId": mid,
+                    "scale": m.scale,
+                    "bounds": m.pt().ints(),
+                    "boundsPx": m.px_arr(),
+                }))
             } else {
                 let Some(w) = resolve(target) else { fail(&no_window(target)) };
                 let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };

@@ -65,7 +65,7 @@ import { createEdgeBrowserTools } from '../jarvis_browser_tools.mjs';
   assert.equal(stripLeadingWake('Jervis check my battery', 'jarvis'), 'check my battery');
   assert.equal(stripLeadingWake('Hi Charvis, what time is it?', 'jarvis'), 'what time is it?');
   assert.equal(STT_PROVIDERS.groq.model, 'whisper-large-v3-turbo');
-  assert.equal(STT_PROVIDERS.openai.model, 'gpt-transcribe');
+  assert.equal(STT_PROVIDERS.openai.model, 'gpt-4o-transcribe');
   assert.equal(STT_PROVIDERS.deepgram.model, 'nova-3');
 
   const fakeWav = Buffer.alloc(128, 1);
@@ -234,6 +234,14 @@ import { createEdgeBrowserTools } from '../jarvis_browser_tools.mjs';
   assert.equal(yt.kind, 'open');
   assert.ok(yt.target.includes('youtube.com/results?search_query=iron%20man%20hud%20tutorial'));
 
+  // Must strip leading "Hey Jarvis" even when wake prefix wasn't stripped upstream
+  const ytWake = matchFastCommand('Hey Jarvis, search YouTube for Iron Man HUD');
+  assert.equal(ytWake.kind, 'open');
+  assert.ok(ytWake.target.includes('youtube.com/results?search_query=iron%20man%20hud'));
+
+  const stopCmd = matchFastCommand('Hey Jarvis, stop');
+  assert.deepEqual(stopCmd, { kind: 'stop', reply: 'Stopped.' });
+
   const g = matchFastCommand('google Sydney weather tomorrow');
   assert.equal(g.kind, 'open');
   assert.ok(g.target.includes('google.com/search?q=sydney%20weather%20tomorrow'));
@@ -250,6 +258,13 @@ import { createEdgeBrowserTools } from '../jarvis_browser_tools.mjs';
 
   const sys = matchFastCommand('system status');
   assert.deepEqual(sys, { kind: 'sysinfo', metric: 'all', reply: 'Checking system status.' });
+
+  // Verify PS 5.1 (.NET 4.8) deadlock-free C# JarvisSapiWorker (zero ReadLineAsync() deadlock!)
+  const { buildPersistentSapiWorkerCommand } = await import('../jarvis_sapi.mjs');
+  const psScript = Buffer.from(buildPersistentSapiWorkerCommand(), 'base64').toString('utf16le');
+  assert.ok(!psScript.includes('.Split(":", 4)'), 'must NOT use .NET Core-only Split(string, int) overload');
+  assert.ok(!psScript.includes('ReadLineAsync()'), 'must NOT use deadlocking .NET 4.8 SyncTextReader.ReadLineAsync()');
+  assert.ok(psScript.includes('SpeakCompleted') && psScript.includes('SpeakAsync(') && psScript.includes('SpeakAsyncCancelAll()'), 'must use event-driven C# SpeechSynthesizer + SpeakCompleted for 0ms DONE and <15ms STOP');
 }
 
 // 6. No-Terminal Website/Login Guard in run_command

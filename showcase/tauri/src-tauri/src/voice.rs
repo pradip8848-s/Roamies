@@ -49,6 +49,9 @@ pub(crate) fn start_voice(app: &AppHandle) {
     } else if let Some(dir) = app.state::<VoiceModel>().0.lock().unwrap().clone() {
         cmd.arg("--model").arg(dir);
     }
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        cmd.arg("--wake-models").arg(data_dir.join("models").join("vad-wake"));
+    }
     // Microsoft's ONNX Runtime, bundled as a resource (fetch-onnxruntime.sh); the helper loads it at run time.
     #[cfg(any(windows, target_os = "linux"))]
     if let Ok(dir) = app.path().resource_dir() {
@@ -66,6 +69,7 @@ pub(crate) fn start_voice(app: &AppHandle) {
             return;
         }
     };
+    crate::sidecar::assign_to_job(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let pid = child.id();
     *state.0.lock().unwrap() = Some(child);
@@ -272,7 +276,11 @@ fn handle_voice(app: &AppHandle, msg: Value) {
     if msg.get("type").and_then(Value::as_str) == Some("ready") {
         app.state::<Voice>().1.store(0, Ordering::Relaxed);
         // A started (or restarted) helper doesn't know the picked mic yet: the sidecar sends it again.
-        to_sidecar(app, &json!({ "type": "voice_ready" }));
+        to_sidecar(app, &json!({
+            "type": "voice_ready",
+            "silero_vad": msg.get("silero_vad").and_then(Value::as_bool).unwrap_or(false),
+            "open_wake_word": msg.get("open_wake_word").and_then(Value::as_bool).unwrap_or(false),
+        }));
         return;
     }
     // Windows: the pen trail while circling something (voice-win/src/ink.rs); the overlays draw it, also during setup.
@@ -294,6 +302,12 @@ fn handle_voice(app: &AppHandle, msg: Value) {
             to_overlays(app, &ui);
             // mode: what started a take ("hold", "handsfree", "wake"); the wake word starts a live conversation (live.mjs).
             to_sidecar(app, &json!({ "type": "voice_state", "state": msg.get("state"), "mode": msg.get("mode") }));
+        }
+        Some("barge_in") => {
+            // Instant <40ms WebAudio stop in overlays + abort active LLM/TTS in sidecar!
+            to_overlays(app, &json!({ "kind": "voice", "stop": true }));
+            to_overlays(app, &ui);
+            to_sidecar(app, &json!({ "type": "voice_barge_in", "trigger": msg.get("trigger") }));
         }
         Some("partial") | Some("level") => to_overlays(app, &ui),
         Some("final") => {
@@ -330,6 +344,13 @@ fn handle_voice(app: &AppHandle, msg: Value) {
         Some("wake_state") => {
             to_overlays(app, &ui);
             to_sidecar(app, &json!({ "type": "voice_wake_state", "state": msg.get("state") }));
+        }
+        Some("wake_models") => {
+            to_sidecar(app, &json!({
+                "type": "voice_wake_models",
+                "silero_vad": msg.get("silero_vad").and_then(Value::as_bool).unwrap_or(false),
+                "open_wake_word": msg.get("open_wake_word").and_then(Value::as_bool).unwrap_or(false),
+            }));
         }
         _ => {}
     }

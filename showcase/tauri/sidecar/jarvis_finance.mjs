@@ -24,7 +24,13 @@ export function createJarvisFinance({ dbPath }) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = NORMAL;
     CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL CHECK (kind IN ('income', 'expense', 'borrow', 'lend', 'repayment', 'shared_expense')),
@@ -78,16 +84,14 @@ export function createJarvisFinance({ dbPath }) {
     return db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
   }
 
-  /** Split a shared household expense equally (or by explicit shares) among participants. */
+  /** Split a shared household expense equally (or by explicit shares) among participants atomically. */
   function recordSharedExpense({ totalAmount, paidBy = 'Pradip', participants, shares = null, category = 'household', description = '', occurredAt = todayIso(), currency = DEFAULT_CURRENCY }) {
     const totalCents = toCents(totalAmount);
     if (!Array.isArray(participants) || participants.length < 2) {
       throw new Error('Shared expense requires at least 2 participants');
     }
-    const txId = idOf('tx');
-    db.prepare('INSERT INTO transactions (id, kind, amount_cents, currency, category, counterparty, description, occurred_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(txId, 'shared_expense', totalCents, currency, String(category), participants.join(', '), String(description).trim(), String(occurredAt), Date.now());
 
+    // Validate and compute all share amounts BEFORE touching the database.
     const shareMap = [];
     if (shares && typeof shares === 'object') {
       let sum = 0;
@@ -107,11 +111,26 @@ export function createJarvisFinance({ dbPath }) {
       }
     }
 
-    const ins = db.prepare('INSERT INTO split_shares (id, tx_id, person, share_cents, paid_by) VALUES (?, ?, ?, ?, ?)');
-    for (const [person, shareCents] of shareMap) {
-      ins.run(idOf('sp'), txId, person, shareCents, paidBy);
+    const txId = idOf('tx');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO transactions (id, kind, amount_cents, currency, category, counterparty, description, occurred_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(txId, 'shared_expense', totalCents, currency, String(category), participants.join(', '), String(description).trim(), String(occurredAt), Date.now());
+      const ins = db.prepare('INSERT INTO split_shares (id, tx_id, person, share_cents, paid_by) VALUES (?, ?, ?, ?, ?)');
+      for (const [person, shareCents] of shareMap) {
+        ins.run(idOf('sp'), txId, person, shareCents, paidBy);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
     }
     return { txId, totalCents, paidBy, shares: shareMap.map(([person, shareCents]) => ({ person, shareCents })) };
+  }
+
+  function deleteTransaction(id) {
+    const res = db.prepare('DELETE FROM transactions WHERE id = ?').run(String(id));
+    return res.changes > 0;
   }
 
   /**
@@ -219,6 +238,7 @@ export function createJarvisFinance({ dbPath }) {
   return {
     recordTransaction,
     recordSharedExpense,
+    deleteTransaction,
     balances,
     addBillReminder,
     markBillPaid,

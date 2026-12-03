@@ -58,7 +58,51 @@ impl Rect {
     }
 }
 
-/// One app window. `id` is its HWND, `exe` the program's file name without ".exe".
+/// Physical-pixel monitor geometry for lossless, bijective mixed-DPI projection across 3+ monitors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonSpec {
+    pub id: usize,
+    pub left_px: i32,
+    pub top_px: i32,
+    pub width_px: i32,
+    pub height_px: i32,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+impl MonSpec {
+    pub fn contains_px(&self, x: i32, y: i32) -> bool {
+        x >= self.left_px && x < self.left_px + self.width_px && y >= self.top_px && y < self.top_px + self.height_px
+    }
+    pub fn px_to_css(&self, x_px: f64, y_px: f64) -> (f64, f64) {
+        let s = self.scale.max(0.5);
+        ((x_px - self.left_px as f64) / s, (y_px - self.top_px as f64) / s)
+    }
+    pub fn css_to_px(&self, x_css: f64, y_css: f64) -> (f64, f64) {
+        let s = self.scale.max(0.5);
+        (self.left_px as f64 + x_css * s, self.top_px as f64 + y_css * s)
+    }
+}
+
+/// Find the monitor owning physical pixel `(x, y)` (exact containment first, else nearest edge).
+pub fn mon_from_px(mons: &[MonSpec], x: i32, y: i32) -> Option<usize> {
+    if let Some((i, _)) = mons.iter().enumerate().find(|(_, m)| m.contains_px(x, y)) {
+        return Some(i);
+    }
+    mons.iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let dist = |m: &MonSpec| {
+                let dx = (m.left_px - x).max(0).max(x - (m.left_px + m.width_px - 1)) as f64;
+                let dy = (m.top_px - y).max(0).max(y - (m.top_px + m.height_px - 1)) as f64;
+                dx.hypot(dy)
+            };
+            dist(a).total_cmp(&dist(b))
+        })
+        .map(|(i, _)| i)
+}
+
+/// One app window. `id` is its HWND, `exe` the program's file name without ".exe", `px` is [L, T, W, H] physical pixels.
 #[derive(Clone, Debug, Default)]
 pub struct Win {
     pub id: i64,
@@ -67,6 +111,7 @@ pub struct Win {
     pub exe: String,
     pub title: String,
     pub r: Rect,
+    pub px: [i32; 4],
 }
 
 /// An app's window to use, from its windows front to back: the frontmost one, passing over small untitled ones
@@ -738,7 +783,7 @@ pub fn ocr_matches(words: &[(String, Rect)], q: &str) -> Vec<Rect> {
 
 pub fn self_test() -> Vec<(&'static str, bool)> {
     let strs = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-    let win = |id: i64, title: &str, w: f64, h: f64| Win { id, pid: 1, app: "App".into(), exe: "app".into(), title: title.into(), r: Rect::new(0.0, 0.0, w, h) };
+    let win = |id: i64, title: &str, w: f64, h: f64| Win { id, pid: 1, app: "App".into(), exe: "app".into(), title: title.into(), r: Rect::new(0.0, 0.0, w, h), px: [0; 4] };
     let mw = |v: Vec<Win>| main_window(&v).map(|w| w.id);
     let pw = |id: i64, pid: u32| Win { id, pid, ..Default::default() };
     let nw = |v: Vec<Win>| newer_windows(&v, &pw(2, 1)).iter().map(|w| w.id).collect::<Vec<_>>();
@@ -827,9 +872,38 @@ pub fn self_test() -> Vec<(&'static str, bool)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn self_test_passes() {
         let bad: Vec<_> = super::self_test().into_iter().filter(|c| !c.1).map(|c| c.0).collect();
         assert!(bad.is_empty(), "failed: {bad:?}");
+    }
+
+    #[test]
+    fn mixed_dpi_three_monitors_bijective_roundtrip() {
+        // Pradip's exact 3-monitor mixed-DPI setup:
+        // Left: 1080p @ 100%, Center (primary): 4K @ 200%, Right: 1440p @ 100%
+        let mons = [
+            MonSpec { id: 1, left_px: -1920, top_px: 300, width_px: 1920, height_px: 1080, scale: 1.0, primary: false },
+            MonSpec { id: 2, left_px: 0, top_px: 0, width_px: 3840, height_px: 2160, scale: 2.0, primary: true },
+            MonSpec { id: 3, left_px: 3840, top_px: 0, width_px: 2560, height_px: 1440, scale: 1.0, primary: false },
+        ];
+        // Points on each monitor must map unambiguously to their owning monitor & round-trip with 0.00px error!
+        let cases = [
+            (-960, 840, 0, (960.0, 540.0)),
+            (1920, 1080, 1, (960.0, 540.0)),
+            (3839, 2159, 1, (1919.5, 1079.5)),
+            (3840, 0, 2, (0.0, 0.0)),
+            (5120, 720, 2, (1280.0, 720.0)),
+        ];
+        for (x_px, y_px, want_idx, (want_cx, want_cy)) in cases {
+            let idx = mon_from_px(&mons, x_px, y_px).expect("monitor found");
+            assert_eq!(idx, want_idx, "px ({x_px},{y_px}) must belong to monitor index {want_idx}");
+            let (cx, cy) = mons[idx].px_to_css(x_px as f64, y_px as f64);
+            assert!((cx - want_cx).abs() < 1e-6 && (cy - want_cy).abs() < 1e-6, "got ({cx},{cy}) expected ({want_cx},{want_cy})");
+            let (rx, ry) = mons[idx].css_to_px(cx, cy);
+            assert!((rx - x_px as f64).abs() < 1e-6 && (ry - y_px as f64).abs() < 1e-6, "roundtrip mismatch");
+        }
     }
 }

@@ -2,13 +2,51 @@
 // both answer) or a WAV file played in real time (dev tests), both mixed down to mono 16 kHz for Parakeet and
 // metered for the listening animation.
 
+use crate::aec::{EchoCanceller, HighPass80};
 use crate::{Ev, RATE};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::log;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Shared health metrics updated from the real-time audio callback without blocking,
+/// allowing the main loop to detect WASAPI zombie streams after Windows sleep or BT/Zoom changes.
+pub struct AudioHealth {
+    t0: Instant,
+    last_cb_ms: AtomicU64,
+    zero_streak: AtomicU32,
+}
+
+impl AudioHealth {
+    pub fn new() -> Self {
+        Self { t0: Instant::now(), last_cb_ms: AtomicU64::new(0), zero_streak: AtomicU32::new(0) }
+    }
+
+    pub fn touch(&self, all_zero: bool) {
+        let now_ms = self.t0.elapsed().as_millis() as u64;
+        self.last_cb_ms.store(now_ms, Ordering::Relaxed);
+        if all_zero {
+            self.zero_streak.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.zero_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// True if callbacks stopped for >2.8s after initial startup or delivered 250+ consecutive exact-zero buffers.
+    pub fn is_zombie(&self) -> bool {
+        let now_ms = self.t0.elapsed().as_millis() as u64;
+        let last = self.last_cb_ms.load(Ordering::Relaxed);
+        if now_ms < 3000 {
+            return false;
+        }
+        (last > 0 && now_ms.saturating_sub(last) > 2800)
+            || (last == 0 && now_ms > 3500)
+            || self.zero_streak.load(Ordering::Relaxed) >= 250
+    }
+}
 
 /// Mono, any rate in, 16 kHz out. Each output sample averages the input it covers (a box filter),
 /// which is enough anti-aliasing for speech.
@@ -46,43 +84,118 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono) and level events.
+/// Where captured audio goes: the take buffer (16 kHz mono), optional AEC echo removal, and level events.
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
     tx: Sender<Ev>,
     resampler: Option<Resampler>,
+    hpf: HighPass80,
+    aec: Option<Arc<Mutex<EchoCanceller>>>,
+    health: Arc<AudioHealth>,
     channels: usize,
+    ch_energy: Vec<f32>,
     mono: Vec<f32>,
     out: Vec<f32>,
+    cleaned: Vec<f32>,
 }
 
 impl Sink {
-    pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>) -> Self {
-        Sink { buf, tx, resampler: None, channels: 1, mono: Vec::new(), out: Vec::new() }
+    pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>, aec: Option<Arc<Mutex<EchoCanceller>>>, health: Arc<AudioHealth>) -> Self {
+        Sink {
+            buf,
+            tx,
+            resampler: None,
+            hpf: HighPass80::new(RATE),
+            aec,
+            health,
+            channels: 1,
+            ch_energy: vec![0.0],
+            mono: Vec::new(),
+            out: Vec::new(),
+            cleaned: Vec::new(),
+        }
     }
 
     fn start(&mut self, rate: u32, channels: usize) {
         self.resampler = Some(Resampler::new(rate));
+        self.hpf = HighPass80::new(RATE);
         self.channels = channels.max(1);
+        self.ch_energy = vec![0.0; self.channels];
     }
 
     /// Interleaved samples at the rate and channel count given to start().
+    /// Uses best-channel selection on multi-channel laptop mic arrays (prevents -6 to -12 dB phase cancellation),
+    /// removes DC/rumble with 80 Hz HPF, runs optional PBFDAF AEC against WASAPI loopback, and never blocks.
     pub fn feed(&mut self, data: &[f32]) {
         let ch = self.channels;
         self.mono.clear();
-        self.mono.extend(data.chunks(ch).map(|f| f.iter().sum::<f32>() / f.len() as f32));
+        if ch == 1 {
+            self.mono.extend_from_slice(data);
+        } else {
+            let frames = data.len() / ch;
+            if frames == 0 {
+                return;
+            }
+            for c in 0..ch {
+                let mut e = 0.0f32;
+                for f in 0..frames {
+                    let s = data[f * ch + c];
+                    e += s * s;
+                }
+                let rms = (e / frames as f32).sqrt();
+                self.ch_energy[c] = self.ch_energy[c] * 0.85 + rms * 0.15;
+            }
+            let best_ch = self
+                .ch_energy
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.mono.reserve(frames);
+            for f in 0..frames {
+                self.mono.push(data[f * ch + best_ch]);
+            }
+        }
         if self.mono.is_empty() {
             return;
         }
-        let rms = (self.mono.iter().map(|s| s * s).sum::<f32>() / self.mono.len() as f32).sqrt();
-        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
-        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
+        let all_zero = self.mono.iter().all(|&s| s == 0.0);
+        self.health.touch(all_zero);
+
         self.out.clear();
         if let Some(r) = self.resampler.as_mut() {
             r.push(&self.mono, &mut self.out);
         }
-        self.buf.lock().unwrap().extend_from_slice(&self.out);
-        let _ = self.tx.send(Ev::Level(level));
+        if self.out.is_empty() {
+            return;
+        }
+        // Strip DC bias & <80 Hz rumble before AEC and RMS metering
+        self.hpf.process_slice(&mut self.out);
+
+        // Apply PBFDAF acoustic echo cancellation when loopback reference is attached (non-blocking try_lock)
+        let processed: &[f32] = if let Some(aec_arc) = &self.aec {
+            if let Ok(mut aec) = aec_arc.try_lock() {
+                aec.process_mic(&self.out, &mut self.cleaned);
+                if self.cleaned.is_empty() {
+                    return;
+                }
+                &self.cleaned
+            } else {
+                &self.out
+            }
+        } else {
+            &self.out
+        };
+
+        let rms = (processed.iter().map(|s| s * s).sum::<f32>() / processed.len() as f32).sqrt();
+        // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
+        let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
+        // Non-blocking append so WASAPI audio thread never stalls on lock contention
+        if let Ok(mut guard) = self.buf.try_lock() {
+            guard.extend_from_slice(processed);
+        }
+        let _ = self.tx.send(Ev::AudioChunk { level, samples: processed.to_vec() });
     }
 }
 
@@ -128,11 +241,14 @@ fn open_failed(e: cpal::Error) -> MicError {
     mic_problem(&e, true).unwrap_or_else(|| MicError::new("failed", e.to_string()))
 }
 
-/// Recording stops when this is dropped.
+/// Recording stops when this is dropped (closes both mic capture and optional WASAPI loopback reference).
 pub struct Source {
     #[cfg(any(windows, target_os = "linux"))]
     _stream: Option<cpal::Stream>,
+    #[cfg(windows)]
+    _loopback: Option<cpal::Stream>,
     stop: Arc<AtomicBool>,
+    pub health: Arc<AudioHealth>,
 }
 
 impl Drop for Source {
@@ -161,6 +277,7 @@ pub fn read_wav(path: &Path) -> Result<(Vec<f32>, u32), String> {
 /// Dev stand-in for the mic: plays a WAV into the sink at real speed, then silence until stopped.
 pub fn play_file(path: &Path, mut sink: Sink) -> Result<Source, String> {
     let (samples, _) = read_wav(path)?;
+    let health = sink.health.clone();
     sink.start(RATE, 1);
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -178,7 +295,10 @@ pub fn play_file(path: &Path, mut sink: Sink) -> Result<Source, String> {
     Ok(Source {
         #[cfg(any(windows, target_os = "linux"))]
         _stream: None,
+        #[cfg(windows)]
+        _loopback: None,
         stop,
+        health,
     })
 }
 
@@ -254,6 +374,68 @@ pub fn has_input() -> bool {
     false
 }
 
+/// Windows WASAPI Render Loopback capture via cpal 0.18: feeds speaker audio into our PBFDAF AEC so
+/// hands-free speaker barge-in works cleanly without headphones. Optional and non-fatal if unavailable.
+#[cfg(windows)]
+fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
+
+    fn build_lb<T>(
+        dev: &cpal::Device,
+        cfg: cpal::StreamConfig,
+        channels: usize,
+        rate: u32,
+        aec: Arc<Mutex<EchoCanceller>>,
+    ) -> Result<cpal::Stream, cpal::Error>
+    where
+        T: SizedSample,
+        f32: FromSample<T>,
+    {
+        let mut resampler = Resampler::new(rate);
+        let mut mono = Vec::new();
+        let mut out16 = Vec::new();
+        dev.build_input_stream::<T, _, _>(
+            cfg,
+            move |data: &[T], _| {
+                mono.clear();
+                let ch = channels.max(1);
+                mono.extend(data.chunks(ch).map(|f| f.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / f.len() as f32));
+                out16.clear();
+                resampler.push(&mono, &mut out16);
+                if !out16.is_empty() {
+                    if let Ok(mut guard) = aec.try_lock() {
+                        guard.push_render(&out16);
+                    }
+                }
+            },
+            |_e| {},
+            None,
+        )
+    }
+
+    let host = cpal::default_host();
+    let out_dev = host.default_output_device()?;
+    let supported = out_dev.default_output_config().ok()?;
+    let rate = supported.sample_rate();
+    let channels = supported.channels() as usize;
+    let format = supported.sample_format();
+    let cfg: cpal::StreamConfig = supported.into();
+    let stream = match format {
+        SampleFormat::F32 => build_lb::<f32>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::I16 => build_lb::<i16>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::I24 => build_lb::<I24>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::I32 => build_lb::<i32>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::U16 => build_lb::<U16>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::U24 => build_lb::<U24>(&out_dev, cfg, channels, rate, aec),
+        _ => return None,
+    }
+    .ok()?;
+    stream.play().ok()?;
+    log("WASAPI speaker loopback active (AEC barge-in enabled)");
+    Some(stream)
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -287,6 +469,9 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     let picked = chosen.and_then(|want| host.input_devices().ok()?.find(|d| name_of(d).as_deref() == Some(want.as_str())));
     let dev = picked.or_else(|| host.default_input_device()).ok_or_else(|| MicError::new("missing", "no default input device"))?;
     let supported = dev.default_input_config().map_err(open_failed)?;
+    let health = sink.health.clone();
+    #[cfg(windows)]
+    let loopback = sink.aec.clone().and_then(open_loopback);
     sink.start(supported.sample_rate(), supported.channels() as usize);
     let err_tx = sink.tx.clone();
     let format = supported.sample_format();
@@ -309,7 +494,13 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     .map_err(open_failed)?;
     stream.play().map_err(open_failed)?;
     log("microphone on");
-    Ok(Source { _stream: Some(stream), stop: Arc::new(AtomicBool::new(false)) })
+    Ok(Source {
+        _stream: Some(stream),
+        #[cfg(windows)]
+        _loopback: loopback,
+        stop: Arc::new(AtomicBool::new(false)),
+        health,
+    })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

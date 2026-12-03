@@ -4,7 +4,7 @@
 // hardcoded password & sensitive-site firewall, and syncs live state to the Edge Side Panel.
 importScripts('safety.js');
 
-const EXT_VERSION = '1.0.0';
+const EXT_VERSION = '2.0.0';
 const DEFAULT_PORT = 47321;
 const KEEPALIVE_ALARM = 'jarvis-edge-keepalive';
 
@@ -15,6 +15,7 @@ let connected = false;
 let reconnectTimer = null;
 let heartbeatTimer = null;
 let reconnectAttempt = 0;
+const injectedTabs = new Set();
 
 let cfg = {
   token: '',
@@ -81,9 +82,11 @@ function updateBadge() {
 
 async function getActiveTabSummary() {
   try {
-    const tabs = await chrome.tabs.query({});
-    const active = tabs.find((t) => t.active && t.lastFocusedWindow)
-      || (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
+    const [tabs, focusedActive] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []),
+    ]);
+    const active = focusedActive[0]
       || tabs.find((t) => t.active)
       || null;
     return {
@@ -194,9 +197,9 @@ async function connectBridge(force = false) {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       heartbeatTimer = setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN) {
-          wsSend({ type: 'pong', t: Date.now() });
+          wsSend({ type: 'ping', t: Date.now() });
         }
-      }, 20000);
+      }, 15000);
     };
 
     sock.onmessage = (ev) => {
@@ -207,6 +210,7 @@ async function connectBridge(force = false) {
         wsSend({ type: 'pong', t: Date.now() });
         return;
       }
+      if (msg.type === 'pong') return;
       if (msg.type === 'welcome') {
         pushBridgeStatus('status');
         return;
@@ -243,15 +247,12 @@ async function connectBridge(force = false) {
 }
 
 // ---------- Content Script On-Demand Injection Helper ----------
-async function ensureContentScript(tabId) {
-  try {
-    const pong = await chrome.tabs.sendMessage(tabId, { type: 'jarvis_ping' });
-    if (pong?.ok) return;
-  } catch {}
+async function injectContentScript(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId },
     files: ['safety.js', 'content.js'],
   });
+  injectedTabs.add(tabId);
 }
 
 async function resolveTab(tabId) {
@@ -265,14 +266,41 @@ async function resolveTab(tabId) {
   throw new Error('No active Edge tab found.');
 }
 
+async function waitTabReady(tab, maxMs = 800) {
+  if (!tab || tab.status === 'complete') return tab;
+  const deadline = Date.now() + maxMs;
+  let cur = tab;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 80));
+    try {
+      cur = await chrome.tabs.get(tab.id);
+      if (cur.status === 'complete') return cur;
+    } catch {
+      break;
+    }
+  }
+  return cur;
+}
+
 async function sendToTabContent(tab, msg, { write = false } = {}) {
-  const access = safety.checkUrlAccess(tab.url || '', cfg.siteRules);
+  const readyTab = await waitTabReady(tab, 800);
+  const access = safety.checkUrlAccess(readyTab.url || '', cfg.siteRules);
   if (!access.allowed) throw new Error(access.reason);
   if (write && access.mode === 'readonly') throw new Error(access.reason);
-  await ensureContentScript(tab.id);
-  const res = await chrome.tabs.sendMessage(tab.id, msg);
-  if (!res) throw new Error('No response from page content script.');
-  return res;
+
+  // Fast path: send directly without pre-ping RTT; inject on demand only if receiver doesn't exist yet.
+  try {
+    const res = await chrome.tabs.sendMessage(readyTab.id, msg);
+    injectedTabs.add(readyTab.id);
+    if (!res) throw new Error('No response from page content script.');
+    return res;
+  } catch {
+    injectedTabs.delete(readyTab.id);
+    await injectContentScript(readyTab.id);
+    const res = await chrome.tabs.sendMessage(readyTab.id, msg);
+    if (!res) throw new Error('No response from page content script.');
+    return res;
+  }
 }
 
 // ---------- RPC Command Handlers ----------
@@ -433,7 +461,11 @@ async function handleRpc(method, params) {
     const tab = await resolveTab(params.tabId);
     const check = safety.checkUrlAccess(tab.url || '', cfg.siteRules);
     if (!check.allowed) throw new Error(check.reason);
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    if (!tab.active) {
+      await chrome.tabs.update(tab.id, { active: true });
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 75 });
     addLog('screenshot', `Captured "${tab.title}"`);
     return { tabId: tab.id, title: tab.title, url: tab.url, dataUrl };
   }
@@ -452,6 +484,9 @@ async function handleManageTabs(params = {}) {
       active: params.active !== false,
       ...(Number.isInteger(params.windowId) ? { windowId: params.windowId } : {}),
     });
+    if (params.active !== false && Number.isInteger(created?.windowId)) {
+      await chrome.windows.update(created.windowId, { focused: true }).catch(() => {});
+    }
     addLog('tab_open', `Opened ${url || 'New Tab'}`);
     return { ok: true, tab: { id: created.id, title: created.title || '', url: created.pendingUrl || created.url || '' } };
   }
@@ -704,8 +739,12 @@ function scheduleTabPush() {
 }
 chrome.tabs.onActivated.addListener(scheduleTabPush);
 chrome.tabs.onCreated.addListener(scheduleTabPush);
-chrome.tabs.onRemoved.addListener(scheduleTabPush);
-chrome.tabs.onUpdated.addListener((_id, info) => {
+chrome.tabs.onRemoved.addListener((tabId) => {
+  injectedTabs.delete(tabId);
+  scheduleTabPush();
+});
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === 'loading' || info.url) injectedTabs.delete(tabId);
   if (info.title || info.url || info.audible !== undefined || info.mutedInfo) scheduleTabPush();
 });
 

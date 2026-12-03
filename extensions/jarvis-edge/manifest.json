@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pradip JARVIS — Edge Command Bridge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "High-speed Iron Man browser control bridge for Pradip JARVIS: tabs, tab groups, semantic DOM reading, React-safe automation, media control, and hardcoded password firewall.",
   "icons": {
     "16": "icons/icon-16.png",

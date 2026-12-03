@@ -219,6 +219,8 @@ const READ_ONLY = new Set([
   'ps', 'pgrep', 'top', 'vm_stat', 'sysctl', 'system_profiler', 'ioreg', 'pmset', 'defaults', 'networksetup', 'scutil', 'ifconfig',
   'sw_vers', 'arch', 'nproc', 'env', 'printenv', 'true', 'false', 'test', 'seq', 'expr', 'bc', 'md5', 'shasum', 'cksum', 'xxd', 'od',
   'man', 'tldr', 'git', 'npm', 'node', 'python3', 'python', 'brew', 'cargo', 'rustc', 'go', 'java', 'ruby', 'pip', 'pip3',
+  // Safe native Windows read-only diagnostics
+  'ipconfig', 'netstat', 'tasklist', 'where', 'systeminfo', 'ver', 'chcp', 'arp', 'nslookup', 'ping', 'winget',
 ]);
 // For tools that change things depending on the subcommand, these subcommands only look.
 const READ_ONLY_SUB = {
@@ -231,6 +233,8 @@ const READ_ONLY_SUB = {
   defaults: /^(read|domains|find|read-type)\b/, networksetup: /^-(list|get)/, pmset: /^-g\b/,
   node: /^(-v|--version)$/, python3: /^(-V|--version)$/, python: /^(-V|--version)$/, ruby: /^(-v|--version)$/, go: /^(version|env)\b/,
   java: /^(-version|--version)$/, rustc: /^(-V|--version)$/, env: /^$/, printenv: /^$/,
+  winget: /^(list|search|show|--version|-v|--info)\b/i,
+  ipconfig: /^($|\/all$|\/displaydns$)/i,
 };
 
 function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {

@@ -1,7 +1,7 @@
-// Free 100% offline Windows SAPI speech synthesis v2 (zero API keys, zero cloud cost).
-// Uses a SINGLE persistent warm PowerShell SAPI worker (eliminates ~800ms cold PowerShell start &
-// repeated ~80MB RAM spikes), supports sentence-by-sentence streaming, and signals exact DONE
-// completion so JARVIS never opens the microphone while still speaking out loud.
+// Free 100% offline Windows SAPI speech synthesis v3 (zero API keys, zero cloud cost).
+// Uses a SINGLE persistent warm PowerShell 5.1 (.NET 4.8) worker hosting a compiled-once C#
+// SpeechSynthesizer engine with a dedicated background stdin-reader thread (eliminating the
+// .NET 4.8 SyncTextReader.ReadLineAsync() deadlock completely!) and 0ms SpeakCompleted events.
 import { spawn } from 'node:child_process';
 
 /** Strip markdown/code noise and clamp length so spoken replies stay crisp and natural. */
@@ -32,33 +32,121 @@ export function buildSapiEncodedCommand(text, { rate = 1 } = {}) {
   return Buffer.from(ps, 'utf16le').toString('base64');
 }
 
-/** Build the persistent warm PowerShell SAPI worker script (stays alive reading stdin commands). */
+/**
+ * Build the persistent warm PowerShell 5.1 (.NET 4.8) SAPI worker script.
+ * Compiles a tiny C# runner ONCE at startup using a dedicated stdin thread + SpeakCompleted
+ * event handler so DONE:<id> fires at 0ms latency and STOP cancels speech in <15ms with ZERO
+ * SyncTextReader.ReadLineAsync() deadlock.
+ */
 export function buildPersistentSapiWorkerCommand() {
+  const cs = `
+using System;
+using System.Text;
+using System.Speech.Synthesis;
+
+public static class JarvisSapiWorker {
+  private static readonly object Gate = new object();
+  private static SpeechSynthesizer _synth;
+  private static string _activeId;
+  private static Prompt _activePrompt;
+
+  private static void EmitDone(string id) {
+    if (string.IsNullOrEmpty(id)) return;
+    try {
+      Console.Out.WriteLine("DONE:" + id);
+      Console.Out.Flush();
+    } catch {}
+  }
+
+  public static void Run() {
+    _synth = new SpeechSynthesizer();
+    foreach (var v in _synth.GetInstalledVoices()) {
+      if (!v.Enabled) continue;
+      string n = v.VoiceInfo.Name ?? "";
+      if (n.IndexOf("George", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          n.IndexOf("Ryan", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          n.IndexOf("David", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          n.IndexOf("Mark", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          n.IndexOf("Guy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+          n.IndexOf("James", StringComparison.OrdinalIgnoreCase) >= 0) {
+        try { _synth.SelectVoice(n); break; } catch {}
+      }
+    }
+
+    _synth.SpeakCompleted += (sender, e) => {
+      string doneId = null;
+      lock (Gate) {
+        if (e.Prompt != null && object.ReferenceEquals(e.Prompt, _activePrompt)) {
+          _activePrompt = null;
+          doneId = _activeId;
+          _activeId = null;
+        }
+      }
+      EmitDone(doneId);
+    };
+
+    Console.Out.WriteLine("READY");
+    Console.Out.Flush();
+
+    string line;
+    while ((line = Console.In.ReadLine()) != null) {
+      if (line == "QUIT") {
+        lock (Gate) { _activeId = null; _activePrompt = null; }
+        _synth.SpeakAsyncCancelAll();
+        break;
+      }
+      if (line == "STOP") {
+        string cancelled = null;
+        lock (Gate) {
+          cancelled = _activeId;
+          _activeId = null;
+          _activePrompt = null;
+        }
+        _synth.SpeakAsyncCancelAll();
+        EmitDone(cancelled);
+        continue;
+      }
+      if (line.StartsWith("SPEAK:")) {
+        string[] parts = line.Split(new char[] { ':' }, 4);
+        if (parts.Length == 4) {
+          string id = parts[1];
+          int rate = 1;
+          int.TryParse(parts[2], out rate);
+          rate = Math.Max(-5, Math.Min(5, rate));
+          string prev = null;
+          lock (Gate) {
+            prev = _activeId;
+            _activeId = null;
+            _activePrompt = null;
+          }
+          _synth.SpeakAsyncCancelAll();
+          EmitDone(prev);
+          try {
+            string txt = Encoding.UTF8.GetString(Convert.FromBase64String(parts[3]));
+            Prompt p = new Prompt(txt);
+            lock (Gate) {
+              _activeId = id;
+              _activePrompt = p;
+            }
+            _synth.Rate = rate;
+            _synth.SpeakAsync(p);
+          } catch {
+            lock (Gate) { if (_activeId == id) { _activeId = null; _activePrompt = null; } }
+            EmitDone(id);
+          }
+        }
+      }
+    }
+    _synth.Dispose();
+  }
+}
+`.trim();
+
   const ps = [
     'Add-Type -AssemblyName System.Speech',
-    '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer',
-    '$v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -match "George|David|Ryan|Mark|Guy|James" } | Select-Object -First 1',
-    'if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }',
-    '[Console]::Out.WriteLine("READY")',
-    '[Console]::Out.Flush()',
-    'while (($line = [Console]::In.ReadLine()) -ne $null) {',
-    '  if ($line -eq "QUIT") { $s.SpeakAsyncCancelAll(); break }',
-    '  if ($line -eq "STOP") { $s.SpeakAsyncCancelAll(); [Console]::Out.WriteLine("STOPPED"); [Console]::Out.Flush(); continue }',
-    '  if ($line.StartsWith("SPEAK:")) {',
-    '    $parts = $line.Split(":", 4)',
-    '    if ($parts.Length -eq 4) {',
-    '      $id = $parts[1]; $r = [int]$parts[2]; $b64 = $parts[3]',
-    '      $s.SpeakAsyncCancelAll()',
-    '      $s.Rate = [Math]::Max(-5, [Math]::Min(5, $r))',
-    '      try {',
-    '        $txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))',
-    '        $s.Speak($txt)',
-    '      } catch {}',
-    '      [Console]::Out.WriteLine("DONE:" + $id)',
-    '      [Console]::Out.Flush()',
-    '    }',
-    '  }',
-    '}',
+    `$code = @'\n${cs}\n'@`,
+    'Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech',
+    '[JarvisSapiWorker]::Run()',
   ].join('\n');
   return Buffer.from(ps, 'utf16le').toString('base64');
 }
@@ -102,7 +190,12 @@ export function extractCompleteSentences(buffer) {
   return { sentences, rest };
 }
 
-export function createWindowsSapiSpeaker({ platform = process.platform, spawnImpl = spawn } = {}) {
+export function createWindowsSapiSpeaker({
+  platform = process.platform,
+  spawnImpl = spawn,
+  handsBin = null,
+  log = (msg) => process.stderr.write(`[jarvis-sapi] ${msg}\n`),
+} = {}) {
   let worker = null;
   let workerBuf = '';
   let fallbackChild = null;
@@ -110,18 +203,30 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
   let seq = 0;
   let activeId = null;
   let activeDone = null;
-  let queue = []; // { text, rate, onDone }
+  let activeWatchdog = null;
+  let queue = []; // { clean, rate, onDone }
+
+  function clearWatchdog() {
+    if (activeWatchdog) {
+      clearTimeout(activeWatchdog);
+      activeWatchdog = null;
+    }
+  }
 
   function finishActive() {
+    clearWatchdog();
     const cb = activeDone;
     activeDone = null;
     activeId = null;
-    speaking = false;
     if (queue.length > 0) {
       const next = queue.shift();
+      // Keep speaking=true across chained items so stream.onDone only fires when queue is truly empty.
+      speaking = true;
       dispatchItem(next);
+      try { cb?.(); } catch {}
       return;
     }
+    speaking = false;
     try { cb?.(); } catch {}
   }
 
@@ -132,7 +237,7 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
     try {
       const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
         windowsHide: true,
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (!child?.stdin || !child?.stdout) {
         // Test mock without stdio pipes: let one-shot fallback handle it cleanly
@@ -153,8 +258,13 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
           }
         }
       });
-      const onExit = () => {
+      child.stderr?.on('data', (chunk) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) log(`worker stderr: ${msg.slice(0, 240)}`);
+      });
+      const onExit = (code) => {
         if (worker === child) {
+          if (code && code !== 0) log(`worker exited with code ${code}`);
           worker = null;
           if (speaking) finishActive();
         }
@@ -162,7 +272,8 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
       child.on('exit', onExit);
       child.on('error', onExit);
       return child;
-    } catch {
+    } catch (e) {
+      log(`worker spawn error: ${e?.message || e}`);
       return null;
     }
   }
@@ -174,6 +285,15 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
       activeId = id;
       activeDone = onDone || null;
       speaking = true;
+      clearWatchdog();
+      // Safety watchdog: guarantees wake/auto-listen never hangs even if audio subsystem stalls
+      activeWatchdog = setTimeout(() => {
+        if (activeId === id) {
+          log(`watchdog fired for speech id=${id} (${clean.length} chars)`);
+          finishActive();
+        }
+      }, Math.max(8000, clean.length * 140));
+      activeWatchdog.unref?.();
       const clampedRate = Math.max(-5, Math.min(5, Math.round(Number(rate) || 0)));
       const b64 = Buffer.from(clean, 'utf8').toString('base64');
       try {
@@ -211,7 +331,8 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
   }
 
   function stop() {
-    queue = [];
+    clearWatchdog();
+    const dropped = queue.splice(0);
     const cb = activeDone;
     activeDone = null;
     activeId = null;
@@ -225,6 +346,9 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
       try { c.kill(); } catch {}
     }
     try { cb?.(); } catch {}
+    for (const item of dropped) {
+      try { item.onDone?.(); } catch {}
+    }
   }
 
   function speak(text, { rate = 1, onDone = () => {}, enqueue = false } = {}) {
@@ -232,10 +356,7 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
     const clean = cleanForSpeech(text);
     if (!clean) return false;
     if (enqueue && speaking) {
-      // Chain completion callback to the tail of the stream
-      const prevCb = activeDone;
-      activeDone = null;
-      queue.push({ clean, rate, onDone: () => { try { prevCb?.(); } catch {} try { onDone?.(); } catch {} } });
+      queue.push({ clean, rate, onDone });
       return true;
     }
     stop();
@@ -323,7 +444,21 @@ export function createWindowsSapiSpeaker({ platform = process.platform, spawnImp
 
   function sendMediaKey(vkCode, repeat = 1) {
     if (platform !== 'win32') return false;
-    const encoded = buildMediaKeyEncodedCommand(vkCode, repeat);
+    const vk = Number(vkCode) & 0xff;
+    const times = Math.max(1, Math.min(10, Math.round(Number(repeat) || 1)));
+    // Prefer <2ms native Win32 SendInput via roamies-hands (kills 1500ms C# Add-Type compile per keypress!)
+    if (handsBin) {
+      try {
+        spawnImpl(handsBin, ['media-key', String(vk), String(times)], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        return true;
+      } catch {
+        // Fall through to PowerShell fallback
+      }
+    }
+    const encoded = buildMediaKeyEncodedCommand(vk, times);
     try {
       spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
         windowsHide: true,

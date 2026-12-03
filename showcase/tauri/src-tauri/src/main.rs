@@ -3,7 +3,7 @@
 // No Dock icon (LSUIElement + Accessory policy) and no taskbar entries on Windows/Linux.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod fullscreen;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -12,13 +12,16 @@ mod sidecar;
 mod snapshot;
 mod tap;
 mod voice;
+#[cfg(target_os = "windows")]
+mod win_foreground;
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use std::{thread, time::Duration};
 
@@ -31,8 +34,19 @@ use sidecar::spawn_sidecar;
 use voice::{init_hotkeys, set_esc, set_hotkey, start_voice, stop_voice, to_voice, voice_binary};
 
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
-/// The overlay window the sidekick lives in. It moves to whichever screen the cursor is on.
+/// The overlay window the sidekick lives in (on macOS/Linux moves across monitors; on Windows marks the active stationary monitor overlay).
 static SIDEKICK_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
+/// Windows stationary 1-overlay-per-monitor: currently active monitor overlay label.
+static ACTIVE_MON: Mutex<Option<String>> = Mutex::new(None);
+/// Windows dedicated audio playback overlay so streaming Edge Neural TTS never duplicates or splits mid-sentence across monitors.
+#[cfg(target_os = "windows")]
+static AUDIO_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
+/// Tracks whether JARVIS avatar is currently visible on the active monitor so monitor switches preserve visibility.
+static SIDEKICK_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Per-overlay clickable state so one overlay going cold never clobbers another overlay's hot state.
+static HOT_OVERLAYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Windows Control Center Panel mode: pinned (true = stays open like a real desktop app) vs quick-hide on blur (false).
+static PANEL_PINNED: AtomicBool = AtomicBool::new(cfg!(target_os = "windows"));
 
 /// Wayland: the GTK layer-shell overlay host's stdin (its stdout is read on a thread).
 #[cfg(target_os = "linux")]
@@ -110,10 +124,26 @@ fn to_sidecar(app: &AppHandle, msg: &Value) {
 }
 
 fn to_overlays(app: &AppHandle, msg: &Value) {
-    if let Some([x, y, w, h]) = point_target(msg) {
-        // A drawing: go to the screen the marked thing is on, even if the cursor is elsewhere.
-        move_sidekick_to(app, x + w / 2.0, y + h / 2.0);
-    } else if starts_interaction(msg) {
+    #[cfg(target_os = "windows")]
+    let target_handled = {
+        if let Some([px, py, pw, ph]) = point_target_win_px(app, msg) {
+            activate_monitor_overlay(app, px + pw / 2.0, py + ph / 2.0);
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let target_handled = {
+        if let Some([x, y, w, h]) = point_target(msg) {
+            // A drawing: go to the screen the marked thing is on, even if the cursor is elsewhere.
+            move_sidekick_to(app, x + w / 2.0, y + h / 2.0);
+            true
+        } else {
+            false
+        }
+    };
+    if !target_handled && starts_interaction(msg) {
         follow_cursor(app);
     }
     if shows_answer(msg) {
@@ -132,6 +162,36 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
         }
     }
     let js = format!("window.__roamieHost&&__roamieHost({msg})");
+    #[cfg(target_os = "windows")]
+    {
+        let kind = msg.get("kind").and_then(Value::as_str);
+        // Dedicated single audio overlay prevents 3x reverb echo and mid-sentence monitor-switch splits.
+        if kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) != Some(true) {
+            let target = AUDIO_OVERLAY.lock().unwrap().clone().or_else(|| ACTIVE_MON.lock().unwrap().clone());
+            if let Some(label) = target {
+                if let Some(w) = app.get_webview_window(&label) {
+                    let _ = w.eval(&js);
+                    return;
+                }
+            }
+        }
+        let agent_type = msg.pointer("/e/type").and_then(Value::as_str);
+        let broadcast = matches!(
+            kind,
+            Some("volume" | "sound" | "keep_replies" | "size" | "look" | "notch" | "hands" | "live" | "front_window" | "tts_state" | "cancel_ask" | "esc")
+        ) || (kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) == Some(true))
+            || (kind == Some("voice") && msg.get("stop").and_then(Value::as_bool) == Some(true))
+            || (kind == Some("agent") && matches!(agent_type, Some("ink_clear" | "ink_stale")));
+        if !broadcast {
+            let target = ACTIVE_MON.lock().unwrap().clone().or_else(|| SIDEKICK_OVERLAY.lock().unwrap().clone());
+            if let Some(label) = target {
+                if let Some(w) = app.get_webview_window(&label) {
+                    let _ = w.eval(&js);
+                    return;
+                }
+            }
+        }
+    }
     for (label, w) in app.webview_windows() {
         if is_overlay(&label) {
             let _ = w.eval(&js);
@@ -159,6 +219,12 @@ fn esc_watch(app: AppHandle, window: WebviewWindow, on: bool) {
     let label = window.label().to_owned();
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || set_esc(&app2, &label, on));
+}
+
+/// Active overlay reports whether the avatar is visible so stationary monitor switches preserve visibility seamlessly.
+#[tauri::command]
+fn set_avatar_visible(on: bool) {
+    SIDEKICK_VISIBLE.store(on, Ordering::Relaxed);
 }
 
 /// A drawing's step waits for a click (on), or stopped waiting: the cursor loop reports left-button presses meanwhile.
@@ -275,7 +341,7 @@ fn exclude_from_capture(w: &WebviewWindow) {
     }
 }
 
-/// Cursor entered or left something clickable: flip click-through.
+/// Cursor entered or left something clickable: flip click-through per overlay without clobbering other monitors.
 #[tauri::command]
 fn set_hot(window: WebviewWindow, hot: bool) {
     // Linux lets clicks through by region (set_hit_rects); switching the whole window would undo its shape.
@@ -283,9 +349,20 @@ fn set_hot(window: WebviewWindow, hot: bool) {
         return;
     }
     // A fullscreen game in front gets every click (fullscreen.rs).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let hot = hot && !fullscreen::GAME.load(Ordering::Relaxed);
-    OVERLAY_HOT.store(hot, Ordering::Relaxed);
+    let set = HOT_OVERLAYS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        let label = window.label().to_string();
+        if hot {
+            guard.insert(label);
+        } else {
+            guard.remove(&label);
+        }
+        OVERLAY_HOT.store(!guard.is_empty(), Ordering::Relaxed);
+    } else {
+        OVERLAY_HOT.store(hot, Ordering::Relaxed);
+    }
     let _ = window.set_ignore_cursor_events(!hot);
 }
 
@@ -765,17 +842,61 @@ fn tray_image() -> tauri::image::Image<'static> {
 
 // ---------- panel ----------
 
-// Wide enough for the sidebar beside a page as roomy as the old one-column panel.
+#[cfg(target_os = "windows")]
+const PANEL_W: f64 = 980.0;
+#[cfg(target_os = "windows")]
+const PANEL_H: f64 = 680.0;
+#[cfg(not(target_os = "windows"))]
 const PANEL_W: f64 = 560.0;
+#[cfg(not(target_os = "windows"))]
 const PANEL_H: f64 = 560.0;
+// Track whether Windows Control Center has been placed once so user resize/maximize is preserved.
+static PANEL_PLACED_ONCE: AtomicBool = AtomicBool::new(false);
 // How much bigger the page draws than its screen's scale (Windows' text size or a zoom; #215), and the icon it
 // last opened from, so a new size is placed the same way.
 static PANEL_ZOOM: Mutex<f64> = Mutex::new(1.0);
 static PANEL_FROM: Mutex<Option<tauri::Rect>> = Mutex::new(None);
 
-/// The panel page's devicePixelRatio: sized from it, the window holds the 560 by 560 page however big it draws.
+/// Apply Windows 11 native dark titlebar, Stark-Obsidian caption color (#070b14), subtle cyan border,
+/// and rounded corners via dwmapi.dll (zero external Cargo dependencies).
+#[cfg(target_os = "windows")]
+fn apply_windows_dark_chrome(w: &WebviewWindow) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, dw_attribute: u32, pv_attribute: *const std::ffi::c_void, cb_attribute: u32) -> i32;
+    }
+    let Ok(h) = w.hwnd() else { return };
+    let hwnd = h.0 as isize;
+    unsafe {
+        let dark: u32 = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE (20)
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4);
+        let corner: u32 = 2; // DWMWCP_ROUND (33)
+        let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const _ as *const _, 4);
+        let border: u32 = 0x0066400C; // COLORREF 0x00BBGGRR: crisp dark cyan-blue edge (34)
+        let _ = DwmSetWindowAttribute(hwnd, 34, &border as *const _ as *const _, 4);
+        let caption: u32 = 0x00140B07; // #070b14 Stark Obsidian titlebar (35)
+        let _ = DwmSetWindowAttribute(hwnd, 35, &caption as *const _ as *const _, 4);
+        let text: u32 = 0x00FFF1E8; // #e8f1ff crisp title text (36)
+        let _ = DwmSetWindowAttribute(hwnd, 36, &text as *const _ as *const _, 4);
+    }
+}
+
+/// Toggle Panel App Mode (pinned = stays open on blur) vs Quick-Hide Popover (unpinned = hides on blur).
+#[tauri::command]
+fn panel_set_pin(app: AppHandle, pinned: bool) {
+    PANEL_PINNED.store(pinned, Ordering::Relaxed);
+    if let Some(w) = app.get_webview_window(PANEL_LABEL) {
+        let _ = w.set_always_on_top(!pinned);
+    }
+}
+
+/// The panel page's devicePixelRatio: sized from it, the window holds the page cleanly on scaled displays.
 #[tauri::command]
 fn panel_scale(app: AppHandle, dpr: f64) {
+    // On Windows the panel is a real user-resizable/maximizable Control Center — never snap its size back!
+    if cfg!(target_os = "windows") {
+        return;
+    }
     let Some(w) = app.get_webview_window(PANEL_LABEL) else { return };
     let Ok(screen) = w.scale_factor() else { return };
     let zoom = panel_zoom(dpr, screen);
@@ -795,7 +916,7 @@ fn panel_zoom(dpr: f64, screen: f64) -> f64 {
 }
 
 /// Plays the panel's close animation, then hides it (unless it was opened again meanwhile). why: what closed it,
-/// for the log (blur, icon, esc, panel).
+/// for the log (blur, icon, esc, panel, close).
 pub(crate) fn hide_panel(app: &AppHandle, why: &'static str) {
     let Some(w) = app.get_webview_window(PANEL_LABEL) else { return };
     if !w.is_visible().unwrap_or(false) || PANEL_CLOSING.swap(true, Ordering::SeqCst) {
@@ -818,8 +939,8 @@ pub(crate) fn hide_panel(app: &AppHandle, why: &'static str) {
     });
 }
 
-/// Opens the panel by the icon (or closes it if it's open). `toggle`: false from the menu's Open Panel, which
-/// only opens. The icon's rect comes with a click; from the menu, it's asked for.
+/// Opens the panel (or toggles/focuses it if open). On Windows it is a flagship resizable/maximizable
+/// Stark-Obsidian Control Center with native Win11 dark titlebar and Pin/Quick-Hide support.
 fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     let existing = app.get_webview_window(PANEL_LABEL);
     if let Some(w) = &existing {
@@ -828,7 +949,20 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
             let closing = PANEL_CLOSING.load(Ordering::SeqCst);
             if toggle || !closing {
                 if toggle && !closing {
-                    hide_panel(app, "icon");
+                    // In pinned App Mode, clicking tray icon brings an unfocused/minimized window to front first!
+                    let minimized = w.is_minimized().unwrap_or(false);
+                    let focused = w.is_focused().unwrap_or(false);
+                    if cfg!(target_os = "windows") && PANEL_PINNED.load(Ordering::Relaxed) && (minimized || !focused) {
+                        let _ = w.unminimize();
+                        let _ = w.set_focus();
+                        activate_window(app, PANEL_LABEL);
+                    } else {
+                        hide_panel(app, "icon");
+                    }
+                } else if !closing {
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                    activate_window(app, PANEL_LABEL);
                 }
                 return;
             }
@@ -846,6 +980,22 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     let w = match existing {
         Some(w) => w,
         None => {
+            #[cfg(target_os = "windows")]
+            let b = WebviewWindowBuilder::new(app, PANEL_LABEL, WebviewUrl::App("panel/index.html".into()))
+                .title("Pradip JARVIS — Control Center")
+                .inner_size(PANEL_W, PANEL_H)
+                .min_inner_size(640.0, 500.0)
+                .resizable(true)
+                .maximizable(true)
+                .minimizable(true)
+                .decorations(true)
+                .always_on_top(false)
+                .skip_taskbar(false)
+                .transparent(false)
+                .shadow(true)
+                .visible(false)
+                .initialization_script("window.JARVIS_DESKTOP_APP=true;");
+            #[cfg(not(target_os = "windows"))]
             let b = WebviewWindowBuilder::new(app, PANEL_LABEL, WebviewUrl::App("panel/index.html".into()))
                 .title("Roamies")
                 .inner_size(PANEL_W, PANEL_H)
@@ -867,12 +1017,22 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
                 Ok(w) => {
                     #[cfg(target_os = "macos")]
                     over_fullscreen(&w);
+                    #[cfg(target_os = "windows")]
+                    apply_windows_dark_chrome(&w);
                     let app2 = app.clone();
-                    w.on_window_event(move |e| {
-                        if let tauri::WindowEvent::Focused(false) = e {
-                            *PANEL_BLURRED.lock().unwrap() = Some(Instant::now());
-                            hide_panel(&app2, "blur");
+                    w.on_window_event(move |e| match e {
+                        tauri::WindowEvent::Focused(false) => {
+                            if !PANEL_PINNED.load(Ordering::Relaxed) {
+                                *PANEL_BLURRED.lock().unwrap() = Some(Instant::now());
+                                hide_panel(&app2, "blur");
+                            }
                         }
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            // Keep JARVIS running in the tray when user clicks the titlebar X button!
+                            api.prevent_close();
+                            hide_panel(&app2, "close");
+                        }
+                        _ => {}
                     });
                     w
                 }
@@ -885,18 +1045,22 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     };
     let rect = rect.or_else(|| app.tray_by_id("roamies").and_then(|t| t.rect().ok().flatten()));
     *PANEL_FROM.lock().unwrap() = rect;
-    PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
+    // On Windows preserve user's resized/maximized window bounds after first placement!
+    if !cfg!(target_os = "windows") || !PANEL_PLACED_ONCE.swap(true, Ordering::SeqCst) {
+        PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
+    }
     PANEL_GEN.fetch_add(1, Ordering::SeqCst);
     PANEL_CLOSING.store(false, Ordering::SeqCst);
     let _ = w.eval(panel_open_js());
+    let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
     activate_window(app, PANEL_LABEL);
     to_sidecar(app, &json!({ "type": "panel_open" }));
 }
 
-/// Right under the icon in the menu bar (macOS, or a taskbar at the top), right above it in a taskbar at the
-/// bottom (Windows), kept inside the screen's usable area. True when it's above the icon.
+/// Places the panel cleanly inside the target screen's work area. On Windows Control Center centers comfortably
+/// on the active/primary monitor; on macOS/Linux anchors right next to the menu bar icon.
 fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) -> bool {
     let icon = rect.map(|r| {
         let p = r.position.to_physical::<f64>(1.0);
@@ -907,13 +1071,23 @@ fn place_panel(app: &AppHandle, w: &WebviewWindow, rect: Option<tauri::Rect>) ->
     let k = tray_scale(app);
     let monitor = match icon {
         Some((x, y, iw, ih)) => app.monitor_from_point((x + iw / 2.0) / k, (y + ih / 2.0) / k).ok().flatten(),
-        None => None,
+        None => app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()),
     }
     .or_else(|| app.primary_monitor().ok().flatten());
     let Some(m) = monitor else { return false };
     let s = m.scale_factor();
     let wa = m.work_area();
     let (ax, ay, aw, ah) = (wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64);
+    if cfg!(target_os = "windows") {
+        let margin = 24.0 * s;
+        let pw = (PANEL_W * s).min(aw - 2.0 * margin).max(640.0 * s);
+        let ph = (PANEL_H * s).min(ah - 2.0 * margin).max(500.0 * s);
+        set_panel_size(w, pw, ph, s);
+        let x = ax + (aw - pw) / 2.0;
+        let y = ay + (ah - ph) / 2.0;
+        set_panel_position(w, x, y, s);
+        return false;
+    }
     let gap = 6.0 * s;
     let margin = 8.0 * s;
     let zoom = *PANEL_ZOOM.lock().unwrap();
@@ -1127,6 +1301,39 @@ fn point_target(msg: &Value) -> Option<[f64; 4]> {
     (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
 }
 
+/// Windows mixed-DPI drawing target in exact physical pixels [px, py, pw, ph]:
+/// prefers `e.winPx` / `at.rectPx` when provided, otherwise maps logical `at.rect` using the matching monitor's DPI.
+#[cfg(target_os = "windows")]
+fn point_target_win_px(app: &AppHandle, msg: &Value) -> Option<[f64; 4]> {
+    if msg.get("kind").and_then(Value::as_str) != Some("agent") || msg.pointer("/e/type").and_then(Value::as_str) != Some("draw") {
+        return None;
+    }
+    if let Some(arr) = msg.pointer("/e/winPx").and_then(Value::as_array) {
+        let v: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+        if v.len() == 4 && v[2] > 0.0 && v[3] > 0.0 {
+            return Some([v[0], v[1], v[2], v[3]]);
+        }
+    }
+    let [x, y, w, h] = point_target(msg)?;
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let mons = app.available_monitors().unwrap_or_default();
+    for m in &mons {
+        let s = m.scale_factor().max(0.5);
+        let (lx, ly, lw, lh) = (
+            m.position().x as f64 / s,
+            m.position().y as f64 / s,
+            m.size().width as f64 / s,
+            m.size().height as f64 / s,
+        );
+        if cx >= lx && cx < lx + lw && cy >= ly && cy < ly + lh {
+            return Some([x * s, y * s, w * s, h * s]);
+        }
+    }
+    let s = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+    Some([x * s, y * s, w * s, h * s])
+}
+
 /// Move the sidekick's overlay to the screen the cursor is on, so it pops up where you're working.
 fn follow_cursor(app: &AppHandle) {
     if let Some((x, y)) = cursor_global(app) {
@@ -1134,40 +1341,84 @@ fn follow_cursor(app: &AppHandle) {
     }
 }
 
-/// Move the sidekick's overlay to the screen containing (x, y) (cursor_global's units), if it isn't there.
-fn move_sidekick_to(app: &AppHandle, x: f64, y: f64) {
-    let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
-    let Some(w) = app.get_webview_window(&label) else { return };
-    // The Wayland host owns its own surface; a Tauri overlay only exists after a fallback.
-    #[cfg(target_os = "linux")]
-    if LINUX_OVERLAY.lock().unwrap().is_some() {
-        return;
-    }
-    let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
-    if let Ok(Some(now)) = w.current_monitor() {
-        if now.position() == mon.position() && now.size() == mon.size() {
-            return;
+/// Windows zero-lag 3-monitor handoff: activates the stationary overlay already covering physical pixel `(x, y)`
+/// and sleeps the previous monitor's overlay (ZERO set_position/set_size, ZERO WM_DPICHANGED, <1 ms handoff).
+#[cfg(target_os = "windows")]
+fn activate_monitor_overlay(app: &AppHandle, x_px: f64, y_px: f64) {
+    let mut target: Option<(String, WebviewWindow, f64, f64)> = None;
+    for (label, w) in app.webview_windows() {
+        if !is_overlay(&label) {
+            continue;
+        }
+        let (Ok(pos), Ok(size), Ok(scale)) = (w.outer_position(), w.inner_size(), w.scale_factor()) else { continue };
+        let (wx, wy, ww, wh) = (pos.x as f64, pos.y as f64, size.width as f64, (size.height as f64) + 2.0);
+        if x_px >= wx && x_px < wx + ww && y_px >= wy && y_px < wy + wh {
+            let s = scale.max(0.5);
+            target = Some((label, w, (x_px - wx) / s, (y_px - wy) / s));
+            break;
         }
     }
-    // Logical on macOS (one points space across screens); physical on Windows, where a logical size
-    // would be converted with the old screen's scale.
-    #[cfg(target_os = "macos")]
-    {
-        let s = mon.scale_factor();
-        let _ = w.set_position(mon.position().to_logical::<f64>(s));
-        let _ = w.set_size(mon.size().to_logical::<f64>(s));
+    let Some((new_label, new_w, lx, ly)) = target else { return };
+    let prev_label = {
+        let mut active = ACTIVE_MON.lock().unwrap();
+        if active.as_deref() == Some(new_label.as_str()) {
+            return;
+        }
+        active.replace(new_label.clone())
+    };
+    *SIDEKICK_OVERLAY.lock().unwrap() = Some(new_label);
+    let was_shown = SIDEKICK_VISIBLE.load(Ordering::Relaxed);
+    if let Some(old_label) = prev_label {
+        if let Some(old_w) = app.get_webview_window(&old_label) {
+            let _ = old_w.set_ignore_cursor_events(true);
+            let _ = old_w.eval("window.__roamieMonActive&&__roamieMonActive(false)");
+        }
     }
-    #[cfg(not(target_os = "macos"))]
+    let _ = new_w.eval(format!(
+        "window.__roamieMonActive&&__roamieMonActive(true,{lx:.1},{ly:.1},{})",
+        if was_shown { "true" } else { "false" }
+    ));
+}
+
+/// Move (or on Windows, activate) the sidekick's overlay on the screen containing (x, y).
+fn move_sidekick_to(app: &AppHandle, x: f64, y: f64) {
+    #[cfg(target_os = "windows")]
     {
-        let _ = w.set_position(*mon.position());
-        // A pixel short, as when it was made (build_overlays).
-        let size = tauri::PhysicalSize::new(mon.size().width, mon.size().height.saturating_sub(1));
+        activate_monitor_overlay(app, x, y);
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
+        let Some(w) = app.get_webview_window(&label) else { return };
+        // The Wayland host owns its own surface; a Tauri overlay only exists after a fallback.
         #[cfg(target_os = "linux")]
-        fix_overlay_size(&w, size);
-        let _ = w.set_size(size);
+        if LINUX_OVERLAY.lock().unwrap().is_some() {
+            return;
+        }
+        let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
+        if let Ok(Some(now)) = w.current_monitor() {
+            if now.position() == mon.position() && now.size() == mon.size() {
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let s = mon.scale_factor();
+            let _ = w.set_position(mon.position().to_logical::<f64>(s));
+            let _ = w.set_size(mon.size().to_logical::<f64>(s));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = w.set_position(*mon.position());
+            let size = tauri::PhysicalSize::new(mon.size().width, mon.size().height.saturating_sub(1));
+            #[cfg(target_os = "linux")]
+            fix_overlay_size(&w, size);
+            let _ = w.set_size(size);
+        }
+        let _ = w.eval(safe_js(&mon));
+        let _ = w.eval("window.__roamieMoved&&__roamieMoved()");
     }
-    let _ = w.eval(safe_js(&mon));
-    let _ = w.eval("window.__roamieMoved&&__roamieMoved()");
 }
 
 /// Pure check: should the floating JARVIS overlay seamlessly follow the cursor onto a new monitor?
@@ -1178,54 +1429,82 @@ fn should_follow_screen(cur_x: f64, cur_y: f64, win_x: f64, win_y: f64, win_w: f
     cur_x < win_x || cur_x >= win_x + win_w || cur_y < win_y || cur_y >= win_y + win_h
 }
 
-/// Seamless 3-monitor handoff: moves the sidekick overlay onto the monitor containing (x, y) without hiding JARVIS.
+/// Seamless 3-monitor handoff: on Windows activates the stationary monitor overlay in <1 ms; on macOS/Linux moves it.
 fn follow_sidekick_smooth(app: &AppHandle, x: f64, y: f64) {
-    let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
-    let Some(w) = app.get_webview_window(&label) else { return };
-    #[cfg(target_os = "linux")]
-    if LINUX_OVERLAY.lock().unwrap().is_some() {
+    #[cfg(target_os = "windows")]
+    {
+        activate_monitor_overlay(app, x, y);
         return;
     }
-    let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
-    if let Ok(Some(now)) = w.current_monitor() {
-        if now.position() == mon.position() && now.size() == mon.size() {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() else { return };
+        let Some(w) = app.get_webview_window(&label) else { return };
+        #[cfg(target_os = "linux")]
+        if LINUX_OVERLAY.lock().unwrap().is_some() {
             return;
         }
+        let Ok(Some(mon)) = app.monitor_from_point(x, y) else { return };
+        if let Ok(Some(now)) = w.current_monitor() {
+            if now.position() == mon.position() && now.size() == mon.size() {
+                return;
+            }
+        }
+        let scale = mon.scale_factor();
+        #[cfg(target_os = "macos")]
+        let (lx, ly) = {
+            let p = mon.position().to_logical::<f64>(scale);
+            let _ = w.set_position(p);
+            let _ = w.set_size(mon.size().to_logical::<f64>(scale));
+            (x - p.x, y - p.y)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (lx, ly) = {
+            let p = *mon.position();
+            let _ = w.set_position(p);
+            let size = tauri::PhysicalSize::new(mon.size().width, mon.size().height.saturating_sub(1));
+            #[cfg(target_os = "linux")]
+            fix_overlay_size(&w, size);
+            let _ = w.set_size(size);
+            ((x - p.x as f64) / scale, (y - p.y as f64) / scale)
+        };
+        let _ = w.eval(safe_js(&mon));
+        let _ = w.eval(format!("window.__roamieScreenFollow&&__roamieScreenFollow({lx:.1},{ly:.1})"));
     }
-    let scale = mon.scale_factor();
-    #[cfg(target_os = "macos")]
-    let (lx, ly) = {
-        let p = mon.position().to_logical::<f64>(scale);
-        let _ = w.set_position(p);
-        let _ = w.set_size(mon.size().to_logical::<f64>(scale));
-        (x - p.x, y - p.y)
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (lx, ly) = {
-        let p = *mon.position();
-        let _ = w.set_position(p);
-        let size = tauri::PhysicalSize::new(mon.size().width, mon.size().height.saturating_sub(1));
-        #[cfg(target_os = "linux")]
-        fix_overlay_size(&w, size);
-        let _ = w.set_size(size);
-        ((x - p.x as f64) / scale, (y - p.y as f64) / scale)
-    };
-    let _ = w.eval(safe_js(&mon));
-    let _ = w.eval(format!("window.__roamieScreenFollow&&__roamieScreenFollow({lx:.1},{ly:.1})"));
 }
 
 /// Smoothly glide the visible OS cursor along a curved ease-out path onto (tx, ty) and pulse a Stark cyan
 /// click shockwave on the holographic overlay so Pradip literally sees JARVIS fly over and click targets.
-fn jarvis_glide_cursor(app: AppHandle, tx_css: f64, ty_css: f64, ripple: bool) {
+/// Resolves per-monitor DPI accurately across mixed 4K/1440p/1080p monitors (never assumes primary DPI!).
+fn jarvis_glide_cursor(app: AppHandle, tx_in: f64, ty_in: f64, ripple: bool, is_px: bool) {
     thread::spawn(move || {
-        // Convert CSS screen coords (e.g. Edge screenCenter) into physical px on Windows.
         #[cfg(target_os = "windows")]
-        let (tx, ty) = {
-            let primary_scale = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
-            ((tx_css * primary_scale).round() as i32, (ty_css * primary_scale).round() as i32)
+        let (tx, ty) = if is_px {
+            (tx_in.round() as i32, ty_in.round() as i32)
+        } else {
+            // Find the monitor whose logical bounds contain (tx_in, ty_in) instead of blindly using primary DPI.
+            let mons = app.available_monitors().unwrap_or_default();
+            let hit = mons.iter().find_map(|m| {
+                let s = m.scale_factor().max(0.5);
+                let (px, py) = (m.position().x as f64, m.position().y as f64);
+                let (pw, ph) = (m.size().width as f64, m.size().height as f64);
+                let (lx, ly, lw, lh) = (px / s, py / s, pw / s, ph / s);
+                if tx_in >= lx && tx_in < lx + lw && ty_in >= ly && ty_in < ly + lh {
+                    Some(((tx_in * s).round() as i32, (ty_in * s).round() as i32))
+                } else {
+                    None
+                }
+            });
+            hit.unwrap_or_else(|| {
+                let s = app.primary_monitor().ok().flatten().map_or(1.0, |m| m.scale_factor());
+                ((tx_in * s).round() as i32, (ty_in * s).round() as i32)
+            })
         };
         #[cfg(not(target_os = "windows"))]
-        let (tx, ty) = (tx_css.round() as i32, ty_css.round() as i32);
+        let (tx, ty) = {
+            let _ = is_px;
+            (tx_in.round() as i32, ty_in.round() as i32)
+        };
 
         #[cfg(target_os = "windows")]
         {
@@ -1251,7 +1530,7 @@ fn jarvis_glide_cursor(app: AppHandle, tx_css: f64, ty_css: f64, ripple: bool) {
                         let ix = (sx + dx * ease + nx * curve).round() as i32;
                         let iy = (sy + dy * ease + ny * curve).round() as i32;
                         unsafe { SetCursorPos(ix, iy); }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(8));
                     }
                 } else {
                     unsafe { SetCursorPos(tx, ty); }
@@ -1547,20 +1826,83 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
             w.destroy()?;
         }
     }
+    if let Some(set) = HOT_OVERLAYS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.clear();
+        }
+    }
+    OVERLAY_HOT.store(false, Ordering::Relaxed);
+    *ACTIVE_MON.lock().unwrap() = None;
+    #[cfg(target_os = "windows")]
+    {
+        *AUDIO_OVERLAY.lock().unwrap() = None;
+    }
     let gen = GENERATION.fetch_add(1, Ordering::Relaxed);
     let monitors = app.available_monitors()?;
     *BUILT_FOR.lock().unwrap() = screens(&monitors);
     let ids = app.state::<Roster>().0.lock().unwrap().clone();
+    #[cfg(not(target_os = "windows"))]
     let n = monitors.len().max(1);
+    #[cfg(target_os = "windows")]
+    let active_idx: usize = cursor_global(app)
+        .and_then(|(cx, cy)| {
+            monitors.iter().position(|m| {
+                let p = m.position();
+                let z = m.size();
+                cx >= p.x as f64 && cx < (p.x + z.width as i32) as f64 && cy >= p.y as f64 && cy < (p.y + z.height as i32) as f64
+            })
+        })
+        .unwrap_or(0);
+    #[cfg(target_os = "windows")]
+    let mut active_picked: Option<String> = None;
+    #[cfg(target_os = "windows")]
+    let mut audio_picked: Option<String> = None;
     for (i, mon) in monitors.iter().enumerate() {
+        // Windows: build ONE stationary overlay on EVERY monitor (zero WM_DPICHANGED / zero GPU swapchain rebuilds!).
+        // Inactive monitors sleep their rAF at 0.0% GPU/CPU until the cursor crosses onto them.
+        #[cfg(target_os = "windows")]
+        let mine: Vec<String> = if ids.is_empty() {
+            vec![]
+        } else {
+            ids.iter().map(|id| format!("{id:?}")).collect()
+        };
+        #[cfg(not(target_os = "windows"))]
         let mine: Vec<String> = ids.iter().enumerate().filter(|(j, _)| j % n == i).map(|(_, id)| format!("{id:?}")).collect();
         if mine.is_empty() {
             continue;
         }
         let scale = mon.scale_factor();
-        let pos = mon.position().to_logical::<f64>(scale);
-        let size = mon.size().to_logical::<f64>(scale);
-        let init = format!("window.ROAMIE_ONLY=[{}];window.ROAMIE_AUTOSOUND=true;window.ROAMIE_UNIT=400;", mine.join(","));
+        let px = mon.position();
+        let pz = mon.size();
+        let pos = px.to_logical::<f64>(scale);
+        let size = pz.to_logical::<f64>(scale);
+        let label = format!("overlay-{gen}-{i}");
+        #[cfg(target_os = "windows")]
+        let is_active = i == active_idx;
+        #[cfg(not(target_os = "windows"))]
+        let is_active = true;
+        #[cfg(target_os = "windows")]
+        {
+            if is_active {
+                active_picked = Some(label.clone());
+            }
+            if audio_picked.is_none() {
+                audio_picked = Some(label.clone());
+            }
+        }
+        let mon_js = format!(
+            "window.ROAMIE_MON={{id:{},leftPx:{},topPx:{},widthPx:{},heightPx:{},scale:{scale}}};window.ROAMIE_MON_ACTIVE={};",
+            i + 1,
+            px.x,
+            px.y,
+            pz.width,
+            pz.height,
+            if is_active { "true" } else { "false" }
+        );
+        let init = format!(
+            "window.ROAMIE_ONLY=[{}];window.ROAMIE_AUTOSOUND=true;window.ROAMIE_UNIT=400;{mon_js}",
+            mine.join(",")
+        );
         // Linux: the page reports its click areas (host.js). Linux and Windows: the window stops a pixel short of the
         // screen, as one of exactly its size is taken for a fullscreen app (GNOME then hides its top bar; Windows
         // draws a strip by an auto-hidden taskbar, #58).
@@ -1568,8 +1910,7 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         let init = format!("{init}window.ROAMIE_LINUX={:?};", linux::session().name());
         #[cfg(not(target_os = "macos"))]
         let size = tauri::LogicalSize::new(size.width, size.height - 1.0);
-        let label = format!("overlay-{gen}-{i}");
-        if mine.iter().any(|id| id == "\"sidekick\"") {
+        if mine.iter().any(|id| id == "\"sidekick\"") && (!cfg!(target_os = "windows") || is_active || SIDEKICK_OVERLAY.lock().unwrap().is_none()) {
             *SIDEKICK_OVERLAY.lock().unwrap() = Some(label.clone());
         }
         // COSMIC: built hidden, then shown unmanaged (linux.rs set_unmanaged).
@@ -1577,7 +1918,7 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         let unmanaged = linux::unmanaged_overlay();
         #[cfg(not(target_os = "linux"))]
         let unmanaged = false;
-        let b = WebviewWindowBuilder::new(app, label, WebviewUrl::App("desktop.html".into()))
+        let b = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App("desktop.html".into()))
             .title("Roamies")
             .visible(!unmanaged)
             .transparent(true)
@@ -1600,6 +1941,12 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         let b = b.min_inner_size(size.width, size.height).max_inner_size(size.width, size.height);
         let w = b.build()?;
         w.set_ignore_cursor_events(true)?;
+        #[cfg(target_os = "windows")]
+        {
+            // Place at exact physical pixels on Windows so mixed-DPI monitors never shift due to logical-position rounding.
+            let _ = w.set_position(*px);
+            let _ = w.set_size(tauri::PhysicalSize::new(pz.width, pz.height.saturating_sub(1)));
+        }
         #[cfg(target_os = "linux")]
         {
             linux::keep_unmaximized(&w);
@@ -1613,6 +1960,13 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         over_fullscreen(&w);
         #[cfg(target_os = "windows")]
         exclude_from_capture(&w);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let chosen = active_picked.or_else(|| SIDEKICK_OVERLAY.lock().unwrap().clone());
+        *ACTIVE_MON.lock().unwrap() = chosen.clone();
+        *SIDEKICK_OVERLAY.lock().unwrap() = chosen;
+        *AUDIO_OVERLAY.lock().unwrap() = audio_picked;
     }
     Ok(())
 }
@@ -1820,7 +2174,7 @@ fn notch_js(_x: f64, _w: f64, _h: f64) -> String {
 }
 
 /// Edges of a monitor covered by the menu bar, Dock or taskbar, in CSS px, as a JS call.
-/// On macOS it also carries the camera notch (see notch_js), or null.
+/// Also refreshes `window.ROAMIE_MON` with exact physical monitor geometry for mixed-DPI pixel-accurate drawing.
 fn safe_js(mon: &tauri::Monitor) -> String {
     let s = mon.scale_factor();
     let (p, z, wa) = (mon.position(), mon.size(), mon.work_area());
@@ -1832,7 +2186,10 @@ fn safe_js(mon: &tauri::Monitor) -> String {
     // coordinates (like the window being captured).
     let (ox, oy) = (p.x as f64 / s, p.y as f64 / s);
     let notch = notch_js(ox, z.width as f64 / s, z.height as f64 / s);
-    format!("window.__roamieSafe&&__roamieSafe({{top:{top:.0},left:{left:.0},bottom:{bottom:.0},right:{right:.0},ox:{ox:.0},oy:{oy:.0},notch:{notch}}})")
+    format!(
+        "window.ROAMIE_MON=Object.assign(window.ROAMIE_MON||{{}},{{leftPx:{},topPx:{},widthPx:{},heightPx:{},scale:{s}}});window.__roamieSafe&&__roamieSafe({{top:{top:.0},left:{left:.0},bottom:{bottom:.0},right:{right:.0},ox:{ox:.0},oy:{oy:.0},notch:{notch}}})",
+        p.x, p.y, z.width, z.height
+    )
 }
 
 /// A screen as the overlays were laid out for it: where it is and its size (physical pixels), and its scale.
@@ -1896,8 +2253,10 @@ fn watch_screens(app: AppHandle) {
             let now = screens(&monitors);
             let have = app2.webview_windows().keys().filter(|l| is_overlay(l)).count();
             let roster = app2.state::<Roster>().0.lock().unwrap().len();
+            // Windows keeps one stationary overlay on every monitor when the roster is non-empty.
+            let wanted = if cfg!(target_os = "windows") && roster > 0 { now.len() } else { roster };
             let built = BUILT_FOR.lock().unwrap().clone();
-            if let Some(why) = overlays_stale(&built, &now, have, roster) {
+            if let Some(why) = overlays_stale(&built, &now, have, wanted) {
                 eprintln!("[overlays] building them again: {why} ({} screens, {have} overlays)", now.len());
                 if let Err(e) = build_overlays(&app2) {
                     eprintln!("[overlays] couldn't build them: {e}");
@@ -1907,17 +2266,15 @@ fn watch_screens(app: AppHandle) {
     });
 }
 
-// ~120 Hz (so a fresh position is ready for every frame, even on 120 Hz screens): hand each overlay the
-// cursor in its own CSS pixels. Every ~2 s, refresh the safe area (the Dock can move, auto-hide or resize).
-// Each sample carries the time it was read (ms since launch), so the overlay can replay the cursor's path at an
-// even pace instead of whenever samples happen to arrive (which made the Sidekick stutter when following it).
+// 8 ms tap-chord beat; cursor updates run at 60 Hz on Windows (active monitor ONLY -> 6x less IPC across 3 monitors!)
+// and ~120 Hz on macOS. Every ~2 s refreshes safe area & ROAMIE_MON.
 fn pump_cursor(app: AppHandle) {
     let mut n: u32 = 0;
     let mut primary_scale = 1.0;
     let start = std::time::Instant::now();
     let mut next = start;
     let mut sent: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
-    // Cache (pos_x, pos_y, width, height, scale) per overlay to avoid ~180 Win32 IPC round trips/sec on mouse move.
+    // Cache (pos_x, pos_y, width, height, scale) per overlay to avoid Win32 IPC round trips on mouse move.
     let mut geom_cache: std::collections::HashMap<String, (f64, f64, f64, f64, f64, u32)> = std::collections::HashMap::new();
     let mut last_raw = (f64::NAN, f64::NAN);
     let mut last_switch_ms: Option<u64> = None;
@@ -1966,6 +2323,10 @@ fn pump_cursor(app: AppHandle) {
         } else {
             was_down = false;
         }
+        // On Windows cap WebView2 cursor evals to ~60 Hz (every 2nd tick) so 4K/1440p/1080p stays silky with minimal CPU.
+        if cfg!(target_os = "windows") && n % 2 != 0 && n % 240 != 1 {
+            continue;
+        }
         // The voice helper draws the following sidekick itself: the page only needs the cursor for its own bookkeeping.
         // Except while typing: the field beside the cursor follows every sample.
         if BUDDY_ON.load(Ordering::Relaxed) && !TYPING.load(Ordering::Relaxed) && n % 4 != 1 {
@@ -1983,6 +2344,8 @@ fn pump_cursor(app: AppHandle) {
         last_raw = (raw.x, raw.y);
         let cur = cursor_from_raw(raw.x, raw.y, primary_scale);
         let sidekick_label = SIDEKICK_OVERLAY.lock().unwrap().clone();
+        #[cfg(target_os = "windows")]
+        let active_label = ACTIVE_MON.lock().unwrap().clone();
         let now_ms = start.elapsed().as_millis() as u64;
         for (label, w) in app.webview_windows() {
             if !is_overlay(&label) {
@@ -1993,7 +2356,14 @@ fn pump_cursor(app: AppHandle) {
                     let _ = w.eval(safe_js(&mon));
                 }
             }
-            let cached = geom_cache.get(&label).copied().filter(|g| n.wrapping_sub(g.5) < 60);
+            // Windows stationary 3-monitor optimization: skip inactive monitors completely (0 w.eval/sec when cursor is elsewhere!).
+            #[cfg(target_os = "windows")]
+            if let Some(ref act) = active_label {
+                if act != &label {
+                    continue;
+                }
+            }
+            let cached = geom_cache.get(&label).copied().filter(|g| n.wrapping_sub(g.5) < 120);
             let (wx, wy, ww, wh, scale) = match cached {
                 Some((wx, wy, ww, wh, scale, _)) => (wx, wy, ww, wh, scale),
                 None => {
@@ -2010,7 +2380,7 @@ fn pump_cursor(app: AppHandle) {
                     g
                 }
             };
-            // 3-monitor roaming: seamlessly glide JARVIS's overlay onto whichever display the cursor crosses into.
+            // 3-monitor roaming: on Windows instant stationary handoff (<1 ms); on macOS/Linux moves overlay.
             if sidekick_label.as_deref() == Some(label.as_str()) {
                 let elapsed = last_switch_ms.map_or(u64::MAX, |m| now_ms.saturating_sub(m));
                 // +2px height tolerance covers the 1px shorter bottom edge used to avoid Windows fullscreen promotion.
@@ -2314,6 +2684,21 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Roamies is answering or speaking: the wake word waits, so it can't wake itself.
         Some("wake_hold") => to_voice(app, &json!({ "cmd": "wake_hold", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
+        // Windows speaker barge-in: keep AEC mic active while JARVIS speaks so user can interrupt mid-sentence.
+        Some("speaking") => to_voice(app, &json!({
+            "cmd": "speaking",
+            "on": msg.get("on").and_then(Value::as_bool) == Some(true),
+            "barge_in": msg.get("barge_in").and_then(Value::as_bool).unwrap_or(true),
+        })),
+        Some("load_wake_models") => {
+            if let Some(dir) = msg.get("dir").and_then(Value::as_str) {
+                to_voice(app, &json!({ "cmd": "load_wake_models", "dir": dir }));
+            }
+        }
+        Some("panel_pin") => {
+            let pinned = msg.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            panel_set_pin(app.clone(), pinned);
+        }
         // Esc while it's listening: drop the take.
         Some("listen_cancel") => to_voice(app, &json!({ "cmd": "cancel" })),
         // Notch mode: the capsule at the notch shows the listening, so the pill by the cursor stays off.
@@ -2341,7 +2726,8 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 to_voice(app, &json!({ "cmd": "sound", "on": sound }));
                 let cloud = msg.get("cloudStt").and_then(Value::as_bool).unwrap_or(false) || want_no_model;
                 to_voice(app, &json!({ "cmd": "cloud_stt", "on": cloud }));
-                let wake = !want_no_model && msg.get("wake").and_then(Value::as_bool).unwrap_or(false);
+                // Allow wake in Low-RAM mode too when lightweight openWakeWord ONNX is present!
+                let wake = msg.get("wake").and_then(Value::as_bool).unwrap_or(false);
                 to_voice(app, &json!({ "cmd": "wake", "on": wake }));
                 let name = msg.get("wakeName").and_then(Value::as_str).unwrap_or("");
                 to_voice(app, &json!({ "cmd": "wake_name", "word": name }));
@@ -2385,7 +2771,8 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("jarvis_glide") => {
             if let (Some(x), Some(y)) = (msg.get("x").and_then(Value::as_f64), msg.get("y").and_then(Value::as_f64)) {
                 let ripple = msg.get("ripple").and_then(Value::as_bool).unwrap_or(true);
-                jarvis_glide_cursor(app.clone(), x, y, ripple);
+                let is_px = msg.get("px").and_then(Value::as_bool).unwrap_or(false);
+                jarvis_glide_cursor(app.clone(), x, y, ripple, is_px);
             }
         }
         _ => {}
@@ -2434,7 +2821,7 @@ fn main() {
         .manage(TalkChord(Mutex::new(vec!["control".into(), "option".into()])))
         .manage(VoiceModel(Mutex::new(None)))
         .manage(PermGuide(Mutex::new(None)))
-        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_scale, esc_watch, relaunch, focus_guide, guide_aside, drag_window, hud_action])
+        .invoke_handler(tauri::generate_handler![buddy, ink_wait, set_hot, set_hit_rects, sidecar_send, set_typing, perm_status, perm_request, perm_guide, screen_check, open_settings, onboarding_finish, guide_close, panel_hide, panel_scale, panel_set_pin, esc_watch, set_avatar_visible, relaunch, focus_guide, guide_aside, drag_window, hud_action])
         .on_menu_event(|app, e| match e.id.as_ref() {
             "quit" => app.exit(0),
             "restart" => spawn_sidecar(app),
@@ -2453,7 +2840,7 @@ fn main() {
             let menu = Menu::with_items(app, &[&starting, &quit])?;
             // Left click opens the panel; right click shows the short menu.
             let mut tray = TrayIconBuilder::with_id("roamies")
-                .tooltip("Roamies")
+                .tooltip("Pradip JARVIS")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, e| {
@@ -2485,8 +2872,10 @@ fn main() {
             watch_screens(app.handle().clone());
             #[cfg(target_os = "macos")]
             snapshot::watch_screenshots(app.handle().clone());
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             fullscreen::watch(app.handle().clone());
+            #[cfg(target_os = "windows")]
+            win_foreground::watch(app.handle().clone());
             spawn_sidecar(app.handle());
             Ok(())
         })

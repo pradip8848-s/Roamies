@@ -12,6 +12,7 @@
   };
 
   let refMap = new Map();
+  let domGen = 1;
   let pillTimer = null;
   let reticleTimer = null;
   let lastEscAt = 0;
@@ -88,20 +89,19 @@
         pointer-events: none;
         display: flex; align-items: center; gap: 8px;
         padding: 7px 13px; border-radius: 999px;
-        background: rgba(4, 14, 28, 0.90);
+        background: rgba(4, 14, 28, 0.95);
         border: 1px solid rgba(0, 229, 255, 0.65);
-        box-shadow: 0 0 22px rgba(0, 229, 255, 0.28);
+        box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
         color: #d8fbff; font: 600 11.5px/1.2 "Segoe UI", system-ui, sans-serif;
         letter-spacing: 0.06em; text-transform: uppercase;
-        backdrop-filter: blur(8px);
         transition: opacity 0.25s ease;
       }
       #jarvis-edge-pill.warn { border-color: rgba(255, 152, 0, 0.85); color: #ffe0a3; }
       #jarvis-edge-pill .dot {
         width: 7px; height: 7px; border-radius: 50%;
-        background: #00e5ff; box-shadow: 0 0 10px #00e5ff;
+        background: #00e5ff;
       }
-      #jarvis-edge-pill.warn .dot { background: #ff9800; box-shadow: 0 0 10px #ff9800; }
+      #jarvis-edge-pill.warn .dot { background: #ff9800; }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -180,24 +180,28 @@
     '[contenteditable=""]',
   ].join(',');
 
-  function collectRoots(rootDoc, out = []) {
+  // Fast TreeWalker traversal (avoids massive querySelectorAll('*') NodeList allocations on YouTube/Moodle).
+  function collectRoots(rootDoc, out = [], depth = 0) {
+    if (!rootDoc || depth > 5 || out.length >= 64) return out;
     out.push(rootDoc);
-    const walker = (node) => {
-      let children;
-      try { children = node.querySelectorAll('*'); } catch { return; }
-      for (const el of children) {
-        if (el.shadowRoot) {
-          out.push(el.shadowRoot);
-          walker(el.shadowRoot);
-        }
-        if (el.tagName === 'IFRAME') {
+    const startNode = rootDoc.body || rootDoc.documentElement || rootDoc;
+    if (!startNode) return out;
+    try {
+      const ownerDoc = rootDoc.ownerDocument || (rootDoc.nodeType === 9 ? rootDoc : document);
+      const tw = ownerDoc.createTreeWalker(startNode, NodeFilter.SHOW_ELEMENT);
+      let cur;
+      let visited = 0;
+      while ((cur = tw.nextNode()) && visited < 8000 && out.length < 64) {
+        visited++;
+        if (cur.shadowRoot) {
+          collectRoots(cur.shadowRoot, out, depth + 1);
+        } else if (cur.tagName === 'IFRAME') {
           try {
-            if (el.contentDocument?.body) collectRoots(el.contentDocument, out);
+            if (cur.contentDocument?.body) collectRoots(cur.contentDocument, out, depth + 1);
           } catch {}
         }
       }
-    };
-    walker(rootDoc);
+    } catch {}
     return out;
   }
 
@@ -221,7 +225,7 @@
       || el.textContent
       || el.getAttribute('title')
       || ''
-    ).replace(/\s+/g, ' ').trim().slice(0, 100);
+    ).replace(/\s+/g, ' ').trim().slice(0, 90);
 
     const item = {
       tag,
@@ -229,7 +233,7 @@
       type: tag === 'input' ? (el.getAttribute('type') || 'text') : undefined,
       label,
     };
-    if (tag === 'a' && el.href) item.href = el.href.slice(0, 180);
+    if (tag === 'a' && el.href) item.href = el.href.slice(0, 140);
     if ((tag === 'input' || tag === 'textarea' || tag === 'select') && !protectedField) {
       if (el.type === 'checkbox' || el.type === 'radio') item.checked = !!el.checked;
       else if (el.value) item.value = String(el.value).slice(0, 80);
@@ -238,12 +242,25 @@
     return item;
   }
 
-  function indexInteractiveElements(maxElements = 160) {
+  function elementScreenCenter(el, rect) {
+    const r = rect || el.getBoundingClientRect();
+    const chromeOffsetY = Math.max(0, window.outerHeight - window.innerHeight);
+    return {
+      x: Math.round(window.screenX + r.left + r.width / 2),
+      y: Math.round(window.screenY + chromeOffsetY + r.top + r.height / 2),
+    };
+  }
+
+  // Viewport-first compact element indexing (~1.2k tokens max by default) with monotonic domGen.
+  function indexInteractiveElements(maxElements = 90) {
+    domGen += 1;
     refMap = new Map();
     const seen = new Set();
-    const elements = [];
+    const inView = [];
+    const offView = [];
     const roots = collectRoots(document);
-    const chromeOffsetY = Math.max(0, window.outerHeight - window.innerHeight);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
 
     for (const r of roots) {
       let nodes;
@@ -253,42 +270,76 @@
         seen.add(el);
         const desc = describeElement(el);
         if (!desc.label && desc.tag !== 'input' && desc.tag !== 'textarea' && desc.tag !== 'select') continue;
-        const ref = elements.length + 1;
-        refMap.set(ref, el);
         const rect = el.getBoundingClientRect();
-        elements.push({
-          ref,
-          ...desc,
-          inViewport: rect.bottom >= 0 && rect.top <= window.innerHeight && rect.right >= 0 && rect.left <= window.innerWidth,
+        const visibleInVp = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
+        const entry = {
+          el,
+          desc,
+          inViewport: visibleInVp,
           rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
-          screenCenter: {
-            x: Math.round(window.screenX + rect.left + rect.width / 2),
-            y: Math.round(window.screenY + chromeOffsetY + rect.top + rect.height / 2),
-          },
-        });
-        if (elements.length >= maxElements) return elements;
+          screenCenter: elementScreenCenter(el, rect),
+        };
+        if (visibleInVp) inView.push(entry);
+        else if (offView.length < maxElements) offView.push(entry);
+        if (inView.length >= maxElements) break;
       }
+      if (inView.length >= maxElements) break;
+    }
+
+    const ordered = [...inView, ...offView].slice(0, maxElements);
+    const elements = [];
+    for (let i = 0; i < ordered.length; i++) {
+      const ref = i + 1;
+      const o = ordered[i];
+      refMap.set(ref, o.el);
+      elements.push({
+        ref,
+        ...o.desc,
+        inViewport: o.inViewport,
+        rect: o.rect,
+        screenCenter: o.screenCenter,
+      });
     }
     return elements;
   }
 
-  function extractCleanText(maxChars = 12000) {
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'TEMPLATE', 'HEAD', 'IFRAME', 'CANVAS']);
+  // Zero-clone TreeWalker text extractor: O(N) single pass without cloning huge YouTube/Moodle DOMs.
+  function extractCleanText(maxChars = 8000) {
     const main = document.querySelector('main, article, [role="main"]') || document.body;
     if (!main) return '';
-    const clone = main.cloneNode(true);
-    // Strip scripts, styles, hidden elements, and any protected password inputs before reading text.
-    clone.querySelectorAll('script, style, noscript, svg, template, [hidden], [aria-hidden="true"], input[type="password"]').forEach((n) => n.remove());
-    const raw = (clone.innerText || clone.textContent || '')
-      .replace(/[ \t]+/g, ' ')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-    return raw.slice(0, maxChars);
+    const chunks = [];
+    let total = 0;
+    try {
+      const tw = document.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          const p = node.parentElement;
+          if (!p) return NodeFilter.FILTER_REJECT;
+          for (let cur = p; cur && cur !== main.parentElement; cur = cur.parentElement) {
+            if (SKIP_TAGS.has(cur.tagName)) return NodeFilter.FILTER_REJECT;
+            if (cur.hidden || cur.getAttribute?.('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+            if (cur.tagName === 'INPUT' && isProtectedElement(cur)) return NodeFilter.FILTER_REJECT;
+          }
+          const txt = node.nodeValue?.trim();
+          return txt ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+      });
+      let n;
+      while ((n = tw.nextNode()) && total < maxChars) {
+        const s = n.nodeValue.replace(/[ \t]+/g, ' ').trim();
+        if (!s) continue;
+        chunks.push(s);
+        total += s.length + 1;
+      }
+    } catch {
+      return (main.innerText || main.textContent || '').replace(/[ \t]+/g, ' ').trim().slice(0, maxChars);
+    }
+    return chunks.join('\n').replace(/\n{3,}/g, '\n\n').slice(0, maxChars);
   }
 
   function getMediaStatus() {
     const media = [...document.querySelectorAll('video, audio')].filter((m) => m.readyState > 0 || m.currentSrc || m.src);
     if (!media.length) return null;
-    // Prefer largest visible video, else first active media element.
     const primary = media.sort((a, b) => {
       const ra = a.getBoundingClientRect();
       const rb = b.getBoundingClientRect();
@@ -307,18 +358,21 @@
   }
 
   function readPage(params = {}) {
-    const maxChars = Math.min(24000, Math.max(500, Number(params.maxChars) || 10000));
-    const maxElements = Math.min(250, Math.max(20, Number(params.maxElements) || 140));
+    const maxChars = Math.min(20000, Math.max(500, Number(params.maxChars) || 7500));
+    const maxElements = Math.min(200, Math.max(20, Number(params.maxElements) || 90));
     const headings = [...document.querySelectorAll('h1, h2, h3')]
       .filter(isVisible)
       .map((h) => ({ level: h.tagName.toLowerCase(), text: (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) }))
       .filter((h) => h.text)
-      .slice(0, 30);
+      .slice(0, 25);
 
     const elements = indexInteractiveElements(maxElements);
     return {
       url: location.href,
       title: document.title,
+      domGen,
+      dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+      viewport: { w: window.innerWidth, h: window.innerHeight },
       selection: String(window.getSelection?.()?.toString() || '').trim().slice(0, 1000),
       scroll: {
         y: Math.round(window.scrollY),
@@ -332,12 +386,15 @@
     };
   }
 
-  // ---------- Target Resolution ----------
+  // ---------- Target Resolution with Stale-Ref Guard ----------
   function resolveTarget(step) {
     if (Number.isInteger(step.ref)) {
       const el = refMap.get(step.ref);
       if (el && el.isConnected) return el;
-      // Re-index once in case DOM refreshed slightly
+      // If caller passed a domGen and the page moved on, refuse blind re-index guesses!
+      if (step.domGen != null && step.domGen !== domGen) {
+        throw new Error(`Element ref=${step.ref} is stale (page changed from domGen ${step.domGen} to ${domGen}). Call edge_read_page again.`);
+      }
       indexInteractiveElements();
       const retry = refMap.get(step.ref);
       if (retry && retry.isConnected) return retry;
@@ -393,6 +450,16 @@
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
+  function dispatchEnterKey(target) {
+    const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+    target.dispatchEvent(new KeyboardEvent('keydown', opts));
+    target.dispatchEvent(new KeyboardEvent('keypress', opts));
+    target.dispatchEvent(new KeyboardEvent('keyup', opts));
+    if (target.form && typeof target.form.requestSubmit === 'function') {
+      try { target.form.requestSubmit(); } catch {}
+    }
+  }
+
   async function waitForCondition({ text, selector, timeoutMs = 5000 }) {
     const deadline = Date.now() + Math.min(15000, Math.max(200, Number(timeoutMs) || 5000));
     while (Date.now() < deadline) {
@@ -430,11 +497,12 @@
       if (isProtectedElement(target)) {
         return { ok: false, blocked: true, error: 'Blocked by JARVIS password firewall.' };
       }
-      for (const type of ['keydown', 'keypress', 'keyup']) {
-        target.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
-      }
-      if (key === 'Enter' && target.form && typeof target.form.requestSubmit === 'function') {
-        try { target.form.requestSubmit(); } catch {}
+      if (key === 'Enter') {
+        dispatchEnterKey(target);
+      } else {
+        for (const type of ['keydown', 'keypress', 'keyup']) {
+          target.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true }));
+        }
       }
       showHudPill(`KEY ${key}`);
       return { ok: true, key };
@@ -456,24 +524,20 @@
     }
 
     const desc = describeElement(el);
-    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
     const rect = el.getBoundingClientRect();
-    const chromeOffsetY = Math.max(0, window.outerHeight - window.innerHeight);
-    const screenCenter = {
-      x: Math.round(window.screenX + rect.left + rect.width / 2),
-      y: Math.round(window.screenY + chromeOffsetY + rect.top + rect.height / 2),
-    };
+    const screenCenter = elementScreenCenter(el, rect);
 
     if (action === 'locate') {
       highlightElement(el, 1000);
-      return { ok: true, target: desc, screenCenter };
+      return { ok: true, target: desc, screenCenter, dpr: window.devicePixelRatio || 1 };
     }
 
     highlightElement(el, action === 'highlight' ? 2000 : 900);
 
     if (action === 'highlight') {
       showHudPill(`TARGET: ${desc.label || desc.tag}`);
-      return { ok: true, target: desc, screenCenter };
+      return { ok: true, target: desc, screenCenter, dpr: window.devicePixelRatio || 1 };
     }
 
     if (action === 'click' || action === 'double_click') {
@@ -488,20 +552,30 @@
         };
       }
       showHudPill(`CLICK ${desc.label || desc.tag}`);
+      const cx = Math.round(rect.left + rect.width / 2);
+      const cy = Math.round(rect.top + rect.height / 2);
+      const ptrOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+      const mouseOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0 };
       el.focus?.();
-      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-      el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      try {
+        el.dispatchEvent(new PointerEvent('pointerover', ptrOpts));
+        el.dispatchEvent(new PointerEvent('pointerdown', ptrOpts));
+      } catch {}
+      el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
+      el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
+      try { el.dispatchEvent(new PointerEvent('pointerup', { ...ptrOpts, buttons: 0 })); } catch {}
+      el.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
       el.click();
-      if (action === 'double_click') el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-      return { ok: true, clicked: desc.label || desc.tag };
+      if (action === 'double_click') el.dispatchEvent(new MouseEvent('dblclick', mouseOpts));
+      return { ok: true, clicked: desc.label || desc.tag, screenCenter };
     }
 
     if (action === 'hover') {
       showHudPill(`HOVER ${desc.label || desc.tag}`);
-      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-      return { ok: true, hovered: desc.label || desc.tag };
+      try { el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, composed: true })); } catch {}
+      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, composed: true }));
+      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+      return { ok: true, hovered: desc.label || desc.tag, screenCenter };
     }
 
     if (action === 'type' || action === 'clear') {
@@ -509,11 +583,7 @@
       showHudPill(action === 'clear' ? `CLEAR ${desc.label || desc.tag}` : `TYPE INTO ${desc.label || desc.tag}`);
       setElementValueSafe(el, value, { clear: step.clear !== false });
       if (step.submit) {
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
-        if (el.form && typeof el.form.requestSubmit === 'function') {
-          try { el.form.requestSubmit(); } catch {}
-        }
+        dispatchEnterKey(el);
       }
       return { ok: true, field: desc.label || desc.tag, length: value.length };
     }

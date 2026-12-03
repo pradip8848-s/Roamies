@@ -3,7 +3,7 @@
 // count too ("Romies", "Roamie's", "Roomies"). The name can be the user's own ("Hey Jarvis"); the greeting stays, so
 // the name alone in a sentence never wakes it.
 
-const GREETINGS: [&str; 7] = ["hey", "hi", "hay", "heya", "hiya", "ok", "okay"];
+const GREETINGS: [&str; 10] = ["hey", "hi", "hay", "heya", "hiya", "ok", "okay", "ey", "ay", "yo"];
 const DEFAULT_NAMES: [&str; 2] = ["roamies", "roamie"];
 
 pub struct WakeWord {
@@ -50,7 +50,12 @@ impl WakeWord {
         let mut cs = w.chars();
         self.custom = cs.next().map(|f| f.to_uppercase().chain(cs).collect());
         self.names = if w == "jarvis" {
-            vec!["jarvis".into(), "jervis".into(), "jarviss".into(), "jarvas".into(), "jarviz".into(), "charvis".into()]
+            vec![
+                "jarvis".into(), "jervis".into(), "jarviss".into(), "jarvas".into(),
+                "jarviz".into(), "charvis".into(), "javis".into(), "jarves".into(),
+                "jarvice".into(), "gervis".into(), "garvis".into(), "jarvish".into(),
+                "jaris".into(),
+            ]
         } else {
             vec![w]
         };
@@ -98,12 +103,19 @@ impl WakeWord {
             let before = &text[if i == 0 { 0 } else { words[i - 1].end }..w.start];
             // Up to two stray words may come first ("um", "okay", a cough heard as "the"); live text rarely has a full stop.
             let at_start = i <= 2 || before.contains(['.', '?', '!']);
-            // Only spaces or a comma between greeting and name ("Hey, Roamies").
-            if !text[w.end..words[i + 1].start].chars().all(|c| c == ' ' || c == ',') {
+            // Parakeet frequently inserts "." or "!" after a brief pause ("Hey. Jarvis", "Hey! Jarvis").
+            // Keep default Roamies strict (spaces/commas only) to match upstream tests; allow pause punctuation on custom names.
+            let between = &text[w.end..words[i + 1].start];
+            let sep_ok = if self.custom.is_some() {
+                between.chars().all(|c| matches!(c, ' ' | ',' | '.' | '!' | '?' | '-'))
+            } else {
+                between.chars().all(|c| c == ' ' || c == ',')
+            };
+            if !sep_ok {
                 continue;
             }
             let mut candidates = vec![(words[i + 1].word.clone(), words[i + 1].end, self.allowed_edits())];
-            // Split in two ("Roam ies"): joined, it must be a closer match.
+            // Split in two ("Roam ies", "Jar vis", "Jar is"): joined, it must be a closer match.
             if i + 2 < words.len() {
                 candidates.push((words[i + 1].word.clone() + &words[i + 2].word, words[i + 2].end, self.allowed_edits() - 1));
             }

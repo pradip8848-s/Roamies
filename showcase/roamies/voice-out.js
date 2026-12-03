@@ -53,10 +53,12 @@
     for (const s of old) { try { s.stop(t + 0.05); } catch { /* not started */ } }
   };
 
-  const play = (m) => {
-    const a = ctx();
-    if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
-    const b = pcm(m.pcm, m.rate || 44100), s = a.createBufferSource();
+  let decodeChain = Promise.resolve();
+  let pendingDecodes = 0;
+
+  const scheduleBuffer = (a, b, rid) => {
+    if (rid !== id) return;
+    const s = a.createBufferSource();
     s.buffer = b; s.connect(out);
     const now = a.currentTime;
     // A new reply fades in over 30 ms (a replaced reply's tail never plays at full level).
@@ -70,6 +72,34 @@
     s.onended = () => { live = live.filter((x) => x !== s); };
   };
 
+  const play = (m) => {
+    const a = ctx();
+    if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
+    const b = pcm(m.pcm, m.rate || 44100);
+    scheduleBuffer(a, b, m.id);
+  };
+
+  const playEncoded = (m) => {
+    const a = ctx();
+    if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
+    const rid = m.id;
+    const raw = atob(m.audio);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    pendingDecodes++;
+    decodeChain = decodeChain.then(async () => {
+      try {
+        if (rid !== id) return;
+        const decoded = await a.decodeAudioData(bytes.buffer.slice(0));
+        if (rid !== id) return;
+        scheduleBuffer(a, decoded, rid);
+      } catch { /* ignore malformed chunk */ }
+      finally {
+        pendingDecodes = Math.max(0, pendingDecodes - 1);
+      }
+    });
+  };
+
   let vol = null, volume = 1;
   R.voiceOut = {
     setVolume(v) { volume = Number.isFinite(Number(v)) ? Math.max(0, Math.min(1, Number(v))) : 1; if (vol) vol.gain.value = volume; },
@@ -80,14 +110,17 @@
         feels.get(m.id).push([m.at ?? 0, m.feel]);
         return;
       }
-      if (m.end) { // the last chunk is already scheduled
-        isOver(m.id);
-        if (m.id === id && m.chars > 20 && secs > 1) rate = Math.min(30, Math.max(8, rate * 0.6 + (m.chars / secs) * 0.4));
+      if (m.end) { // the last chunk is already scheduled (or decoding in queue)
+        decodeChain.then(() => {
+          isOver(m.id);
+          if (m.id === id && m.chars > 20 && secs > 1) rate = Math.min(30, Math.max(8, rate * 0.6 + (m.chars / secs) * 0.4));
+        });
         return;
       }
-      if (m.pcm) play(m);
+      if (m.audio) playEncoded(m);
+      else if (m.pcm) play(m);
     },
-    playing: () => !!ac && ac.state === 'running' && live.length > 0 && ac.currentTime < endAt + 0.05,
+    playing: () => (!!ac && ac.state === 'running' && live.length > 0 && ac.currentTime < endAt + 0.05) || pendingDecodes > 0,
     cps: () => rate,
     // Seconds of the current reply heard so far (waits for chunks that came late don't count), or null with none.
     played() {

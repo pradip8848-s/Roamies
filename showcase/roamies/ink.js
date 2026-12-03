@@ -29,9 +29,16 @@
   const reduced = () => reducedMQ.matches;
   const sleep = (ms) => new Promise((r) => setTimeout(r, reduced() ? Math.min(ms, 60) : ms));
   const frame = () => new Promise((r) => requestAnimationFrame(r));
-  // Global screen points → this overlay's px.
+  // Global screen points → this overlay's px (and lossless physical-pixel projection via ROAMIE_MON when available).
   const loc = (x, y) => [x - (R.origin?.x ?? 0), y - (R.origin?.y ?? 0)];
-  const locRect = (r) => (r ? [...loc(r[0], r[1]), r[2], r[3]] : null);
+  const locRect = (r, pxRect = null) => {
+    const mon = window.ROAMIE_MON;
+    if (mon && Array.isArray(pxRect) && pxRect.length === 4) {
+      const sc = mon.scale || devicePixelRatio || 1;
+      return [(pxRect[0] - mon.leftPx) / sc, (pxRect[1] - mon.topPx) / sc, pxRect[2] / sc, pxRect[3] / sc];
+    }
+    return r ? [...loc(r[0], r[1]), r[2], r[3]] : null;
+  };
 
   // ---------------------------------------------------------------- geometry: shapes drawn the way a hand would
   const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
@@ -134,6 +141,16 @@
   }
   const freeCanvas = () => { for (const c of [view, litC]) { c.width = c.height = 1; } alloc = false; view.style.visibility = 'hidden'; lastU = null; };
   addEventListener('resize', () => { W = innerWidth; H = innerHeight; if (alloc) { allocate(); touch(); } });
+  let dprMq = null;
+  function watchInkDpr() {
+    if (dprMq) { try { dprMq.removeEventListener('change', onInkDpr); } catch {} }
+    try {
+      dprMq = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`);
+      dprMq.addEventListener('change', onInkDpr, { once: true });
+    } catch {}
+  }
+  function onInkDpr() { W = innerWidth; H = innerHeight; if (alloc) { allocate(); touch(); } watchInkDpr(); }
+  watchInkDpr();
 
   const marks = [];
   let raf = 0, until = 0, lastU = null;
@@ -405,7 +422,7 @@
   // ---------------------------------------------------------------- screen marks
   const strokeMark = (part, pts, color = ACC, extra = {}) => add({ z: 3, part, screen: true, pts, color, ...extra, draw(b, l, t) { pen(b, l, this, this.pts, this.p, this.color, { w: this.w }); this.more?.(b, l, t); } });
   const drawStroke = (m, dur) => trace(m.pts, dur ?? penDur(m.pts), (e) => (m.p = e));
-  const rectOf = (m) => locRect(m.at?.rect);
+  const rectOf = (m) => locRect(m.at?.rect, m.at?.pxRect || m.at?.boundsPx);
   const pathPts = (m) => (m.points?.length >= 2 ? m.points.map(([x, y]) => loc(x, y)) : (() => { const [x, y, w, h] = rectOf(m); return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]; })());
   // The last mark the user is asked to click or hover, parked on by the cursor.
   const SCREEN_MARKS = {
@@ -429,11 +446,11 @@
       await drawStroke(s); sfx('scan'); await tween(0.2, (u) => (s.fa = u)); await name(m.part, s.marked, m.label);
     },
     async underline(m) { const [x, y, w, h] = rectOf(m), s = strokeMark(m.part, handLine([x - 2, y + h + 3], [x + w + 2, y + h + 3 + rnd(-1.5, 1.5)], { bow: rnd(0.01, 0.035) }), tone(m.tone), { w: 3.2 }); await drawStroke(s); await name(m.part, [x, y, w, h + 4], m.label); await rest(x + w, y + h); },
-    async strike(m) { const [x, y, w, h] = rectOf(m), s = strokeMark(m.part, handLine([x - 3, y + h / 2 + rnd(-1, 1)], [x + w + 3, y + h / 2 + rnd(-1.5, 1)]), tone(m.tone || 'coral'), { w: 3 }); await drawStroke(s); await name(m.part, [x, y, w, h], m.label); await rest(x + w, y + h / 2); },
+    async strike(m) { const [x, y, w, h] = rectOf(m), s = strokeMark(m.part, handLine([x - 3, y + h / 2 + rnd(-1, 1)], [x + w + 3, y + h / 2 + rnd(-1.5, 1.5)]), tone(m.tone || 'coral'), { w: 3 }); await drawStroke(s); await name(m.part, [x, y, w, h], m.label); await rest(x + w, y + h / 2); },
     check: (m) => { const [x, y] = glyphSpot(m); return glyph(m, [handLine([x - 9, y - 1], [x - 2, y + 7], { jitter: 1 }), handLine([x - 2, y + 7], [x + 11, y - 9], { jitter: 1, bow: 0.04 })], tone(m.tone || 'lime')); },
     cross: (m) => { const [x, y] = glyphSpot(m); return glyph(m, [handLine([x - 8, y - 8], [x + 8, y + 8], { jitter: 1 }), handLine([x + 8, y - 8], [x - 8, y + 8], { jitter: 1 })], tone(m.tone || 'coral')); },
     async connect(m) {
-      const A = rectOf(m), B = locRect(m.to.rect), ca = [B[0] + B[2] / 2, B[1] + B[3] / 2], cb = [A[0] + A[2] / 2, A[1] + A[3] / 2];
+      const A = rectOf(m), B = locRect(m.to.rect, m.to.pxRect || m.to.boundsPx), ca = [B[0] + B[2] / 2, B[1] + B[3] / 2], cb = [A[0] + A[2] / 2, A[1] + A[3] / 2];
       await arrow(m.part, edgeToward(A, ca), edgeToward(B, cb, 8), { tone: m.tone, flow: !!m.flow });
       await name(m.part, B, m.label);
     },
@@ -702,7 +719,7 @@
     await tween(0.45, (u) => { const e = ease(u); c.cw = w * e; c.ch = h * e; penApi()?.set?.(x + c.cw * k, y + c.ch * k); });
     c.p = 1; c.done = now(); touch(1.5); syncClearAll();
     if (m.card_size === 'full' && !c.full) await toggleFull(c);
-    if (m.tie?.rect) { const T = locRect(m.tie.rect), C = [x, y, w, h], tc = [T[0] + T[2] / 2, T[1] + T[3] / 2]; await arrow(m.part, edgeToward(T, [x + w / 2, y + h / 2], 6), edgeToward(C, tc, 6), { bend: -0.2, screen: false }); }
+    if (m.tie?.rect) { const T = locRect(m.tie.rect, m.tie.pxRect || m.tie.boundsPx), C = [x, y, w, h], tc = [T[0] + T[2] / 2, T[1] + T[3] / 2]; await arrow(m.part, edgeToward(T, [x + w / 2, y + h / 2], 6), edgeToward(C, tc, 6), { bend: -0.2, screen: false }); }
     return c;
   }
   const BODY = `400 13px ${MONO}`, SMALL = `400 11px ${MONO}`;
@@ -2063,8 +2080,8 @@
     R.ink.send?.({ type: 'draw_started', id: e.id, seg: e.seg });
     if (e.fade) for (const b of e.beats ?? []) for (const m of b.marks) if (m.part) drawnBy.set(m.part, e.id);
     if (e.deep) for (const b of e.beats ?? []) for (const m of b.marks) if (m.part) deepParts.add(m.part);
-    if (e.win) winRect = locRect(e.win);
-    if (e.busy?.length) busyRects = e.busy.map(locRect);
+    if (e.win) winRect = locRect(e.win, e.winPx);
+    if (e.busy?.length) busyRects = e.busy.map((r) => locRect(r));
     for (const ed of e.edits ?? []) { if (gen !== G.gen) return; if (ed.do !== 'clear') { await take(); G.held = true; } await edit(ed); }
     const needsPen = (e.beats ?? []).some((b) => b.marks.some((m) => !PEN_FREE.has(m.kind)));
     if (needsPen) { await take(); G.held = true; }

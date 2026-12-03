@@ -128,8 +128,8 @@ export function forProvider(messages, from, to) {
 const textLen = (c) => (typeof c === 'string' ? c.length : Array.isArray(c) ? c.reduce((n, p) => n + (p?.type === 'image' ? 6000 : (p?.text ?? p?.content ?? '').length + JSON.stringify(p?.args ?? '').length), 0) : 0);
 const approxChars = (m) => (m.role === 'tool' ? m.content.reduce((n, r) => n + textLen(r.content), 0) : textLen(m.content));
 
-// Window reads from earlier requests are out of date and large; they shrink to their first line.
-const READ_TOOLS = new Set(['read_window']);
+// Window & browser DOM reads from earlier requests are out of date and large; they shrink to their first line.
+const READ_TOOLS = new Set(['read_window', 'edge_read_page', 'edge_list_tabs']);
 const OLD_READ = "[The full list of this window's controls was shown for an earlier request and has been trimmed since to save space; your answer then was based on all of it. The screen has likely changed: read it again if you need it now.]";
 const textOfResult = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : '');
 
@@ -504,12 +504,12 @@ const words = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g)?.fil
 export function pickFacts(context = '', limit = 40) {
   const facts = loadMemory().facts;
   if (facts.length <= limit) return facts.slice();
-  const ctx = words(context), byNew = facts.slice().sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt));
+  const ctx = words(context), byNew = facts.slice().sort((a, b) => ((b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)) || String(a.id).localeCompare(String(b.id)));
   const chosen = new Set(byNew.slice(0, 8).map((f) => f.id));
   const scored = facts.filter((f) => !chosen.has(f.id)).map((f) => {
     let hit = 0; for (const w of words(f.text)) if (ctx.has(w)) hit++;
     return { f, score: hit * 10 + ((f.usedAt ?? f.updatedAt ?? f.createdAt) / 1e12) };
-  }).sort((a, b) => b.score - a.score);
+  }).sort((a, b) => (b.score - a.score) || String(a.f.id).localeCompare(String(b.f.id)));
   for (const { f } of scored) { if (chosen.size >= limit) break; chosen.add(f.id); }
   return facts.filter((f) => chosen.has(f.id));
 }

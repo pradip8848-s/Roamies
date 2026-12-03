@@ -86,7 +86,13 @@ export function createJarvisMemory({ dbPath, encryptionKey }) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA foreign_keys = ON;
+    PRAGMA synchronous = NORMAL;
     CREATE TABLE IF NOT EXISTS memories (
       id TEXT PRIMARY KEY,
       category TEXT NOT NULL,
@@ -104,13 +110,25 @@ export function createJarvisMemory({ dbPath, encryptionKey }) {
 
   const decodeRow = (row) => {
     if (!row) return null;
+    let content = row.content;
+    let corrupt = false;
+    if (row.encrypted) {
+      try {
+        content = decryptText(row.content, keyBuf);
+      } catch (e) {
+        corrupt = true;
+        content = '[unreadable encrypted record — key mismatch or corrupt ciphertext]';
+        console.error(`[jarvis-memory] quarantined unreadable record ${row.id}:`, e?.message || e);
+      }
+    }
     return {
       id: row.id,
       category: row.category,
       key: row.key,
-      content: row.encrypted ? decryptText(row.content, keyBuf) : row.content,
+      content,
       confidence: row.confidence,
       encrypted: Boolean(row.encrypted),
+      corrupt,
       source: row.source,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -230,11 +248,32 @@ export function createJarvisMemory({ dbPath, encryptionKey }) {
     return { seeded: PRADIP_DEFAULT_MEMORIES.length, total: PRADIP_DEFAULT_MEMORIES.length };
   }
 
-  function formatPromptContext() {
-    const items = list();
+  const CORE_CATEGORIES = new Set(['personal_profile', 'academic_subjects', 'projects', 'personal_preferences', 'work_commitments']);
+
+  function formatPromptContext({ maxItems = 14, maxChars = 1800, query = '' } = {}) {
+    const items = list().filter((m) => !m.corrupt);
     if (!items.length) return '';
-    const lines = items.map((m) => `- [${m.category}${m.confidence === 'assumed' ? ' (assumed)' : ''}] ${m.key ? `${m.key}: ` : ''}${m.content} (id:${m.id})`);
-    return `Personal Memory (Pradip JARVIS):\n${lines.join('\n')}`;
+    const terms = String(query ?? '').trim().toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+    const ranked = items
+      .map((m) => {
+        const hay = `${m.category} ${m.key} ${m.content}`.toLowerCase();
+        const hits = terms.reduce((n, t) => n + (hay.includes(t) ? 1 : 0), 0);
+        const core = CORE_CATEGORIES.has(m.category) ? 1 : 0;
+        return { m, score: hits * 10 + core };
+      })
+      .sort((a, b) => (b.score - a.score) || a.m.id.localeCompare(b.m.id));
+    const lines = [];
+    let chars = 0;
+    for (const { m } of ranked) {
+      if (lines.length >= maxItems) break;
+      const line = `- [${m.category}${m.confidence === 'assumed' ? ' (assumed)' : ''}] ${m.key ? `${m.key}: ` : ''}${m.content} (id:${m.id})`;
+      if (chars + line.length > maxChars && lines.length > 0) break;
+      lines.push(line);
+      chars += line.length + 1;
+    }
+    const extra = items.length - lines.length;
+    const tail = extra > 0 ? `\n(${extra} more memories stored; call jarvis_memory search to query them.)` : '';
+    return `Personal Memory (Pradip JARVIS):\n${lines.join('\n')}${tail}`;
   }
 
   function close() {

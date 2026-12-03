@@ -901,6 +901,23 @@
         presence.summoned = false;
         return k.vanish(instant ? null : variant ?? nextVariant(), instant);
       },
+      // Instant arrival when cursor crosses onto this stationary monitor overlay (zero fly-across across 4K/1440p/1080p!).
+      teleport: (x, y, showNow = false) => {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        const F = folRules();
+        const S = bounds();
+        const tx = clamp(x + fol.side * F.gx, S.l + F.pad, S.r - F.pad);
+        const ty = clamp(y + (fol.high ? F.highY : F.low), S.t + F.pad, S.b - F.pad);
+        m.x = fol.x = m.tx = tx;
+        m.y = fol.y = m.ty = ty;
+        m.vx = m.vy = fol.vx = fol.vy = 0;
+        fol.on = true;
+        station.x = tx; station.y = ty; station.byCursor = true;
+        if (showNow && !visible()) {
+          presence.lastActive = now;
+          k.appear('pop', tx, ty);
+        }
+      },
       toggle: () => (visible() ? api.hide() : api.show({ summoned: true })),
       // First-run hello: drop in from the menu bar right under the tray icon (x in overlay px) and point up at it.
       intro: (x, text) => {

@@ -177,6 +177,7 @@ export function createEdgeBrowserBridge({
   let actualPort = port;
   let clientSocket = null;
   let heartbeatTimer = null;
+  let missedPongs = 0;
   let reqSeq = 1;
   const pending = new Map(); // id -> { resolve, reject, timer }
 
@@ -229,6 +230,7 @@ export function createEdgeBrowserBridge({
   function detachClient(sock, reason = 'Edge extension disconnected') {
     if (clientSocket !== sock) return;
     clientSocket = null;
+    missedPongs = 0;
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     state.connected = false;
     state.paused = false;
@@ -241,8 +243,13 @@ export function createEdgeBrowserBridge({
     try { msg = JSON.parse(rawText); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
     state.lastSeenAt = Date.now();
+    missedPongs = 0;
 
     if (msg.type === 'pong') return;
+    if (msg.type === 'ping') {
+      sendJson({ type: 'pong', t: Date.now() });
+      return;
+    }
 
     if (msg.type === 'hello' || msg.type === 'status') {
       if (typeof msg.version === 'string') state.extensionVersion = msg.version;
@@ -348,8 +355,16 @@ export function createEdgeBrowserBridge({
 
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (heartbeatMs > 0) {
+      missedPongs = 0;
       heartbeatTimer = setInterval(() => {
         if (!clientSocket || clientSocket.destroyed) return;
+        missedPongs += 1;
+        if (missedPongs > 2) {
+          const dead = clientSocket;
+          detachClient(dead, 'Edge extension heartbeat timeout');
+          try { dead.destroy(); } catch {}
+          return;
+        }
         sendJson({ type: 'ping', t: Date.now() });
       }, heartbeatMs);
       heartbeatTimer.unref?.();

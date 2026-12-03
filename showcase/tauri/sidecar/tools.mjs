@@ -296,7 +296,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {}, jarvis = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {}, jarvis = null, taint = null }) {
   // Relative paths (and run_command) start in workdir: ~/Roamies for the chat, its own folder for an agent.
   const at = (p) => { const s = String(p ?? ''); return /^~(?=$|\/|\\)/.test(s) || path.isAbsolute(s) || /^[a-z]:[\\/]/i.test(s) ? s : path.join(workdir, s); };
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -371,6 +371,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const elsewhere = Array.isArray(res.elsewhere) ? res.elsewhere : res.elsewhere ? [String(res.elsewhere)] : [];
     const appName = win.app ?? t;
     lastRead = { win: win.id, app: appName, controls, turn };
+    try { taint?.mark?.('read_window'); } catch {}
     const others = (all?.windows ?? []).filter((w) => w.app === appName && w.id !== win.id).length;
     const head = `${appName}${win.title ? ` — ${win.title}` : ''}${others ? ` (front window; ${appName} has ${others} more, which draw with text also searches)` : ''}`;
     if (!controls.length && !texts.length) return `${head}\n${res.note || 'No accessibility tree was available and no text was read from it (OCR found nothing). Use take_screenshot and click_at, or click_text with the visible words.'}`;
@@ -378,20 +379,22 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     return `${head}\n${controlList(controls, texts)}${elsewhere.length ? `\nElsewhere on the page (scrolled out of view): ${elsewhere.join(' | ')}` : ''}`;
   }
   // A yes/no in an input bubble. Stop (or the turn ending) counts as no.
-  // Only the yes/no is skipped (skipAllow: the user turned "Skip Allow prompts" on). BLOCK verdicts never reach here.
-  async function confirm(question, ctx) {
-    if (skipAllow()) return true;
+  // Only the yes/no is skipped (skipAllow: the user turned "Skip Allow prompts" on), UNLESS the turn is tainted by
+  // untrusted external content (prompt-injection taint escalation always requires explicit approval). BLOCK verdicts never reach here.
+  async function confirm(question, ctx, { force = false } = {}) {
+    if (!force && !taint?.isTainted?.() && skipAllow()) return true;
     const answer = await ask({ placeholder: question, choices: ['Allow', "Don't allow"] }, ctx?.signal);
     return isYes(answer);
   }
 
-  // The helper's screenshot: one window or app (even behind others), or the screen; shrunk by the helper itself.
+  // The helper's screenshot: one window or app (even behind others), or a specific monitor/all screens; shrunk by the helper itself.
   async function handsShot(file, t) {
-    const spec = t === 'screen' || t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
+    const spec = t === 'screen' || t === 'front' || t.startsWith('window:') || t.startsWith('screen:') ? t : `app:${t}`;
     // Shot straight away, with nothing played on screen (the Roamie only shows a "looking" tag).
     // 1568 px is Claude's own cap; a bigger image gets shrunk again and its coordinates drift. The helper shrinks it
     // itself and says the final size; an older helper doesn't, so sips does it here.
     const res = await hands('capture', file, spec, '1568');
+    try { taint?.mark?.('take_screenshot'); } catch {}
     const size = Array.isArray(res.pixels) && res.pixels.length === 2 ? res.pixels : await fitImage(file);
     const bounds = res.window?.bounds ?? res.bounds;
     // area: what the picture covers when it's more than the window (its child windows too); bounds still tell
@@ -400,8 +403,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // A picture that isn't the shape of the area it's said to show would point in the wrong place: refuse to point.
     // The model's way of pointing (pixels or a 0–1000 grid), read once per screenshot: the model can change between requests.
     const scale = pointScale();
-    lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
-    const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : 'the whole screen';
+    lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, boundsPx: res.window?.boundsPx ?? res.boundsPx ?? null, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
+    const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : spec.startsWith('screen:') ? `monitor (${spec})` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
     return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
   }
@@ -705,7 +708,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const stopped = () => { if (ctx?.signal?.aborted) cancelInk(); return 'Stopped.'; };
     // Where there's room for cards: the screen minus the front window; and what's on it, so names avoid covering words.
     const hasCards = beats.some((b) => b.marks.some((m) => CARDS.includes(m.kind)));
-    const win = hasCards && CAN_RUN ? (await hands('locate', 'front').catch(() => null))?.window?.bounds ?? null : null;
+    const locWin = hasCards && CAN_RUN ? await hands('locate', 'front').catch(() => null) : null;
+    const win = locWin?.window?.bounds ?? null;
+    const winPx = locWin?.window?.boundsPx ?? null;
     const busy = lastRead?.turn === turn ? lastRead.controls.filter((c) => !c.offscreen && c.bounds).slice(0, 300).map((c) => c.bounds) : [];
     ink.active++;
     // Lookups are shared until a click or hover (then the screen may have changed, and words are retried a moment).
@@ -741,7 +746,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         // A deep card is closed by the next one, so each but the last says how long its words take to read (#143).
         const out = seg.map((b, j) => ({ ...b, n: sg.from + j + 1, caption: plain(b.say), voiced: !!speak(b.say), ...(args.deep && sg.from + j + 1 < beats.length ? { read: readSecs(b.marks) } : {}) }));
         said.push(...out.map((b) => b.caption));
-        ui({ kind: 'agent', e: { type: 'draw', id, seg: k, beats: out, edits: k ? [] : edits, last: k === segs.length - 1, win, busy: k ? [] : busy, ...(opts.fade ? { fade: opts.fade } : {}), ...(args.deep ? { deep: true } : {}) } });
+        ui({ kind: 'agent', e: { type: 'draw', id, seg: k, beats: out, edits: k ? [] : edits, last: k === segs.length - 1, win, ...(winPx ? { winPx } : {}), busy: k ? [] : busy, ...(opts.fade ? { fade: opts.fade } : {}), ...(args.deep ? { deep: true } : {}) } });
         // The first beat must show; later ones queue behind it on the overlay without holding this up.
         if (!k) {
           const started = await inkWait(`${id}:start:0`, 15_000, ctx?.signal);
@@ -822,7 +827,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const tools = [
     {
       name: 'take_screenshot',
-      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen' (only when it must be everything).",
+      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), 'screen:front' (the monitor with the front window), 'screen:1'/'screen:2'/'screen:3' (a specific monitor left-to-right), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen'/'screen:all' (only when it must be every monitor).",
       parameters: z.object({ target: z.string().optional() }), execute: screenshot,
     },
     {
@@ -1076,7 +1081,10 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         const exists = await fs.stat(expand(p)).then(() => true, () => false);
         const v = checkWrite(p, HOME, { exists, own });
         const f = allowed(v);
-        if (v.level === ASK && !(await confirm(v.reason, ctx))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
+        const tainted = !!taint?.isTainted?.();
+        const needsAsk = v.level === ASK || tainted;
+        const promptMsg = v.level === ASK ? v.reason : `Taint shield: allow writing "${path.basename(f)}" after reading external content?`;
+        if (needsAsk && !(await confirm(promptMsg, ctx, { force: tainted }))) throw new Error(`${userName} said no, so I didn't write ${p}.`);
         await fs.mkdir(path.dirname(f), { recursive: true });
         await fs.writeFile(f, content);
         return `Wrote ${content.length} characters to ${f}.`;
@@ -1096,7 +1104,8 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         // With the Linux helper there is a real tool for this: one that respects the window the user means.
         const v = classifyCommand(command, HOME, { exists: existsSync, cwd: workdir, own });
         if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason} Don't try to get around this; tell ${userName} what you wanted to do instead.`);
-        if (v.level === ASK && !(await confirm(`Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx))) {
+        const tainted = !!taint?.isTainted?.();
+        if ((v.level === ASK || tainted) && !(await confirm(`${tainted && v.level !== ASK ? 'Taint shield: ' : ''}Run \`${command.length > 70 ? command.slice(0, 67) + '…' : command}\`?${v.reason ? ' ' + v.reason : ''}`, ctx, { force: tainted }))) {
           throw new Error(`${userName} said no, so the command didn't run.`);
         }
         const [sh, shArgs, shOpts] = shellFor(command);
@@ -1107,11 +1116,29 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       },
     },
     // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.
-    createWebSearchTool(undefined, async (req) => {
-      const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
-      return side ? side(req) : null;
-    }),
-    createWebFetchTool(undefined, { guardUrl: guardFetch }),
+    (() => {
+      const wsTool = createWebSearchTool(undefined, async (req) => {
+        const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
+        return side ? side(req) : null;
+      });
+      const origExec = wsTool.execute;
+      wsTool.execute = async (...args) => {
+        const res = await origExec(...args);
+        try { taint?.mark?.('web_search'); } catch {}
+        return res;
+      };
+      return wsTool;
+    })(),
+    (() => {
+      const wfTool = createWebFetchTool(undefined, { guardUrl: guardFetch });
+      const origExec = wfTool.execute;
+      wfTool.execute = async (...args) => {
+        const res = await origExec(...args);
+        try { taint?.mark?.('web_fetch'); } catch {}
+        return res;
+      };
+      return wfTool;
+    })(),
     {
       name: 'open', description: 'Open a website, a file or folder, or an app by name (e.g. "Safari", "https://skool.com", "~/Documents"). Links open in the default browser; set app to open one in a particular browser or app (e.g. app "Safari" when the user says "in Safari").',
       parameters: z.object({ target: z.string(), app: z.string().optional() }),
@@ -1318,11 +1345,13 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       jarvisFinance: jarvis.finance,
       edgeBridge: jarvis.edgeBridge,
       onVisibleTarget: jarvis.onVisibleTarget,
+      onExternalRead: (src) => { try { taint?.mark?.(src); } catch {} },
+      requireTaintApproval: () => !!taint?.isTainted?.(),
       ask,
       isYes,
       checkWritePath: async (p) => {
         const target = expand(at(p));
-        const v = checkWrite(target, { home: HOME, exists: existsSync(target) });
+        const v = checkWrite(target, HOME, { exists: existsSync(target) });
         if (v.level === BLOCK) throw new Error(v.reason || 'Blocked path');
         return target;
       },

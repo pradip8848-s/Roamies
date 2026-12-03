@@ -55,10 +55,18 @@
   - Eliminated telemetry PowerShell/NVIDIA spikes (`sidecar/jarvis_telemetry.mjs`), HUD per-frame reflows (`showcase/hud/workplace.js` `ResizeObserver` + DPR 1.5 cap + hidden-tab pause), and cursor Win32 IPC spam (`src-tauri/src/main.rs` `geom_cache`).
   - Upgraded cursor companion to animated High-DPI **Holographic JARVIS Cursor-Head** (`showcase/roamies/jarvis-holo.js`, `host.js`), smooth visible OS cursor glide + cyan click shockwaves (`hands-win/src/act.rs`, `src-tauri/src/main.rs`, `extensions/jarvis-edge/content.js`), and blocked terminal website/login commands (`sidecar/tools.mjs`, `sidecar/sidekick.mjs`).
 
+- [x] **Phase 9B (Build #6 Live-Test Hotfixes & Personality Upgrade):**
+  - Fixed Windows PowerShell 5.1 (.NET 4.8) `.Split(":", 4)` bug in `jarvis_sapi.mjs` that caused SAPI to hang `sapiSpeaking=true` and lock out wake/auto-listen; upgraded worker to non-blocking `SpeakAsync` + `ReadLineAsync` (<35ms instant interrupt) + Node safety watchdog.
+  - Enabled mid-task voice barge-in interruption (wake stays armed while thinking/working, plus zero-token `"Hey Jarvis, stop"` fast-path).
+  - Restored full on-screen `draw` tool + `DRAW_GUIDE` even when Token Saver is ON (fixes SVG fallback when asking to illustrate or point on screen).
+  - Fixed missing spoken captions during live wake & Groq Cloud STT (`voice_caption` event in `sidekick.mjs` → `host.js`).
+  - Added early 0.85s continuous-speech wake probe in `voice-win/src/main.rs` + expanded Jarvis phonetic aliases & greetings in `wake.rs`.
+  - Fixed Edge fast-path & speed: wake-prefix stripping in `jarvis_fastpath.mjs`, direct Edge tab open + window focus + `waitTabReady` in `background.js`, instant `scrollIntoView` in `content.js`, and 110ms glide wait in `jarvis_browser_tools.mjs`.
+  - Upgraded `LOOK_STYLE.jarvis` to witty, playfully sarcastic, expressive Tony-Stark-meets-best-mate persona with occasional dark humor and thorough interactive explanations.
+
 ### Pending (Windows 11 Verification)
-1. Apply `pradip-jarvis-v2-upgrade.patch` on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`), push to trigger GitHub Actions Build `#5`, install the new `.exe`, and reload `extensions\jarvis-edge` in `edge://extensions`.
-2. Paste free Groq API key (`https://console.groq.com/keys`) in **Settings → Listening → Speech Recognition → Groq → Add key**.
-3. Configure live OAuth 2.0 Client IDs / Cleaning Company automation bridge when ready for December–January deployment.
+1. Apply `pradip-jarvis-v2-1-hotfix.patch` on Pradip's Windows 11 fork (`pradip8848-s/Roamies`, branch `jarvis/dev`), push & run GitHub Actions Build `#6`, install `.exe`, and reload `extensions\jarvis-edge` in `edge://extensions`.
+2. Verify live: on-screen illustrating/pointing, always-visible spoken captions, instant voice & Esc interruption, 1st-try `"Hey Jarvis"`, fast YouTube/Edge control, and witty personality.
 
 ---
 

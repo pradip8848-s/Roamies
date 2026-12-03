@@ -181,11 +181,17 @@
     const mirrorStroke = (pts, color, width, glow = 0) => {
       ctx.save();
       ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      if (glow) { ctx.shadowColor = color; ctx.shadowBlur = glow; }
       for (const dir of [-1, 1]) {
         ctx.beginPath();
         pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x * dir, y) : ctx.lineTo(x * dir, y)));
+        if (glow) {
+          ctx.save();
+          ctx.globalAlpha = 0.22;
+          ctx.lineWidth = width + Math.min(6, glow * 0.45);
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.lineWidth = width;
         ctx.stroke();
       }
       ctx.restore();
@@ -207,12 +213,9 @@
     mirrorStroke([[42, -62], [75, -80]], 'rgba(0, 229, 255, 0.45)', 1.1);
     mirrorStroke([[18, -48], [26, -28]], 'rgba(0, 229, 255, 0.55)', 1.2);
 
-    // Luminous glowing Stark HUD eyes (brighten when listening/speaking)
+    // Luminous glowing Stark HUD eyes (zero-blur additive halo!)
     const eyeGlow = 0.78 + level * 0.22;
     ctx.save();
-    ctx.fillStyle = `rgba(170, 248, 255, ${eyeGlow})`;
-    ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 18;
     for (const dir of [-1, 1]) {
       ctx.beginPath();
       ctx.moveTo(14 * dir, -118);
@@ -220,6 +223,11 @@
       ctx.lineTo(44 * dir, -111);
       ctx.lineTo(16 * dir, -109);
       ctx.closePath();
+      ctx.fillStyle = `rgba(0, 229, 255, ${eyeGlow * 0.35})`;
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = `rgba(0, 229, 255, ${eyeGlow * 0.28})`;
+      ctx.stroke();
+      ctx.fillStyle = `rgba(180, 250, 255, ${eyeGlow})`;
       ctx.fill();
     }
     ctx.restore();
@@ -303,12 +311,10 @@
     const cx = w / 2, cy = h / 2, r = Math.min(w, h) * 0.34;
     drawArcReactor(ctx, cx, cy, r, t, state.audioLevel, state.voiceMode);
     ctx.save();
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = '#e8fbff';
     ctx.font = '700 13px "Martian Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 10;
     ctx.fillText('JARVIS', cx, cy);
     ctx.restore();
   }
@@ -610,10 +616,16 @@
 
   // ---------- Visibility-Aware Animation Loop (pauses automatically when hidden) ----------
   let t0 = performance.now();
+  let lastDraw = 0;
   let rafId = 0;
   function frame(now) {
     rafId = 0;
     if (document.hidden) return;
+    if (now - lastDraw < 32) {
+      rafId = requestAnimationFrame(frame);
+      return;
+    }
+    lastDraw = now;
     const t = (now - t0) / 1000;
     const target = state.voiceMode === 'speaking' ? 0.55 + 0.3 * Math.abs(Math.sin(t * 9))
       : state.voiceMode === 'listening' ? 0.42 + 0.25 * Math.abs(Math.sin(t * 5))

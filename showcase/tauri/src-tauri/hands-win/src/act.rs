@@ -141,8 +141,20 @@ fn idle_ms() -> u32 {
     unsafe { GetTickCount() }.wrapping_sub(li.dwTime)
 }
 
-/// Makes sure this run has the real cursor and keyboard. The first time: tell the user (the Sidekick says so), and
-/// if they're using the mouse or keyboard give them a moment to let go; if they keep going, don't take over (false).
+/// Sends a single Windows virtual key (e.g. volume/media keys) N times natively in <2ms without PowerShell.
+pub fn send_vk(vk: u16, repeat: u32) {
+    let ext = if is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+    let times = repeat.clamp(1, 20);
+    for _ in 0..times {
+        send(&[key_input(vk, 0, ext), key_input(vk, 0, ext | KEYEVENTF_KEYUP)]);
+        if times > 1 {
+            ms(15);
+        }
+    }
+}
+
+/// Makes sure this run has the real cursor and keyboard. If the user isn't actively moving the mouse/keyboard,
+/// borrow cleanly after a tiny 100ms cue; if they are actively using input, wait briefly (up to 2.5s) before yielding.
 fn take_real() -> bool {
     {
         let b = B.lock().unwrap();
@@ -152,15 +164,19 @@ fn take_real() -> bool {
     }
     B.lock().unwrap().used_real = true;
     progress(json!({ "ev": "borrow" }));
-    ms(900);
-    let until = Instant::now() + Duration::from_secs(8);
-    while idle_ms() < 1000 {
-        if Instant::now() > until {
-            progress(json!({ "ev": "return" }));
-            B.lock().unwrap().user_busy = true;
-            return false;
+    if idle_ms() >= 450 {
+        ms(90);
+    } else {
+        ms(200);
+        let until = Instant::now() + Duration::from_millis(2500);
+        while idle_ms() < 550 {
+            if Instant::now() > until {
+                progress(json!({ "ev": "return" }));
+                B.lock().unwrap().user_busy = true;
+                return false;
+            }
+            ms(80);
         }
-        ms(100);
     }
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };

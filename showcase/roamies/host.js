@@ -173,6 +173,125 @@
   });
   field.addEventListener('blur', () => ask?.h.focus(false));
 
+  // ---------- Always-on Dual-Line Caption & Voice Status Bar ----------
+  // Shows live "You:" transcript, "JARVIS:" response caption, and clear voice state
+  // (Listening / Transcribing / Thinking / Speaking / Ready) without ever getting wiped by think() or ghosted in live mode.
+  const captionBar = (() => {
+    let wrap = null, youRow = null, youTxt = null, botRow = null, botTxt = null, pill = null, hideTimer = null;
+    let stateText = '', youText = '', botText = '', active = false;
+    function ensure() {
+      if (wrap || !document.body) return wrap;
+      const style = document.createElement('style');
+      style.textContent = `
+        #jarvis-cap {
+          position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+          max-width: min(680px, 84vw); min-width: 240px; padding: 10px 16px;
+          border-radius: 14px; background: rgba(7, 11, 20, 0.88);
+          border: 1px solid rgba(0, 229, 255, 0.34); color: #e8f1ff;
+          font: 500 13px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+          pointer-events: none; z-index: 2147483000; opacity: 0;
+          transition: opacity 140ms ease; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+          display: flex; flex-direction: column; gap: 4px;
+        }
+        #jarvis-cap.show { opacity: 1; }
+        #jarvis-cap .jc-head { display: flex; align-items: center; gap: 8px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #7eeeff; }
+        #jarvis-cap .jc-dot { width: 7px; height: 7px; border-radius: 50%; background: #00e5ff; flex: 0 0 auto; }
+        #jarvis-cap.listening .jc-dot { background: #22d3ee; box-shadow: 0 0 8px #00e5ff; }
+        #jarvis-cap.speaking .jc-dot { background: #ff9f1c; }
+        #jarvis-cap.thinking .jc-dot { background: #a78bfa; }
+        #jarvis-cap .jc-row { display: none; gap: 6px; word-break: break-word; }
+        #jarvis-cap .jc-row.vis { display: flex; }
+        #jarvis-cap .jc-lbl { font-weight: 700; flex: 0 0 auto; font-size: 12px; }
+        #jarvis-cap .jc-you .jc-lbl { color: #7dd3fc; }
+        #jarvis-cap .jc-bot .jc-lbl { color: #fbbf24; }
+        #jarvis-cap .jc-txt { color: #f1f5f9; }
+      `;
+      document.head?.appendChild(style);
+      wrap = document.createElement('div');
+      wrap.id = 'jarvis-cap';
+      wrap.innerHTML =
+        '<div class="jc-head"><span class="jc-dot"></span><span class="jc-pill"></span></div>' +
+        '<div class="jc-row jc-you"><span class="jc-lbl">You:</span><span class="jc-txt"></span></div>' +
+        '<div class="jc-row jc-bot"><span class="jc-lbl">JARVIS:</span><span class="jc-txt"></span></div>';
+      document.body.appendChild(wrap);
+      pill = wrap.querySelector('.jc-pill');
+      youRow = wrap.querySelector('.jc-you');
+      youTxt = youRow.querySelector('.jc-txt');
+      botRow = wrap.querySelector('.jc-bot');
+      botTxt = botRow.querySelector('.jc-txt');
+      return wrap;
+    }
+    const clamp = (s, n = 220) => {
+      const t = String(s || '').replace(/\s+/g, ' ').trim();
+      return t.length > n ? `…${t.slice(-(n - 1))}` : t;
+    };
+    function render(mode = '') {
+      if (!ensure()) return;
+      wrap.classList.remove('listening', 'speaking', 'thinking');
+      if (mode) wrap.classList.add(mode);
+      pill.textContent = stateText || 'JARVIS';
+      youTxt.textContent = clamp(youText, 180);
+      youRow.classList.toggle('vis', !!youText);
+      botTxt.textContent = clamp(botText, 240);
+      botRow.classList.toggle('vis', !!botText);
+      const visible = active && (!!stateText || !!youText || !!botText);
+      wrap.classList.toggle('show', visible);
+    }
+    function scheduleHide(ms = 6500) {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => { active = false; render(); }, ms);
+    }
+    return {
+      setState(label, mode = '', autoHideMs = 0) {
+        clearTimeout(hideTimer);
+        stateText = label;
+        active = true;
+        render(mode);
+        if (autoHideMs > 0) scheduleHide(autoHideMs);
+      },
+      setYou(text, keepOpen = true) {
+        clearTimeout(hideTimer);
+        youText = String(text || '').trim();
+        if (keepOpen && youText) active = true;
+        render();
+      },
+      clearYou() {
+        youText = '';
+        render();
+      },
+      setBot(text, mode = 'speaking') {
+        clearTimeout(hideTimer);
+        botText = String(text || '').trim();
+        if (botText) active = true;
+        render(mode);
+      },
+      appendBot(chunk) {
+        clearTimeout(hideTimer);
+        botText = (botText + String(chunk || '')).trimStart();
+        if (botText) active = true;
+        render('speaking');
+      },
+      resetTurn() {
+        clearTimeout(hideTimer);
+        botText = '';
+      },
+      done(nextLabel = 'Ready — say "Hey JARVIS"') {
+        stateText = nextLabel;
+        active = true;
+        render();
+        scheduleHide(7000);
+      },
+      hide() {
+        clearTimeout(hideTimer);
+        active = false;
+        render();
+      },
+    };
+  })();
+
+  let externalSpeaking = false;
+  let monActive = window.ROAMIE_MON_ACTIVE !== false;
+
   // ---------- agent events -> body language ----------
   let speech = null, thought = null, nextMood = null, listen = null, heard = null, responding = false;
   // waveTurn: a spoken question whose "thinking" shows as dots beside the cursor (macOS), so the Sidekick
@@ -218,11 +337,12 @@
     me.t = setInterval(() => {
       if (autoListen !== me) return;
       if (Date.now() - t0 > 90_000 || ask) return dropAutoListen();
-      const done = !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(l.speech) : true);
+      const done = !externalSpeaking && !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(l.speech) : true);
       if (!done) { me.quietAt = 0; return; }
       me.quietAt ||= Date.now();
-      if (Date.now() - me.quietAt < 400) return;
+      if (Date.now() - me.quietAt < 350) return;
       dropAutoListen();
+      if (monActive) captionBar.setState('Listening…', 'listening');
       send({ type: 'auto_listen', turn: l.turn });
     }, 100);
     autoListen = me;
@@ -234,7 +354,7 @@
     clearInterval(saidWatch);
     const t0 = Date.now();
     saidWatch = setInterval(() => {
-      const done = !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(rid) : true);
+      const done = !externalSpeaking && !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(rid) : true);
       if (!done && Date.now() - t0 < 90_000) return;
       clearInterval(saidWatch); saidWatch = null;
       send({ type: 'reply_said' });
@@ -299,6 +419,9 @@
         responding = true;
         a.working?.(true);
         Roamie.voiceOut?.warm?.();
+        // Preserve "You:" caption across think() so user always sees what was transcribed!
+        captionBar.resetTurn();
+        if (monActive) captionBar.setState('Thinking…', 'thinking');
         heard = null;
         research = false; fromWeb = false; spoken = '';
         agentish = !!e.agentish;
@@ -316,6 +439,10 @@
         break;
       case 'text': {
         if (listen?.open) break;
+        if (monActive) {
+          captionBar.setState('JARVIS speaking…', 'speaking');
+          captionBar.appendBot(e.text);
+        }
         if (research) {
           if (research === 'looking') { research = 'writing'; panel()?.status('Writing it up'); }
           panel()?.append(e.text);
@@ -361,6 +488,7 @@
         if (listen?.open) break;
         // Tools with nothing to show (listing commitments) don't interrupt the bubble.
         if (!e.anim) break;
+        if (monActive) captionBar.setState(toolWords(e.anim), 'thinking');
         if (notchOn()) {
           if (e.anim.tool === 'web') { fromWeb = true; if (research) { research = 'looking'; panel()?.status(webStatus(e.anim)); break; } }
           N().tool(toolWords(e.anim));
@@ -381,6 +509,7 @@
       // A drawing's next segment (beats with their places already on screen), or clearing what's drawn.
       case 'draw':
         endTalk();
+        if (monActive) captionBar.setState('Illustrating on screen…', 'speaking');
         if (notchOn()) N().yieldTo('Showing you');
         Roamie.ink?.play(e);
         break;
@@ -389,11 +518,19 @@
       // A drawn list's items after the user added or edited one on the card.
       case 'list_items': Roamie.ink?.listItems?.(e.part, e.items); break;
       case 'tool_target': {
-        // The real window being captured, in global screen points → this overlay's coordinates.
+        // The real window being captured, in global screen points (or exact physical px when boundsPx is provided) → this overlay's coordinates.
         const job = current?.id === e.id ? current : jobs.find((j) => j.id === e.id);
-        if (!job || !e.window?.bounds) break;
-        const [x, y, w, h] = e.window.bounds, o = Roamie.origin ?? { x: 0, y: 0 };
-        const rect = [x - o.x, y - o.y, x - o.x + w, y - o.y + h];
+        if (!job || (!e.window?.bounds && !e.window?.boundsPx)) break;
+        let rect;
+        const mon = window.ROAMIE_MON;
+        if (mon && Array.isArray(e.window.boundsPx) && e.window.boundsPx.length === 4) {
+          const [px, py, pw, ph] = e.window.boundsPx;
+          const sc = mon.scale || window.devicePixelRatio || 1;
+          rect = [(px - mon.leftPx) / sc, (py - mon.topPx) / sc, (px + pw - mon.leftPx) / sc, (py + ph - mon.topPx) / sc];
+        } else {
+          const [x, y, w, h] = e.window.bounds, o = Roamie.origin ?? { x: 0, y: 0 };
+          rect = [x - o.x, y - o.y, x - o.x + w, y - o.y + h];
+        }
         job.target = rect; job.targetName = e.window.app;
         job.h?.target(rect, e.window.app);
         break;
@@ -420,6 +557,10 @@
         if (research) panel()?.end(fromWeb ? 'From the web' : 'Answer');
         research = waveTurn = false;
         endTalk();
+        if (monActive) {
+          if (e.listen) captionBar.setState('Will listen next…', 'listening');
+          else captionBar.done('Done — Ready ("Hey JARVIS")');
+        }
         // A request that did something can be rated: Good or Wrong under the reply (the sidecar learns from it).
         if (notchOn()) N().done({ speech: e.speech, ...(e.rate ? { rate: (good) => send({ type: 'feedback', good }) } : {}) });
         if (e.listen) waitThenListen(e.listen);
@@ -428,11 +569,16 @@
       case 'error':
         dropAutoListen();
         responding = false;
+        externalSpeaking = false;
         a.working?.(false);
         if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
         if (research) panel()?.fail(e.message);
         research = waveTurn = false;
         endTalk();
+        if (monActive) {
+          captionBar.setBot(e.message || 'Something went wrong.');
+          captionBar.done('Ready');
+        }
         reportSaid(e.speech);
         for (const j of [current, ...jobs]) if (j && j.result === undefined) settle(j.id, true);
         if (capR()) N().fail(e.message);
@@ -446,6 +592,31 @@
   function onVoice(m) {
     // Windows: the pen trail while the talk keys are held (pen.js).
     if (m.type === 'ink') { Roamie.pen?.(m); return; }
+    // Handle voice audio playback & stop frames if sent on kind: 'voice'
+    if (m.stop || m.audio || m.pcm || m.end || 'feel' in m) {
+      Roamie.voiceOut?.handle(m);
+      return;
+    }
+    if (m.type === 'barge_in') {
+      Roamie.voiceOut?.stop();
+      externalSpeaking = false;
+      dropAutoListen();
+      endTalk();
+      if (monActive) {
+        captionBar.resetTurn();
+        captionBar.setState('Interrupted — Listening…', 'listening');
+      }
+      Roamie.sfx?.play('listen');
+      return;
+    }
+    if (m.type === 'wake_state') {
+      if (monActive && !hearing && !responding && !externalSpeaking) {
+        if (m.state === 'listening') captionBar.setState('Ready — Listening for "Hey JARVIS"', 'listening', 2600);
+        else if (m.state === 'mic_denied') captionBar.setState('Mic blocked — check Windows privacy', '', 5000);
+        else if (m.state === 'backoff') captionBar.setState('Reconnecting mic…', '', 3000);
+      }
+      return;
+    }
     const a = getAgent();
     if (!a) return;
     if ((m.type === 'state' && m.state !== 'listening') || m.type === 'final') hearing = false;
@@ -455,6 +626,14 @@
       if (ask) finishAsk(null);
       endTalk();
       heard = null;
+      if (monActive) {
+        captionBar.resetTurn();
+        captionBar.clearYou();
+        captionBar.setState(
+          m.mode === 'barge_in' ? 'Interrupted — Listening…' : m.mode === 'wake' ? 'Heard you — Listening…' : 'Listening…',
+          'listening',
+        );
+      }
       // Kept up (#199): talking again, or Auto-listen opening the mic, leaves the card to read.
       if (!Roamie.keepReplies) panel()?.close();
       listenTake++;
@@ -476,25 +655,41 @@
         return;
       }
       listen = a.listen({ placeholder: m.mode === 'handsfree' ? 'Listening… tap again to send' : 'Listening…' });
-    // In a live conversation (Roamie.live) what they say isn't written out: it's a conversation, not dictation.
-    } else if (m.type === 'partial') { if (!Roamie.live) { listen?.set(m.text); if (notchOn()) N().heard(m.text); } }
+    // Always show spoken captions so the user can verify what was heard (including during live wake & Cloud STT).
+    } else if (m.type === 'partial') {
+      listen?.set(m.text);
+      if (notchOn()) N().heard(m.text);
+      if (monActive && m.text) captionBar.setYou(m.text);
+    }
     else if (m.type === 'level') { listen?.level(m.v); if (notchOn()) N().level(m.v); }
-    else if (m.type === 'state' && m.state === 'processing') listen?.processing();
+    else if (m.type === 'state' && m.state === 'processing') {
+      listen?.processing();
+      if (monActive) captionBar.setState('Transcribing…', 'thinking');
+    }
     else if (m.type === 'final') {
       heardText = true;
-      if (notchOn()) { if (!Roamie.live) N().heard(m.text); N().think(); }
-      // Keep what was heard on screen until the agent starts thinking.
-      if (listen) { (Roamie.live ? listen : listen.set(m.text)).processing(); heard = listen; listen = null; }
+      const shown = m.text ? String(m.text) : 'Transcribing…';
+      if (monActive) {
+        if (m.text) captionBar.setYou(m.text);
+        else captionBar.setState('Transcribing…', 'thinking');
+      }
+      if (notchOn()) { N().heard(shown); N().think(); }
+      // Keep what was heard on screen until the agent starts thinking (or updated by voice_caption from Cloud STT).
+      if (listen) { listen.set(shown).processing(); heard = listen; listen = null; }
       Roamie.sfx?.play('heard');
     } else if (m.type === 'state' && m.state === 'idle') {
       // Nothing was heard (or it was cancelled): no answer is coming for that talk.
-      if (m.cancelled || !heardText) { waveTurn = false; if (notchOn() && !responding && !ask) N().close(); }
+      if (m.cancelled || !heardText) {
+        waveTurn = false;
+        if (notchOn() && !responding && !ask) N().close();
+        if (monActive && !responding && !externalSpeaking) captionBar.setState('Ready — Listening for "Hey JARVIS"', 'listening', 2400);
+      }
       // Heard, but no turn ever started (or it never ended): don't leave 'Thinking' up for good.
       // Only for this take: a newer one (talking again within the 20 s) keeps its capsule.
       else if (notchOn()) { const take = listenTake; setTimeout(() => { if (take === listenTake && !responding && !ask && Roamie.notch?.active) N().close(); }, 20000); }
       heardText = false;
       listen?.close(); listen = null;
-      if (heard) { const h = heard; setTimeout(() => { if (heard === h) { h.close(); heard = null; } }, 4000); }
+      if (heard) { const h = heard; setTimeout(() => { if (heard === h) { h.close(); heard = null; } }, 4500); }
     }
   }
 
@@ -511,7 +706,7 @@
 
   window.__roamieMoved = () => {
     Roamie.jarvisHolo?.clearTrail?.();
-    dropAutoListen();
+    // NEVER call dropAutoListen() here: moving across monitors must never cancel pending auto-listen!
     const a = getAgent();
     if (ask) finishAsk(null);
     endTalk(); listen?.close(); listen = null;
@@ -520,6 +715,24 @@
     if (held) return;
     held = { q: [], t: setTimeout(flush, 150) };
     addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(flush)), { once: true });
+  };
+
+  // Stationary 1-Overlay-Per-Monitor handoff: instantly activate/sleep this monitor's avatar with zero window moves!
+  window.__roamieMonActive = (on, x, y, show) => {
+    monActive = !!on;
+    Roamie.jarvisHolo?.clearTrail?.();
+    const a = getAgent();
+    if (!monActive) {
+      setHot(false);
+      captionBar.hide();
+      if (a?.visible && !a.pinned) a.hide({ instant: true });
+      return;
+    }
+    Roamie.wake?.();
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      a?.teleport?.(x, y, !!show);
+      window.__roamiePtr?.(x, y, performance.now());
+    }
   };
 
   // Seamless 3-monitor cursor handoff: keeps JARVIS visible and active as the pointer moves across screens.
@@ -560,9 +773,17 @@
   };
 
   window.__roamieHost = (m) => {
-    Roamie.wake?.(); // the frame loop naps while the sidekick is hidden
-    if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on, even while it changes screens
+    if (monActive || m.kind === 'hands' || (m.kind === 'agent' && m.e?.type === 'draw')) Roamie.wake?.(); // inactive monitors stay asleep on passive broadcasts
+    if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on dedicated audio overlay, even while cursor changes screens
     if (m.kind === 'volume') { Roamie.voiceOut?.setVolume(m.v); if (Roamie.sfx) Roamie.sfx.volume = m.v; return; }
+    if (m.kind === 'tts_state') {
+      externalSpeaking = !!m.speaking;
+      if (monActive) {
+        if (externalSpeaking) captionBar.setState('JARVIS speaking… (say anything or press Esc to interrupt)', 'speaking');
+        else if (!responding && !hearing) captionBar.done('Ready — Listening for "Hey JARVIS"');
+      }
+      return;
+    }
     if (held) { held.q.push(m); return; }
     if (m.kind === 'notch') { if (Roamie.notch) { Roamie.notch.enabled = !!m.on; if (m.style) Roamie.notch.style = m.style; if (!m.on) Roamie.notch.close(); else sendRoamieAway(); } return; }
     if (m.kind === 'sound') { if (Roamie.sfx) Roamie.sfx.enabled = m.on; return; }
@@ -587,7 +808,17 @@
       // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor.
       const hand = getAgent().hand;
       if (m.step) {
-        const [x, y, w, h] = m.step.bounds, o = Roamie.origin ?? { x: 0, y: 0 }, px = x + w / 2 - o.x, py = y + h / 2 - o.y;
+        let px, py;
+        const mon = window.ROAMIE_MON;
+        if (mon && Array.isArray(m.step.boundsPx) && m.step.boundsPx.length === 4) {
+          const [bx, by, bw, bh] = m.step.boundsPx, sc = mon.scale || window.devicePixelRatio || 1;
+          px = (bx + bw / 2 - mon.leftPx) / sc;
+          py = (by + bh / 2 - mon.topPx) / sc;
+        } else {
+          const [x, y, w, h] = m.step.bounds, o = Roamie.origin ?? { x: 0, y: 0 };
+          px = x + w / 2 - o.x;
+          py = y + h / 2 - o.y;
+        }
         // A spot on another display isn't this overlay's to show.
         if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) { hand?.begin(); hand?.at(px, py, { tap: !m.step.hover }); }
       } else if (m.borrow) hand?.begin();
@@ -604,7 +835,7 @@
         sendRoamieAway();
         if (!N().active) N().hello();
         else if (!m.show) {
-          if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
+          if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
           N().close();
         }
         return;
@@ -613,18 +844,45 @@
       if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); Roamie.agentHome?.show?.(); }
       else {
         // Sent away mid-answer: it stops talking too, like Esc (#108).
-        if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
+        if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
         a.hide();
         // The agents' corner is part of the same summon: it leaves too, and comes back with the next one.
         Roamie.agentHome?.hide?.();
       }
       return;
     }
-    if (m.kind === 'say') { if (!ask || ask.bar) { if (capR()) N().say(m.text); else getAgent().say(m.text, { mood: m.mood ?? null }); } } // the field leaves the bubble free
+    if (m.kind === 'say') {
+      if (monActive && m.text) captionBar.setBot(m.text);
+      if (!ask || ask.bar) { if (capR()) N().say(m.text); else getAgent().say(m.text, { mood: m.mood ?? null }); }
+    } // the field leaves the bubble free
     else if (m.kind === 'ask') openAsk(m);
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
     else if (m.kind === 'voice') onVoice(m);
+    else if (m.kind === 'voice_caption') {
+      if (m.clear) {
+        if (heard) { heard.close(); heard = null; }
+        if (listen) { listen.close(); listen = null; }
+        if (monActive) {
+          captionBar.clearYou();
+          captionBar.setState(m.status || 'Didn’t catch that — Ready', '', 2800);
+        }
+      } else if (m.text) {
+        if (monActive) captionBar.setYou(m.text);
+        if (notchOn()) N().heard(m.text);
+        if (heard) { heard.set(m.text); }
+        else if (listen) { listen.set(m.text); }
+        else {
+          const a = getAgent();
+          if (a?.listen) {
+            const cap = a.listen({ placeholder: '' });
+            cap.set(m.text).processing();
+            heard = cap;
+            setTimeout(() => { if (heard === cap) { cap.close(); heard = null; } }, 4500);
+          }
+        }
+      }
+    }
     else if (m.kind === 'list') Roamie.ink?.reminders(m);
     // A live conversation started or ended (sidecar live.mjs): replies are heard, not captioned (agent.js), meanwhile.
     // liveSpoken: replies are said out loud, so their bubbles can go (with replies as text only, they stay).
@@ -639,25 +897,46 @@
   // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
-  const up = () => !!(getAgent()?.visible || responding || Roamie.notch?.active || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing());
+  const up = () => !!(
+    (monActive && (getAgent()?.visible || responding || externalSpeaking || Roamie.notch?.active || ask || Roamie.panel?.isOpen || hearing || waveTurn))
+    || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || Roamie.voiceOut?.playing()
+  );
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
+    if (!monActive) {
+      externalSpeaking = false;
+      Roamie.voiceOut?.stop();
+      if (Roamie.ink?.busy) Roamie.ink.clear({ all: true });
+      return;
+    }
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
-    if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Roamie.voiceOut?.stop(); return; }
+    if (responding || externalSpeaking || Roamie.voiceOut?.playing()) {
+      externalSpeaking = false;
+      send({ type: 'menu', id: 'stop', via: 'esc' });
+      Roamie.voiceOut?.stop();
+      captionBar.setState('Stopped — Ready', '', 2000);
+      return;
+    }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Roamie.ink?.busy) { Roamie.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
     if (Roamie.panel?.isOpen) Roamie.panel.close();
     endTalk(); listen?.close(); listen = null;
     Roamie.notch?.close();
+    captionBar.hide();
     if (a.visible) a.hide();
   }
   let escUp = null;
+  let visUp = null;
   setInterval(() => {
     const on = up();
     if (on !== escUp) { escUp = on; invoke('esc_watch', { on }).catch(() => { escUp = null; }); }
+    if (monActive) {
+      const vis = !!getAgent()?.visible;
+      if (vis !== visUp) { visUp = vis; invoke('set_avatar_visible', { on: vis }).catch(() => { visUp = null; }); }
+    }
   }, 150);
 
   // Start hidden in auto mode and tell the brain we're listening. It replies with the sound setting,
@@ -667,7 +946,7 @@
     if (!a) return setTimeout(ready, 150);
     a.setAuto(true);
     a.hide({ instant: true });
-    send({ type: 'ui_ready' });
+    send({ type: 'ui_ready', secondary: !monActive });
   };
   ready();
 })();
