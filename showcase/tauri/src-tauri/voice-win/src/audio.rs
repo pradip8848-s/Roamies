@@ -426,7 +426,7 @@ fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
         SampleFormat::I16 => build_lb::<i16>(&out_dev, cfg, channels, rate, aec),
         SampleFormat::I24 => build_lb::<I24>(&out_dev, cfg, channels, rate, aec),
         SampleFormat::I32 => build_lb::<i32>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::U16 => build_lb::<U16>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::U16 => build_lb::<u16>(&out_dev, cfg, channels, rate, aec),
         SampleFormat::U24 => build_lb::<U24>(&out_dev, cfg, channels, rate, aec),
         _ => return None,
     }
