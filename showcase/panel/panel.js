@@ -916,7 +916,15 @@
     const v3 = state.jarvisV3 ?? {};
     return [
       group('JARVIS Neural Voice (Free)', 'Studio British voice (en-GB-RyanNeural, <450ms latency, $0) with automatic offline Windows SAPI failover.', null,
-        toggle('Microsoft Edge Neural Voice', 'Uses free neural British speech when Fish/Gemini voice is off; falls back to Windows SAPI offline.', v3.edgeNeuralVoice !== false, () => act('edge_neural_voice'), 'edge_neural_voice'),
+        toggle(
+          'Microsoft Edge Neural Voice',
+          v3.ttsStatus?.circuitOpen
+            ? `Failover active on offline Windows SAPI (${v3.ttsStatus.breakerReason || 'Edge temporarily unavailable'}) — auto-retries or click Test Voice.`
+            : 'Uses free neural British speech when Fish/Gemini voice is off; falls back to Windows SAPI offline.',
+          v3.edgeNeuralVoice !== false,
+          () => act('edge_neural_voice'),
+          'edge_neural_voice',
+        ),
         el('div', { className: 'setting' },
           el('span', {}, 'Voice check', el('small', { textContent: 'Hear a quick greeting through the active voice pipeline.' })),
           btn('Test Voice', () => act('test_voice'), { kind: 'ghost mini', k: 'test_voice_btn' }))),
@@ -1073,8 +1081,8 @@
           el('p', { className: 'sub', textContent: 'Mic waits for you' }),
           picks('Mic waits for you', v.listenChoices.map((s) => [String(s), `${s} s`]), String(v.listenSecs), (x) => act(`listensecs:${x}`), 'listensecs')) : null,
         toggle('Listen after reminders', needs('Mic opens after a reminder, so you can say “snooze 10 minutes”.'), v.snoozeListen, () => act('snoozelisten'), 'snoozelisten'),
-        v.wake ? toggle('Wake word', needs(v.lowRamVoice && v.sttEngine !== 'local'
-          ? 'Disabled while Low-RAM Cloud Voice is on (turn off Low-RAM on Talking tab for “Hey Jarvis”).'
+        v.wake ? toggle('Wake word', needs(v.lowRamVoice && v.sttEngine !== 'local' && !state.jarvisV3?.openWakeWord
+          ? 'Install Instant Wake Pack (~4 MB) below or turn off Low-RAM on Talking tab for “Hey Jarvis”.'
           : v.wakeWord
             ? (v.wakeState === 'listening' ? `Listening for “Hey ${v.wakeName || 'Roamies'}”.`
               : v.wakeState === 'paused' ? `Paused while speaking (“Hey ${v.wakeName || 'Roamies'}”).`
@@ -1084,6 +1092,24 @@
             : `Say “Hey ${v.wakeName || 'Roamies'}” to talk. Mic stays on.`), v.wakeWord, () => act('wakeword'), 'wakeword') : null,
         v.wake ? el('div', { className: 'setting' }, el('span', {}, 'Wake word name', el('small', { textContent: `Hey ${v.wakeName || 'Roamies'}` })),
           link('Change', () => act('wakename'), { k: 'wakename', aria: 'Change the wake word name' })) : null,
+        v.wake && !v.mac ? (() => {
+          const v3 = state.jarvisV3 || {};
+          const wp = v3.wakePack || {};
+          const liveOnnx = v3.sileroVad && v3.openWakeWord;
+          const busyDl = wp.status === 'downloading';
+          const missingList = Array.isArray(wp.missing) ? wp.missing : [];
+          const corruptList = Array.isArray(wp.corrupt) ? wp.corrupt : [];
+          const desc = liveOnnx ? 'Active — Silero VAD v5 + OpenWakeWord ONNX (<80 ms wake, <25 MB RAM).'
+            : busyDl ? (wp.note || 'Downloading Silero VAD v5 + OpenWakeWord…')
+            : corruptList.length ? `Corrupt file(s) detected (${corruptList.join(', ')}) — click Repair to re-download cleanly.`
+            : wp.installed ? 'Installed & SHA-256 verified on disk — click Activate to load.'
+            : missingList.length && missingList.length < 4 ? `Incomplete pack (missing: ${missingList.join(', ')}) — click Download to finish.`
+            : 'Installs ~4 MB Silero VAD v5 + OpenWakeWord ONNX for 1st-try <80 ms “Hey JARVIS” wake even in noisy rooms.';
+          return el('div', { className: 'setting' },
+            el('span', {}, 'Instant Neural Wake Pack (~4 MB)', el('small', { textContent: desc })),
+            liveOnnx ? el('span', { className: 'pill ok', textContent: 'ONNX Active' })
+              : link(busyDl ? 'Downloading…' : corruptList.length ? 'Repair' : wp.installed ? 'Activate' : 'Download', () => { if (!busyDl) act('download_wake_pack'); }, { k: 'download_wake_pack', aria: 'Download Instant Neural Wake Pack' }));
+        })() : null,
         v.wake ? el('p', { className: 'sub', textContent: 'Microphone sensitivity' }) : null,
         v.wake ? picks('Microphone sensitivity', [['0.2', 'Low'], ['0.5', 'Normal'], ['0.75', 'High'], ['0.95', 'Max']], String(v.micSensitivity ?? 0.5), (x) => act(`micsens:${x}`), 'micsens') : null,
         v.wake ? el('p', { className: 'sub', textContent: 'Pause before sending' }) : null,
@@ -1195,6 +1221,9 @@
         toggle('Token Saver', 'Trims extra memory facts & background passes while keeping on-screen drawing and prompt caching intact.', state.tokenSaver !== false, () => act('token_saver'), 'token_saver'),
         toggle('Visible Cursor Clicking', 'JARVIS glides visibly across the screen with a cyan click shockwave when acting.', state.visibleCursor !== false, () => act('visible_cursor'), 'visible_cursor'),
         state.os === 'win' ? toggle('Keep Control Center Pinned (Desktop App Mode)', 'Stays open and maximizable like a normal Windows 11 app instead of auto-hiding when you click away.', state.jarvisV3?.panelPinned !== false, () => { const next = state.jarvisV3?.panelPinned === false; if (TAURI) invoke('panel_set_pin', { pinned: next }).catch(() => {}); act('panel_pin'); }, 'panel_pin') : null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Copy JARVIS Diagnostics', el('small', { textContent: 'Copies redacted live telemetry & recent voice/sidecar logs to your clipboard for 1-click debugging.' })),
+          link('Copy', () => act('copy_diag'), { k: 'copy_diag', aria: 'Copy redacted JARVIS diagnostics' })),
         state.recentActivity != null ? toggle('Recent activity', 'Keep a list of what you asked and what I did on Home, until I quit.', state.recentActivity, () => act('recentactivity'), 'recentactivity') : null,
         state.learnSkills != null ? toggle('Learn skills', 'After a long task that worked, I keep the how-to for next time.', state.learnSkills, () => act('learnskills'), 'learnskills') : null,
         state.login ? toggle('Open at login', null, state.login.on, () => act('login'), 'login') : null,
@@ -1442,6 +1471,9 @@
       if (m.state.tab) show(m.state.tab, true); // opened for a reason (asked with nothing signed in: the Model page)
     }
     else if (m.kind === 'note') note(m.text, m.bad, m.copy);
+    else if (m.kind === 'diag_copy' && typeof m.text === 'string') {
+      navigator.clipboard?.writeText?.(m.text).catch(() => {});
+    }
     else if (m.kind === 'copied' && m.which === 'problem') note(m.ok ? 'Copied the error details. Paste them into your report.' : "Couldn't copy the error details. Try Save diagnostics.", !m.ok);
     else if (m.kind === 'copied') {
       if (!m.ok && state?.bind?.[m.which]) { ui.bindShown.add(m.which); render(`bind-${m.which}`); }

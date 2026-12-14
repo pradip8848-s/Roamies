@@ -165,20 +165,54 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
     #[cfg(target_os = "windows")]
     {
         let kind = msg.get("kind").and_then(Value::as_str);
-        // Dedicated single audio overlay prevents 3x reverb echo and mid-sentence monitor-switch splits.
-        if kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) != Some(true) {
-            let target = AUDIO_OVERLAY.lock().unwrap().clone().or_else(|| ACTIVE_MON.lock().unwrap().clone());
-            if let Some(label) = target {
-                if let Some(w) = app.get_webview_window(&label) {
-                    let _ = w.eval(&js);
-                    return;
+        let is_audio_frame = (kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) != Some(true))
+            || (kind == Some("voice")
+                && msg.get("stop").and_then(Value::as_bool) != Some(true)
+                && (msg.get("audio").is_some() || msg.get("pcm").is_some() || msg.get("end").is_some() || msg.get("feel").is_some()));
+        // Dedicated single audio overlay prevents 3x reverb echo and mid-sentence monitor-switch splits
+        // for BOTH Fish/Gemini (kind: "speech") AND Free Edge Neural TTS (kind: "voice" with audio/end).
+        if is_audio_frame {
+            let mut candidates: Vec<String> = Vec::with_capacity(3);
+            if let Some(a) = AUDIO_OVERLAY.lock().unwrap().clone() {
+                candidates.push(a);
+            }
+            if let Some(act) = ACTIVE_MON.lock().unwrap().clone() {
+                if !candidates.contains(&act) {
+                    candidates.push(act);
                 }
             }
+            let mut picked: Option<(String, WebviewWindow)> = None;
+            for label in candidates {
+                if let Some(w) = app.get_webview_window(&label) {
+                    picked = Some((label, w));
+                    break;
+                }
+            }
+            if picked.is_none() {
+                let mut live: Vec<(String, WebviewWindow)> = app
+                    .webview_windows()
+                    .into_iter()
+                    .filter(|(l, _)| is_overlay(l))
+                    .collect();
+                live.sort_by(|a, b| a.0.cmp(&b.0));
+                picked = live.into_iter().next();
+            }
+            if let Some((label, w)) = picked {
+                let mut guard = AUDIO_OVERLAY.lock().unwrap();
+                if guard.as_deref() != Some(label.as_str()) {
+                    eprintln!("[overlay] re-elected audio overlay -> {label}");
+                    *guard = Some(label);
+                }
+                drop(guard);
+                let _ = w.eval(&js);
+            }
+            // NEVER fall through to the multi-monitor broadcast loop for audio frames (prevents 3x reverb).
+            return;
         }
         let agent_type = msg.pointer("/e/type").and_then(Value::as_str);
         let broadcast = matches!(
             kind,
-            Some("volume" | "sound" | "keep_replies" | "size" | "look" | "notch" | "hands" | "live" | "front_window" | "tts_state" | "cancel_ask" | "esc")
+            Some("volume" | "sound" | "keep_replies" | "size" | "look" | "notch" | "hands" | "live" | "front_window" | "tts_state" | "voice_state" | "beat_go" | "cancel_ask" | "esc")
         ) || (kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) == Some(true))
             || (kind == Some("voice") && msg.get("stop").and_then(Value::as_bool) == Some(true))
             || (kind == Some("agent") && matches!(agent_type, Some("ink_clear" | "ink_stale")));
@@ -1966,6 +2000,9 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         let chosen = active_picked.or_else(|| SIDEKICK_OVERLAY.lock().unwrap().clone());
         *ACTIVE_MON.lock().unwrap() = chosen.clone();
         *SIDEKICK_OVERLAY.lock().unwrap() = chosen;
+        if let Some(ref a) = audio_picked {
+            eprintln!("[overlay] elected audio overlay -> {a} (gen {gen})");
+        }
         *AUDIO_OVERLAY.lock().unwrap() = audio_picked;
     }
     Ok(())

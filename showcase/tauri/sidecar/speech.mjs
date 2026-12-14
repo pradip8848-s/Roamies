@@ -3,6 +3,8 @@
 // - prose is spoken; list lines ("- ", "1. "), quotes ("> ", drafts), headings, tables, code blocks and the
 //   "Sources:" line are for the screen only (lists and drafts show on screen, never read out).
 // - markdown, links, URLs, emoji, file paths and long code are dropped from what's said.
+import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
+
 const SENTENCE_END = /[.!?…]+["'”’)\]]*(?=\s)/g;
 const SCREEN_ONLY = /^\s*(?:[-*•+]\s|\d{1,2}[.)]\s|>|#{1,6}\s|\||sources?\s*:)/i;
 const LONG = 220; // speak a run-on sentence in pieces rather than wait for its end
@@ -129,12 +131,13 @@ function mathWords(s) {
 }
 
 export function speakable(text) {
-  let s = String(text ?? '');
+  let s = redactSensitiveOutput(String(text ?? ''));
   s = s.replace(/\[([^\]]*)\]\((?:https?:|mailto:)[^)]*\)/g, '$1') // [name](url) → name
     .replace(/<?\b(?:https?:\/\/|www\.)\S+/gi, (u) => u.match(/[.,!?;:)>]*$/)[0].replace(/>/g, '')) // bare URLs (keep the full stop)
     .replace(/`([^`]*)`/g, (_, c) => (c.length > 24 || /[/\\{}();=<>]|^\S+\.[a-z0-9]{1,5}$/i.test(c) ? '' : c)) // code: short words only
     .replace(/(\*\*|__|\*|~~)(?=\S)([^*~]*?\S)\1/g, '$2') // bold, italic, strike
     .replace(/(?:^|\s)(?:~|\/)?(?:[\w.-]+\/){2,}[\w-]*(?:\.\w+)*/g, ' ') // file paths (the sentence's full stop stays)
+    .replace(/\[REDACTED_(?:KEY|JWT|PRIVATE_KEY|OTP|CARD|SECRET)\]/g, 'redacted')
     .replace(/\[([^\]]{1,40})\]/g, (m, inner, at, all) => (IS_CUE.test(m) || (LOOSE.test(m) && SENTENCE_START.test(all.slice(0, at))) ? m.toLowerCase() : inner)) // voice cues stay; [placeholders] lose their brackets (Fish would act them out)
     .replace(/[\s\S]+/, mathWords)
     .replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{FE0F}\u{200D}\u{20E3}]/gu, '')
@@ -142,6 +145,7 @@ export function speakable(text) {
     .replace(/\s+([,.!?;:])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
+  s = redactSensitiveOutput(s).replace(/\[REDACTED_(?:KEY|JWT|PRIVATE_KEY|OTP|CARD|SECRET)\]/g, 'redacted');
   return /[\p{L}\p{N}]/u.test(s.replace(CUE, '')) ? s : '';
 }
 

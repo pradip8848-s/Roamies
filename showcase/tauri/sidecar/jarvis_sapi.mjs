@@ -3,13 +3,19 @@
 // SpeechSynthesizer engine with a dedicated background stdin-reader thread (eliminating the
 // .NET 4.8 SyncTextReader.ReadLineAsync() deadlock completely!) and 0ms SpeakCompleted events.
 import { spawn } from 'node:child_process';
+import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
 
-/** Strip markdown/code noise and clamp length so spoken replies stay crisp and natural. */
+const SPOKEN_REDACTED_RE = /\[REDACTED_(?:KEY|JWT|PRIVATE_KEY|OTP|CARD|SECRET)\]/g;
+
+/** Strip markdown/code noise, enforce Sacred Rule 4 secret/OTP/card redaction, and clamp length for natural speech. */
 export function cleanForSpeech(text, maxChars = 600) {
-  const s = String(text ?? '')
+  const preRedacted = redactSensitiveOutput(String(text ?? ''));
+  const stripped = preRedacted
     .replace(/```[\s\S]*?```/g, ' code block omitted. ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*_`#>~|]/g, ' ')
+    .replace(/[*_`#>~|]/g, ' ');
+  const s = redactSensitiveOutput(stripped)
+    .replace(SPOKEN_REDACTED_RE, 'redacted')
     .replace(/\s+/g, ' ')
     .trim();
   return s.length > maxChars ? `${s.slice(0, maxChars).trim()}...` : s;

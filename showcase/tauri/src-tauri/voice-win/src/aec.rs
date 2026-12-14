@@ -245,16 +245,27 @@ impl EchoCanceller {
         // Overlap-save error: e = mic - y_hat[BLOCK..FFT_N]
         let mut err = [0.0f32; BLOCK];
         let mut err_energy = 0.0f32;
+        let mut y_energy = 0.0f32;
         for i in 0..BLOCK {
-            let e = mic[i] - y_fft[BLOCK + i].re;
+            let y_hat = y_fft[BLOCK + i].re;
+            let e = mic[i] - y_hat;
             err[i] = e;
             err_energy += e * e;
+            y_energy += y_hat * y_hat;
         }
         let err_rms = (err_energy / BLOCK as f32).sqrt();
+        let y_rms = (y_energy / BLOCK as f32).sqrt();
         self.err_rms_smooth = self.err_rms_smooth * 0.8 + err_rms * 0.2;
 
-        // Update filter only when far-end speaker is active AND near-end double-talk isn't dominating.
-        let double_talk = mic_rms > self.ref_rms_smooth * 2.2 + 0.025;
+        // Scale-invariant double-talk detector:
+        // Only freeze weights via predicted-echo comparison once the filter has actually converged
+        // (smoothed residual err_rms_smooth < 0.7 * y_rms) so initial adaptation is never stalled mid-way!
+        let filter_converged = y_rms > 0.004 && self.err_rms_smooth < y_rms * 0.70;
+        let double_talk = if filter_converged {
+            err_rms > y_rms * 0.85 + 0.012
+        } else {
+            mic_rms > self.ref_rms_smooth * 2.2 + 0.025
+        };
         if ref_rms > 0.0015 && !double_talk {
             let mut e_fft = [C32::default(); FFT_N];
             for i in 0..BLOCK {
@@ -279,10 +290,10 @@ impl EchoCanceller {
             }
         }
 
-        // Gentle residual echo attenuation ONLY when speaker is loud and residual looks echo-dominated.
-        // Preserves user barge-in voice cleanly!
-        if self.render_active && !double_talk && err_rms < self.ref_rms_smooth * 0.45 {
-            let gain = (err_rms / (self.ref_rms_smooth * 0.55 + 1e-5)).clamp(0.15, 1.0);
+        // Gentle residual echo attenuation ONLY when learned acoustic echo `y_rms` clearly dominates `err_rms`
+        // (never compares acoustic mic amplitude to raw digital loopback volume).
+        if self.render_active && y_rms > 0.004 && !double_talk && err_rms < y_rms * 0.55 {
+            let gain = (err_rms / (y_rms * 0.65 + 1e-5)).clamp(0.18, 1.0);
             for s in err.iter_mut() {
                 *s *= gain;
             }
@@ -368,5 +379,51 @@ mod tests {
         }
         let barge_rms = (barge_out.iter().map(|s| s * s).sum::<f32>() / barge_out.len() as f32).sqrt();
         assert!(barge_rms > 0.16, "user barge-in voice must survive AEC clearly, got rms={barge_rms:.3}");
+    }
+
+    #[test]
+    fn scale_invariant_double_talk_preserves_quiet_mic_over_loud_digital_loopback() {
+        let mut aec = EchoCanceller::new();
+        // Loud full-scale digital loopback (0.30 RMS) with faint acoustic coupling (0.04x -> 0.012 RMS echo),
+        // simulating typical Windows desktop speakers + laptop mic!
+        let speaker_sample = |i: usize| -> f32 {
+            let t = i as f32 / 16_000.0;
+            0.25 * (2.0 * PI * 240.0 * t).sin() + 0.22 * (2.0 * PI * 610.0 * t).sin()
+        };
+        let delay = 160usize;
+        for c in 0..80 {
+            let base = c * BLOCK;
+            let mut r = [0.0f32; BLOCK];
+            let mut m = [0.0f32; BLOCK];
+            for i in 0..BLOCK {
+                let idx = base + i;
+                r[i] = speaker_sample(idx);
+                m[i] = if idx >= delay { 0.04 * speaker_sample(idx - delay) } else { 0.0 };
+            }
+            aec.push_render(&r);
+            let mut out = Vec::new();
+            aec.process_mic(&m, &mut out);
+        }
+        // Now speak quietly (0.06 amplitude -> ~0.042 RMS, well below raw digital 0.25 RMS!)
+        let mut voice_out = Vec::new();
+        for c in 80..100 {
+            let base = c * BLOCK;
+            let mut r = [0.0f32; BLOCK];
+            let mut m = [0.0f32; BLOCK];
+            for i in 0..BLOCK {
+                let idx = base + i;
+                r[i] = speaker_sample(idx);
+                let echo = 0.04 * speaker_sample(idx - delay);
+                let user = 0.06 * (2.0 * PI * 410.0 * (idx as f32 / 16_000.0)).sin();
+                m[i] = echo + user;
+            }
+            aec.push_render(&r);
+            let mut out = Vec::new();
+            aec.process_mic(&m, &mut out);
+            voice_out.extend_from_slice(&out);
+        }
+        let rms = (voice_out.iter().map(|s| s * s).sum::<f32>() / voice_out.len() as f32).sqrt();
+        // True user RMS is 0.06 / sqrt(2) = 0.0424; must survive > 0.032 without being crushed by digital ref_rms!
+        assert!(rms > 0.032, "quiet user voice must NOT be attenuated by raw digital loopback level, got rms={rms:.4}");
     }
 }

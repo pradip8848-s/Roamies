@@ -24,7 +24,10 @@ import {
   encodeWsFrame,
   escapeSsml,
   parseEdgeBinaryMessage,
+  resolveChromiumVersion,
 } from '../jarvis_tts.mjs';
+import { cleanForSpeech } from '../jarvis_sapi.mjs';
+import { speakable } from '../speech.mjs';
 import {
   isWhisperHallucination,
   stripLeadingWake,
@@ -36,6 +39,7 @@ import { createSecrets } from '../secrets.mjs';
 import { createEdgeBrowserTools, wrapUntrustedText } from '../jarvis_browser_tools.mjs';
 import { matchFastCommand } from '../jarvis_fastpath.mjs';
 import { createTools } from '../tools.mjs';
+import { checkWakeModels, downloadWakeModels } from '../jarvis_wake_models.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-v3-test-'));
 
@@ -328,6 +332,236 @@ try {
     const sideSrc = fs.readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
     assert.ok(sideSrc.includes('ROAMIES_UPSTREAM_UPDATER'), 'Upstream KenKaiii auto-updater overwrite is gated');
     assert.ok(sideSrc.includes('Direct on-screen illustration rule'), 'Direct on-screen draw rule present in prompt');
+    assert.ok(sideSrc.includes("m.type === 'speech_ended'"), 'sidekick handles AUDIO_OVERLAY speech_ended to unblock mic/auto_listen');
+    assert.ok(sideSrc.includes("m.type === 'draw_beat'"), 'sidekick handles per-beat draw_beat narration');
+    assert.ok(sideSrc.includes('drawHoldBuf'), 'sidekick buffers pre-draw TTS preamble so pointer and voice stay in sync');
+    assert.ok(sideSrc.includes("e?.code === 'EPIPE'"), 'sidekick suppresses clean-exit EPIPE uncaught exceptions');
+
+    const mainRs = fs.readFileSync(fileURLToPath(new URL('../../src-tauri/src/main.rs', import.meta.url)), 'utf8');
+    assert.ok(mainRs.includes('is_audio_frame') && mainRs.includes('AUDIO_OVERLAY'), 'main.rs routes BOTH speech and voice audio frames to dedicated AUDIO_OVERLAY');
+    const hostJs = fs.readFileSync(fileURLToPath(new URL('../../../roamies/host.js', import.meta.url)), 'utf8');
+    assert.ok(hostJs.includes("type: 'speech_ended'"), 'host.js forwards voiceOut.onEnded to sidecar');
+    assert.ok(hostJs.includes('!Roamie.ink?.playing'), 'host.js waits for active ink drawing beats before auto_listen');
+    const inkJs = fs.readFileSync(fileURLToPath(new URL('../../../roamies/ink.js', import.meta.url)), 'utf8');
+    assert.ok(inkJs.includes("type: 'draw_beat'"), 'ink.js fires draw_beat at exact beat start');
+    assert.ok(inkJs.includes("getElementById('jarvis-cap')"), 'ink.js de-collides caption pill from #jarvis-cap');
+  }
+
+  // 8. Build #8 TTS preload cache (0-ms draw beat hit) + webAudioPlayingId stop & markWebAudioEnded lifecycle
+  {
+    const uiMsgs = [];
+    let synthCalls = 0;
+    const tts = createJarvisTts({
+      ui: (m) => uiMsgs.push(m),
+      synthesizeImpl: async () => {
+        synthCalls++;
+        return Buffer.alloc(96, 0xcd);
+      },
+    });
+    const preOk = await tts.preload('Here is the front tire.');
+    assert.equal(preOk, true);
+    assert.equal(synthCalls, 1);
+
+    let doneInfo = null;
+    await new Promise((resolve) => {
+      tts.speak('Here is the front tire.', {
+        onDone: (info) => { doneInfo = info; resolve(); },
+      });
+    });
+    assert.equal(synthCalls, 1, 'Preloaded beat sentence hits in-memory MP3 cache with 0 extra TTS calls');
+    assert.equal(doneInfo?.usedWebAudio, true, 'onDone reports usedWebAudio=true for Edge Neural playback');
+    assert.ok(doneInfo?.id, 'onDone reports stream id');
+    assert.equal(tts.isSpeaking(), true, 'isSpeaking stays true while WebAudio is still playing after chunks finish downloading');
+    assert.equal(tts.activeWebAudioId(), doneInfo.id);
+
+    // Mid-sentence interrupt AFTER download finishes must still send { kind: 'voice', stop: true }!
+    uiMsgs.length = 0;
+    tts.stop();
+    assert.ok(uiMsgs.some((m) => m.kind === 'voice' && m.stop === true), 'stop() halts active WebAudio playback even after chunks finished downloading');
+    assert.equal(tts.isSpeaking(), false);
+
+    // Normal completion via AUDIO_OVERLAY speech_ended -> markWebAudioEnded(id)
+    let done2 = null;
+    await new Promise((resolve) => {
+      tts.speak('And here is the front grille.', {
+        onDone: (info) => { done2 = info; resolve(); },
+      });
+    });
+    assert.equal(tts.isSpeaking(), true);
+    assert.equal(tts.markWebAudioEnded(done2.id), true);
+    assert.equal(tts.isSpeaking(), false, 'markWebAudioEnded transitions TTS cleanly to idle');
+  }
+
+  // 9. Build #8 Atomic Neural Wake Pack downloader + draw beatSpeak pre-synthesis
+  {
+    const wakeDir = path.join(tmpDir, 'vad-wake');
+    assert.equal(checkWakeModels(wakeDir).ready, false);
+
+    // Reject tiny/corrupt HTML responses without leaving corrupt files behind
+    await assert.rejects(
+      () => downloadWakeModels(wakeDir, {
+        fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => new Uint8Array(10).buffer }),
+      }),
+      /too small/i,
+    );
+    assert.equal(checkWakeModels(wakeDir).ready, false);
+
+    // Atomic download of all 4 ONNX models + cache-skip on second run
+    let fetches = 0;
+    const miniManifest = [
+      { file: 'silero_vad.onnx', url: 'https://example.test/silero.onnx', minBytes: 16, label: 'Silero' },
+      { file: 'melspectrogram.onnx', url: 'https://example.test/mel.onnx', minBytes: 16, label: 'Mel' },
+      { file: 'embedding_model.onnx', url: 'https://example.test/emb.onnx', minBytes: 16, label: 'Emb' },
+      { file: 'hey_jarvis_v0.1.onnx', url: 'https://example.test/jarvis.onnx', minBytes: 16, label: 'Jarvis' },
+    ];
+    const fakeFetch = async () => {
+      fetches++;
+      return { ok: true, status: 200, arrayBuffer: async () => Buffer.alloc(120_000, 0x55).buffer };
+    };
+    const r1 = await downloadWakeModels(wakeDir, { fetchImpl: fakeFetch, manifest: miniManifest });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.downloaded.length, 4);
+    assert.equal(r1.status.ready, true);
+    assert.equal(fetches, 4);
+    assert.ok(!fs.readdirSync(wakeDir).some((f) => f.endsWith('.tmp')), 'No leftover .tmp files after atomic rename');
+
+    const r2 = await downloadWakeModels(wakeDir, { fetchImpl: fakeFetch, manifest: miniManifest });
+    assert.equal(r2.downloaded.length, 0, 'Already-installed valid ONNX files are skipped');
+    assert.equal(fetches, 4);
+
+    // draw tool emits beatSpeak:true & preloads beat speech when beatSpeakReady() is true
+    const preloaded = [];
+    const uiEvents = [];
+    let inkHooks = null;
+    const noop = async () => {};
+    const bundle = createTools({
+      allowActions: () => false,
+      ui: (ev) => {
+        uiEvents.push(ev);
+        if (ev.kind === 'agent' && ev.e?.type === 'draw') {
+          setTimeout(() => inkHooks?.started(ev.e.id, ev.e.seg), 5);
+        }
+      },
+      ask: noop,
+      openUrl: noop,
+      onCommitments: noop,
+      showList: noop,
+      fmtWhen: String,
+      commitmentsText: () => '',
+      userName: 'Pradip',
+      beatSpeakReady: () => true,
+      preloadSpeech: async (line) => { preloaded.push(line); return true; },
+    });
+    inkHooks = bundle.ink;
+    const drawTool = bundle.tools.find((t) => t.name === 'draw');
+    await drawTool.execute({
+      beats: [
+        { say: 'Here is the front tire.', marks: [{ kind: 'card', heading: 'Front Tire', text: 'All-season tire' }] },
+        { say: 'And here is the grille.', marks: [{ kind: 'card', heading: 'Front Grille', text: 'Radiator intake' }] },
+      ],
+    }, { toolCallId: 'draw-test-1' });
+    const drawEv = uiEvents.find((ev) => ev.kind === 'agent' && ev.e?.type === 'draw');
+    assert.ok(drawEv, 'draw emitted overlay draw event');
+    assert.equal(drawEv.e.beats[0].beatSpeak, true, 'Beat 0 marked for 0-ms beatSpeak sync');
+    assert.equal(drawEv.e.beats[0].voiced, false, 'voiced=false prevents 8-second cross-monitor voiceStart stall');
+    assert.deepEqual(preloaded, ['Here is the front tire.', 'And here is the grille.'], 'Both beats pre-synthesized in parallel');
+  }
+
+  // 10. Super Build #8 combined catches: N9 TTS redaction, N8 403 10-min breaker & config version,
+  //     SHA-256 Wake Pack tamper detection/repair, N2 unconditional audio return, beat_go & pure-renderer invariants
+  {
+    // N9: Sacred Rule 4 — OTP, API key, password, and payment card numbers must NEVER reach TTS audio
+    const sensitiveSamples = [
+      'Your **OTP** is **482910** for login.',
+      'Verification code: 482-910',
+      'Passcode is 4 8 2 9 1 0',
+      'My API key is sk-ant-1234567890abcdefghijklmno',
+      'Card number 4532 1234 5678 9012 expires soon',
+      'The password is MySuperSecret99!',
+    ];
+    for (const raw of sensitiveSamples) {
+      const cleaned = cleanForSpeech(raw);
+      const ssml = buildEdgeSsml(raw);
+      const paid = speakable(raw);
+      for (const out of [cleaned, ssml, paid]) {
+        assert.ok(!/482910|482-910|4 8 2 9 1 0|sk-ant-1234567890|4532 1234 5678 9012|MySuperSecret99/.test(out), `Secret leaked into TTS: ${out}`);
+        assert.ok(/redacted/i.test(out), `TTS output preserves natural redaction notice: ${out}`);
+      }
+    }
+
+    // N8: Configurable Chromium version + HTTP 403 immediately pins SAPI for 10 minutes
+    assert.equal(resolveChromiumVersion('134.0.3124.72'), '134.0.3124.72');
+    assert.equal(resolveChromiumVersion('invalid-ver'), '130.0.2849.68');
+    let breakerCb = null;
+    const fakeSapi403 = {
+      createStream: ({ onStart, onDone } = {}) => ({ push() {}, end() { onStart?.(); onDone?.(); } }),
+      stop: () => {},
+      isSpeaking: () => false,
+    };
+    const tts403 = createJarvisTts({
+      ui: () => {},
+      sapi: fakeSapi403,
+      log: () => {},
+      chromiumVersion: () => '135.0.3179.54',
+      onBreakerChange: (st) => { breakerCb = st; },
+      synthesizeImpl: async () => { throw new Error('edge_tts_http_HTTP/1.1 403 Forbidden'); },
+    });
+    await new Promise((resolve) => tts403.speak('Testing 403 circuit breaker.', { onDone: resolve }));
+    const st = tts403.status();
+    assert.equal(st.circuitOpen, true, '403 opens TTS circuit breaker');
+    assert.equal(st.engine, 'sapi');
+    assert.equal(st.chromiumVersion, '135.0.3179.54');
+    assert.ok(st.breakerUntil - Date.now() >= 590_000, 'HTTP 403 pins offline SAPI for 10 minutes');
+    assert.equal(breakerCb?.circuitOpen, true, 'onBreakerChange callback notified UI');
+
+    // SHA-256 Wake Pack tamper detection & single-file repair
+    const wakeShaDir = path.join(tmpDir, 'vad-wake-sha');
+    const mini4 = [
+      { file: 'silero_vad.onnx', url: 'https://example.test/s.onnx', minBytes: 16, label: 'Silero' },
+      { file: 'melspectrogram.onnx', url: 'https://example.test/m.onnx', minBytes: 16, label: 'Mel' },
+      { file: 'embedding_model.onnx', url: 'https://example.test/e.onnx', minBytes: 16, label: 'Emb' },
+      { file: 'hey_jarvis_v0.1.onnx', url: 'https://example.test/j.onnx', minBytes: 16, label: 'Jarvis' },
+    ];
+    let dlCalls = 0;
+    const mockFetch = async () => {
+      dlCalls++;
+      return { ok: true, status: 200, arrayBuffer: async () => Buffer.alloc(64, 0x42).buffer };
+    };
+    const first = await downloadWakeModels(wakeShaDir, { fetchImpl: mockFetch, manifest: mini4 });
+    assert.equal(first.status.ready, true);
+    assert.equal(Object.keys(first.hashes).length, 4);
+    assert.equal(dlCalls, 4);
+
+    // Tamper with 1 file -> checkWakeModels detects exact corrupt file!
+    fs.writeFileSync(path.join(wakeShaDir, 'silero_vad.onnx'), Buffer.alloc(64, 0x99));
+    const tampered = checkWakeModels(wakeShaDir, { manifest: mini4, verifyHashes: true });
+    assert.equal(tampered.ready, false);
+    assert.deepEqual(tampered.corrupt, ['silero_vad.onnx']);
+    // Re-running downloadWakeModels repairs ONLY the 1 corrupted file!
+    const repaired = await downloadWakeModels(wakeShaDir, { fetchImpl: mockFetch, manifest: mini4 });
+    assert.equal(repaired.status.ready, true);
+    assert.deepEqual(repaired.downloaded, ['silero_vad.onnx']);
+    assert.equal(dlCalls, 5);
+
+    // Source invariants across Rust shell, overlays, and sidecar
+    const mainRs = fs.readFileSync(fileURLToPath(new URL('../../src-tauri/src/main.rs', import.meta.url)), 'utf8');
+    assert.ok(mainRs.includes('re-elected audio overlay'), 'N2: main.rs re-elects surviving overlay when AUDIO_OVERLAY disappears');
+    assert.ok(mainRs.includes('NEVER fall through to the multi-monitor broadcast loop'), 'N2: audio frames unconditionally return');
+    assert.ok(mainRs.includes('"voice_state" | "beat_go"'), 'main.rs broadcasts voice_state and beat_go');
+
+    const hostJs = fs.readFileSync(fileURLToPath(new URL('../../../roamies/host.js', import.meta.url)), 'utf8');
+    assert.ok(hostJs.includes('lastVoiceSeq'), 'host.js rejects stale voice_state seq values');
+    assert.ok(hostJs.includes("m.kind === 'beat_go'"), 'host.js forwards beat_go to Roamie.ink');
+    assert.ok(!/const done = !externalSpeaking/.test(hostJs), 'host.js makes externalSpeaking display-only (breaks Deadlock A structurally)');
+
+    const inkJs = fs.readFileSync(fileURLToPath(new URL('../../../roamies/ink.js', import.meta.url)), 'utf8');
+    assert.ok(inkJs.includes('beatGo: onBeatGo'), 'ink.js exposes beatGo for event-driven narration lockstep');
+    assert.ok(inkJs.includes('getBoundingClientRect'), 'ink.js measures live #jarvis-cap height for DPI-safe caption de-collision');
+
+    const sideSrc = fs.readFileSync(fileURLToPath(new URL('../sidekick.mjs', import.meta.url)), 'utf8');
+    assert.ok(sideSrc.includes('createVoiceTurnFsm'), 'sidekick.mjs integrates Single-Source Voice-Turn FSM');
+    assert.ok(sideSrc.includes('armDrawHoldTimer') && sideSrc.includes('240'), 'sidekick.mjs enforces 240-char + 2.5s pre-draw holdback cap');
+    assert.ok(sideSrc.includes("process.on('SIGTERM'"), 'sidekick.mjs disposes workers cleanly on SIGTERM');
   }
 
   console.log('jarvis v3 architecture tests: all passed');

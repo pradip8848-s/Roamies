@@ -304,8 +304,10 @@ export function redactSensitiveOutput(text) {
   s = s.replace(/\b(?:sk-[a-zA-Z0-9_-]{20,}|sk-ant-[a-zA-Z0-9_-]{20,}|sk-or-[a-zA-Z0-9_-]{20,}|nvapi-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_KEY]');
   s = s.replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]');
   s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
-  // OTP / verification / security codes (4-8 digits next to OTP keywords)
-  s = s.replace(/(\b(?:otp|one[- ]time(?: pass)?code|verification code|security code|passcode|pin)\b[^\n\d]{0,20})\b\d{4,8}\b/gi, '$1[REDACTED_OTP]');
+  // OTP / verification / security codes (4-8 digits, plain, hyphenated like 482-910, or spaced like 4 8 2 9 1 0)
+  s = s.replace(/(\b(?:otp|one[- ]time(?: pass)?code|verification code|security code|passcode|pin)\b[^\n\d]{0,24})(?:\b\d{4,8}\b|\b\d{3}[ -]\d{3}\b|\b(?:\d[ -]){3,7}\d\b)/gi, '$1[REDACTED_OTP]');
+  // Explicit password / secret / CVV assignments
+  s = s.replace(/(\b(?:password|passwd|secret|cvv|cvc)\b\s*(?:is|:|=)\s*)([^\s,;."']{3,})/gi, '$1[REDACTED_SECRET]');
   // 16-digit payment card numbers (spaced or dashed)
   s = s.replace(/\b(?:\d{4}[ -]?){3}\d{4}\b/g, '[REDACTED_CARD]');
   return s;

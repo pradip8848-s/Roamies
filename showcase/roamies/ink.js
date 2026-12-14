@@ -1971,17 +1971,82 @@
   Object.assign(cap.style, { position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)', maxWidth: 'min(720px, 80vw)', padding: '8px 16px', font: `500 13px ${MONO}`, color: TEXT, background: GLASS, border: `1.5px solid ${ACC}`, boxShadow: `0 0 12px ${rgba(ACC, 0.45)}`, borderRadius: '2px', opacity: '0', transition: 'opacity .2s', pointerEvents: 'none', textAlign: 'center', zIndex: '5' });
   const mountCap = () => document.body.appendChild(cap);
   if (document.body) mountCap(); else document.addEventListener('DOMContentLoaded', mountCap);
-  const caption = { show(text) { cap.style.bottom = `${(R.safe?.bottom ?? 0) + 18}px`; cap.textContent = text; cap.style.opacity = text ? '1' : '0'; }, hide() { cap.style.opacity = '0'; } };
+  const caption = {
+    show(text) {
+      const jcap = document.getElementById('jarvis-cap');
+      let offset = 18;
+      if (jcap && jcap.classList.contains('show')) {
+        const rect = jcap.getBoundingClientRect?.();
+        const h = rect && Number.isFinite(rect.height) && rect.height > 0 ? Math.ceil(rect.height) : 64;
+        offset = Math.max(84, h + 28);
+      }
+      cap.style.bottom = `${(R.safe?.bottom ?? 0) + offset}px`;
+      cap.textContent = text;
+      cap.style.opacity = text ? '1' : '0';
+    },
+    hide() { cap.style.opacity = '0'; },
+  };
+
+  // Event-driven beat_go choreography: lets Free Edge Neural / SAPI narration finish each beat in exact lockstep
+  // without cutting off long beats mid-sentence OR sitting in dead air after short beats finish.
+  const beatDone = new Set();
+  const beatWaiters = new Map();
+  const beatKey = (id, beat) => `${id}:${beat}`;
+  function onBeatGo(m) {
+    if (!m || m.id == null || m.beat == null) return;
+    const k = beatKey(m.id, m.beat);
+    beatDone.add(k);
+    if (beatDone.size > 64) beatDone.delete(beatDone.values().next().value);
+    const waiters = beatWaiters.get(k);
+    if (waiters) {
+      beatWaiters.delete(k);
+      for (const fn of waiters) fn();
+    }
+  }
+  function clearBeatSync() {
+    beatDone.clear();
+    for (const waiters of beatWaiters.values()) for (const fn of waiters) fn();
+    beatWaiters.clear();
+  }
+  function waitBeatGo(id, beat, maxSec, t0, gen) {
+    const k = beatKey(id, beat);
+    if (beatDone.has(k) || gen !== G.gen) return Promise.resolve();
+    const remainMs = Math.max(80, Math.round((t0 + maxSec - now()) * 1000));
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(genTick);
+        const list = beatWaiters.get(k);
+        if (list) {
+          const next = list.filter((x) => x !== done);
+          if (next.length) beatWaiters.set(k, next); else beatWaiters.delete(k);
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, remainMs);
+      const genTick = setInterval(() => { if (gen !== G.gen) done(); }, 100);
+      const list = beatWaiters.get(k) ?? [];
+      list.push(done);
+      beatWaiters.set(k, list);
+    });
+  }
 
   // ---------------------------------------------------------------- pacing: each line on the voice clock
   // Spoken lines: the marks are released across the line from when its audio starts (voice-out.js learns how many
   // characters a second the voice says); text only, about 2.6 words a second.
   const cps = () => R.voiceOut?.cps?.() ?? 15;
-  // A slow connection can take several seconds to start the voice (#143): the drawing waits for it rather than running
-  // ahead. P: how much of the reply had played when the drawing's lines began.
+  // A slow connection can take a moment to start the voice (#143): wait briefly, capped at 1.8s so multi-monitor
+  // AUDIO_OVERLAY setups never freeze a drawing waiting for local R.voiceOut.
   async function voiceStart(clock) {
     const t0 = now();
-    while (now() - t0 < 8) { if (R.voiceOut?.playing()) { clock.P = R.voiceOut.played?.() ?? null; return now(); } await sleep(50); }
+    while (now() - t0 < 8) {
+      if (R.voiceOut?.playing()) { clock.P = R.voiceOut.played?.() ?? null; return now(); }
+      if (window.ROAMIE_MON && now() - t0 >= 1.8) break;
+      await sleep(50);
+    }
     return now();
   }
   // Until the voice has said `chars` of the drawing's lines, by the audio that has actually played, so a voice that
@@ -2012,8 +2077,9 @@
   }
   async function runBeat(b, e, clock, gen) {
     const voiced = b.voiced && clock.T != null, chars = String(b.caption ?? '').length, said = clock.before;
+    const words = String(b.caption ?? '').split(/\s+/).filter(Boolean).length;
     const est = voiced ? Math.max(now(), clock.T + said / cps()) : now();
-    const dur = voiced ? Math.max(1.2, chars / cps()) : Math.max(1.6, String(b.caption ?? '').split(/\s+/).filter(Boolean).length / 2.6);
+    const dur = voiced ? Math.max(1.2, chars / cps()) : b.beatSpeak ? Math.max(1.4, words / 2.65 + 0.35) : Math.max(1.6, words / 2.6);
     clock.before += chars + 1;
     if (voiced) await untilSaid(said, clock, est, gen); else await until_(est, gen);
     if (gen !== G.gen) return;
@@ -2024,6 +2090,10 @@
     if (penApi()) penApi().speed = late > 0.4 ? clamp(1 + late / 2, 1, 2.5) : 1;
     const t0 = now() - late;
     caption.show(b.caption);
+    // Synchronized per-beat speech: fire narration at the exact instant the pointer begins this beat's marks!
+    if (b.beatSpeak && b.caption) {
+      R.ink.send?.({ type: 'draw_beat', id: e.id, beat: b.n, say: b.caption });
+    }
     upcoming = b.marks.filter((m) => m.at?.rect && SCREEN_MARKS[m.kind]).map((m) => grow(rectOf(m), 4));
     const ctx = { num: 0 }, made = [];
     for (const [i, m] of b.marks.entries()) {
@@ -2037,7 +2107,12 @@
       if (gen !== G.gen) { if (m.part) fadeOut(marks.filter((q) => q.alive && q.part === m.part), 0.2); return; }
     }
     upcoming = [];
-    await until_(t0 + dur, gen);
+    if (b.beatSpeak && b.caption) {
+      const capSec = Math.max(dur + 2.5, Math.min(18, words * 0.65 + 3.0));
+      await waitBeatGo(e.id, b.n, capSec, t0, gen);
+    } else {
+      await until_(t0 + dur, gen);
+    }
     // A deep card closes when the next opens (#143): written replies keep it up long enough to read, and longer while
     // the pointer rests on it (up to a minute). Spoken ones follow the voice, which is saying the next line.
     if (b.read && !voiced) {
@@ -2127,6 +2202,7 @@
   }
   function stop() {
     G.gen++; G.q.length = 0; caption.hide();
+    clearBeatSync();
     G.wait = null; R.ink.invoke?.('ink_wait', { on: false });
     if (G.held) { G.held = false; penApi()?.release(); }
     for (const f of G.idle.splice(0)) f();
@@ -2422,5 +2498,7 @@
     sidebarChanged: () => touch(0.5),
     // A drawn list's items after the user added or edited one (the sidecar sends them back).
     listItems(part, items) { if (Array.isArray(items)) lists.get(part)?.(items.map(String)); },
+    // Event-driven beat advancement from sidekick.mjs once beat narration finishes playing.
+    beatGo: onBeatGo,
   };
 })();

@@ -11,6 +11,7 @@
   if (Roamie.ink) { Roamie.ink.send = send; Roamie.ink.invoke = (cmd, args) => invoke(cmd, args).catch(() => {}); }
   // The agents' corner (agent-home.js): Stop, Allow, file tiles and Open folder go to the sidecar.
   if (Roamie.agentHome) Roamie.agentHome.send = send;
+  if (Roamie.voiceOut) Roamie.voiceOut.onEnded = (id, reason = 'ended') => send({ type: 'speech_ended', id, reason });
   window.__roamieClick = (x, y) => Roamie.ink?.click(x, y);
 
   window.__roamieSafe = (s) => Roamie.setSafe?.(s);
@@ -290,6 +291,7 @@
   })();
 
   let externalSpeaking = false;
+  let lastVoiceSeq = 0;
   let monActive = window.ROAMIE_MON_ACTIVE !== false;
 
   // ---------- agent events -> body language ----------
@@ -327,8 +329,8 @@
     return w ? w[0].toUpperCase() + w.slice(1) : 'Working';
   };
   const endTalk = () => { speech?.end(); thought?.end(); speech = thought = null; };
-  // Auto-listen: a spoken question answered with a question. Once the bubble has typed it out and the voice has said
-  // it, and a short pause, the mic opens hands-free. Anything the user does first drops it.
+  // Auto-listen: pure renderer reporter. Once the bubble has typed out and any active ink drawing finishes,
+  // report readiness to sidekick.mjs; the sidecar Voice-Turn FSM gates mic opening on speech_ended (never externalSpeaking).
   let autoListen = null;
   const dropAutoListen = () => { if (autoListen) { clearInterval(autoListen.t); autoListen = null; } };
   function waitThenListen(l) {
@@ -337,24 +339,27 @@
     me.t = setInterval(() => {
       if (autoListen !== me) return;
       if (Date.now() - t0 > 90_000 || ask) return dropAutoListen();
-      const done = !externalSpeaking && !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(l.speech) : true);
+      // externalSpeaking is display-only: sidekick.mjs Voice-Turn FSM owns speech completion and queues pendingAutoListen!
+      const voiceDone = !l.speech || !Roamie.voiceOut || Roamie.voiceOut.finished(l.speech);
+      const done = !Roamie.ink?.playing && !getAgent()?.typing() && voiceDone;
       if (!done) { me.quietAt = 0; return; }
       me.quietAt ||= Date.now();
       if (Date.now() - me.quietAt < 350) return;
       dropAutoListen();
-      if (monActive) captionBar.setState('Listening…', 'listening');
+      if (monActive && !externalSpeaking) captionBar.setState('Listening…', 'listening');
       send({ type: 'auto_listen', turn: l.turn });
     }, 100);
     autoListen = me;
   }
 
-  // Wake word: once a reply has been typed out and said, the sidecar may listen for "Hey Roamies" again.
+  // Wake word: report once UI typing/drawing finishes; sidecar Voice-Turn FSM gates wake release on audio end.
   let saidWatch = null;
   function reportSaid(rid) {
     clearInterval(saidWatch);
     const t0 = Date.now();
     saidWatch = setInterval(() => {
-      const done = !externalSpeaking && !getAgent()?.typing() && (Roamie.voiceOut ? Roamie.voiceOut.finished(rid) : true);
+      const voiceDone = !rid || !Roamie.voiceOut || Roamie.voiceOut.finished(rid);
+      const done = !Roamie.ink?.playing && !getAgent()?.typing() && voiceDone;
       if (!done && Date.now() - t0 < 90_000) return;
       clearInterval(saidWatch); saidWatch = null;
       send({ type: 'reply_said' });
@@ -775,7 +780,18 @@
   window.__roamieHost = (m) => {
     if (monActive || m.kind === 'hands' || (m.kind === 'agent' && m.e?.type === 'draw')) Roamie.wake?.(); // inactive monitors stay asleep on passive broadcasts
     if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on dedicated audio overlay, even while cursor changes screens
+    if (m.kind === 'beat_go') { Roamie.ink?.beatGo?.(m); return; }
     if (m.kind === 'volume') { Roamie.voiceOut?.setVolume(m.v); if (Roamie.sfx) Roamie.sfx.volume = m.v; return; }
+    if (m.kind === 'voice_state') {
+      if (Number.isFinite(m.seq) && m.seq < lastVoiceSeq) return;
+      if (Number.isFinite(m.seq)) lastVoiceSeq = m.seq;
+      externalSpeaking = !!m.speaking;
+      if (monActive) {
+        if (externalSpeaking) captionBar.setState('JARVIS speaking… (say anything or press Esc to interrupt)', 'speaking');
+        else if (!responding && !hearing) captionBar.done('Ready — Listening for "Hey JARVIS"');
+      }
+      return;
+    }
     if (m.kind === 'tts_state') {
       externalSpeaking = !!m.speaking;
       if (monActive) {

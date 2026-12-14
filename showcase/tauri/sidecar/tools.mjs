@@ -296,7 +296,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {}, jarvis = null, taint = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, beatSpeakReady = () => false, preloadSpeech = () => Promise.resolve(false), onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Roamies isn\'t running.' }), workdir = HOME, own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, jobs = null, skills = null, saveAvatarPin = () => {}, jarvis = null, taint = null }) {
   // Relative paths (and run_command) start in workdir: ~/Roamies for the chat, its own folder for an agent.
   const at = (p) => { const s = String(p ?? ''); return /^~(?=$|\/|\\)/.test(s) || path.isAbsolute(s) || /^[a-z]:[\\/]/i.test(s) ? s : path.join(workdir, s); };
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
@@ -744,7 +744,28 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         for (const b of seg) for (const m of b.marks) if (m.kind === 'quiz' && m.part) quizzes.set(m.part, m);
         for (const b of seg) for (const m of b.marks) if (m.kind === 'list' && m.part) lists.set(m.part, m);
         // A deep card is closed by the next one, so each but the last says how long its words take to read (#143).
-        const out = seg.map((b, j) => ({ ...b, n: sg.from + j + 1, caption: plain(b.say), voiced: !!speak(b.say), ...(args.deep && sg.from + j + 1 < beats.length ? { read: readSecs(b.marks) } : {}) }));
+        const useBeatSync = !!beatSpeakReady();
+        const out = seg.map((b, j) => {
+          const cap = plain(b.say);
+          const v = useBeatSync ? false : !!speak(b.say);
+          return {
+            ...b,
+            n: sg.from + j + 1,
+            caption: cap,
+            voiced: v,
+            ...(useBeatSync && cap ? { beatSpeak: true } : {}),
+            ...(args.deep && sg.from + j + 1 < beats.length ? { read: readSecs(b.marks) } : {}),
+          };
+        });
+        if (useBeatSync) {
+          const caps = out.map((b) => b.caption).filter(Boolean);
+          if (caps.length) {
+            // Pre-synthesize Beat 0 right away (250 ms cap) and remaining beats in background for 0-ms audio-pointer lockstep!
+            const p0 = Promise.resolve(preloadSpeech(caps[0])).catch(() => false);
+            for (let i = 1; i < caps.length; i++) Promise.resolve(preloadSpeech(caps[i])).catch(() => false);
+            await Promise.race([p0, new Promise((res) => setTimeout(res, 250))]);
+          }
+        }
         said.push(...out.map((b) => b.caption));
         ui({ kind: 'agent', e: { type: 'draw', id, seg: k, beats: out, edits: k ? [] : edits, last: k === segs.length - 1, win, ...(winPx ? { winPx } : {}), busy: k ? [] : busy, ...(opts.fade ? { fade: opts.fade } : {}), ...(args.deep ? { deep: true } : {}) } });
         // The first beat must show; later ones queue behind it on the overlay without holding this up.

@@ -47,14 +47,22 @@
   const stop = () => {
     if (id) isOver(id);
     id = null; endAt = 0;
+    if (R.voiceOut) R.voiceOut._endedId = null;
     if (!ac || !live.length) return;
     const t = ac.currentTime, old = live; live = [];
     out.gain.cancelScheduledValues(t); out.gain.setValueAtTime(out.gain.value, t); out.gain.linearRampToValueAtTime(0, t + 0.04);
-    for (const s of old) { try { s.stop(t + 0.05); } catch { /* not started */ } }
+    for (const s of old) { s.onended = null; try { s.stop(t + 0.05); } catch { /* not started */ } }
   };
 
   let decodeChain = Promise.resolve();
   let pendingDecodes = 0;
+
+  const notifyEnded = (rid, reason = 'ended') => {
+    if (rid == null || rid !== id || !over.has(rid) || pendingDecodes > 0 || live.length > 0) return;
+    if (R.voiceOut._endedId === rid) return;
+    R.voiceOut._endedId = rid;
+    try { R.voiceOut.onEnded?.(rid, reason); } catch { /* ignore */ }
+  };
 
   const scheduleBuffer = (a, b, rid) => {
     if (rid !== id) return;
@@ -69,7 +77,10 @@
     const at = Math.max(endAt, now + cushion);
     s.start(at); endAt = at + b.duration; secs += b.duration; sched.push([at, b.duration]);
     live.push(s);
-    s.onended = () => { live = live.filter((x) => x !== s); };
+    s.onended = () => {
+      live = live.filter((x) => x !== s);
+      if (live.length === 0) notifyEnded(rid, 'ended');
+    };
   };
 
   const play = (m) => {
@@ -83,25 +94,36 @@
     const a = ctx();
     if (m.id !== id) { stop(); id = m.id; secs = 0; sched = []; if (!late) lead = Math.max(LEAD, lead * 0.75); late = false; }
     const rid = m.id;
-    const raw = atob(m.audio);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    let bytes;
+    try {
+      const raw = atob(m.audio);
+      bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    } catch {
+      notifyEnded(rid, 'error');
+      return;
+    }
     pendingDecodes++;
     decodeChain = decodeChain.then(async () => {
+      let decodeFailed = false;
       try {
         if (rid !== id) return;
         const decoded = await a.decodeAudioData(bytes.buffer.slice(0));
         if (rid !== id) return;
         scheduleBuffer(a, decoded, rid);
-      } catch { /* ignore malformed chunk */ }
-      finally {
+      } catch {
+        decodeFailed = true;
+      } finally {
         pendingDecodes = Math.max(0, pendingDecodes - 1);
+        if (pendingDecodes === 0 && live.length === 0) notifyEnded(rid, decodeFailed ? 'error' : 'ended');
       }
     });
   };
 
   let vol = null, volume = 1;
   R.voiceOut = {
+    onEnded: null,
+    _endedId: null,
     setVolume(v) { volume = Number.isFinite(Number(v)) ? Math.max(0, Math.min(1, Number(v))) : 1; if (vol) vol.gain.value = volume; },
     handle(m) {
       if (m.stop) return stop();
@@ -114,6 +136,7 @@
         decodeChain.then(() => {
           isOver(m.id);
           if (m.id === id && m.chars > 20 && secs > 1) rate = Math.min(30, Math.max(8, rate * 0.6 + (m.chars / secs) * 0.4));
+          notifyEnded(m.id, 'ended');
         });
         return;
       }

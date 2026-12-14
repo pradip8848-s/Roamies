@@ -36,7 +36,7 @@ use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -133,7 +133,7 @@ fn transcribe(asr: &mut ParakeetTDT, audio: Vec<f32>) -> String {
     }
 }
 
-fn spawn_engine(dir: PathBuf, tx: Sender<Ev>) -> (Sender<Job>, thread::JoinHandle<()>) {
+fn spawn_engine(dir: PathBuf, tx: SyncSender<Ev>) -> (Sender<Job>, thread::JoinHandle<()>) {
     let (jtx, jrx) = mpsc::channel::<Job>();
     let handle = thread::spawn(move || {
         let mut asr = match load_model(&dir) {
@@ -196,8 +196,8 @@ const BARGE_PREROLL: f64 = 0.40;
 // background can keep the level up, but it doesn't keep adding to what was said (#64).
 const STALE_ENDS: f64 = 4.0;
 // Wake listening keeps this much sound while nobody talks, and starts what's said this far before the voice was heard.
-const WAKE_KEEP: f64 = 0.5;
-const WAKE_PREROLL: f64 = 0.3;
+const WAKE_KEEP: f64 = 0.75;
+const WAKE_PREROLL: f64 = 0.55;
 // Something said is read once for the phrase: at its first pause, or this long after it started (the phrase has to
 // come first, so a longer read wouldn't find it anyway).
 const WAKE_PAUSE: f64 = 0.45;
@@ -326,6 +326,8 @@ struct Voice {
     wake_started_at: f64,
     wake_drops: usize,
     zombie_retries: usize,
+    mic_muted_logged: bool,
+    last_drop_log: f64,
     // Speaker barge-in state (Phase::Speaking)
     speaking_started_at: f64,
     barge_run: f64,
@@ -334,16 +336,17 @@ struct Voice {
     utter_at: f64,
     utter_read: bool,
     early_wake_read: bool,
+    mid_wake_read: bool,
     wake_reading: bool,
     // This take was started by the phrase, which took this many words: they aren't part of what was said.
     woke: bool,
     wake_words: usize,
-    tx: Sender<Ev>,
+    tx: SyncSender<Ev>,
     t0: Instant,
 }
 
 impl Voice {
-    fn new(engine: Option<Sender<Job>>, test_audio: Option<PathBuf>, tx: Sender<Ev>) -> Voice {
+    fn new(engine: Option<Sender<Job>>, test_audio: Option<PathBuf>, tx: SyncSender<Ev>) -> Voice {
         Voice {
             phase: Phase::Idle,
             chord: keys::mask(&["control".into(), "option".into()]).expect("default chord"),
@@ -392,12 +395,15 @@ impl Voice {
             wake_started_at: 0.0,
             wake_drops: 0,
             zombie_retries: 0,
+            mic_muted_logged: false,
+            last_drop_log: 0.0,
             speaking_started_at: 0.0,
             barge_run: 0.0,
             utter: None,
             utter_at: 0.0,
             utter_read: false,
             early_wake_read: false,
+            mid_wake_read: false,
             wake_reading: false,
             woke: false,
             wake_words: 0,
@@ -420,7 +426,7 @@ impl Voice {
         if self.phase == Phase::Wake {
             self.stop_wake();
         } else if self.phase == Phase::Speaking {
-            self.stop_speaking();
+            self.stop_speaking(false);
         } else if self.phase != Phase::Idle {
             self.cancel();
         }
@@ -431,18 +437,34 @@ impl Voice {
 
     fn tick(&mut self) {
         let now = self.now();
-        // Watchdog for Windows WASAPI zombie streams (sleep/wake, BT HFP switch, Zoom takeover)
+        // Watchdog for Windows WASAPI zombie streams (stalled callbacks after sleep/wake or BT/Zoom switch),
+        // hardware-mute state (logged cleanly once without reopening), and 1 Hz RT drop counter diagnostics.
         if self.test_audio.is_none() {
             if let Some(src) = &self.source {
+                let muted = src.health.is_muted();
+                if muted && !self.mic_muted_logged {
+                    self.mic_muted_logged = true;
+                    log("microphone appears hardware-muted (all-zero audio stream; keeping stream open)");
+                } else if !muted && self.mic_muted_logged {
+                    self.mic_muted_logged = false;
+                    log("microphone unmuted (audio resumed)");
+                }
+                if now - self.last_drop_log >= 1.0 {
+                    self.last_drop_log = now;
+                    let (buf_d, ch_d, aec_s) = src.health.take_drops();
+                    if buf_d > 0 || ch_d > 0 || aec_s > 0 {
+                        log(&format!("audio RT drops (1s): buf={buf_d} channel={ch_d} aec_skip={aec_s}"));
+                    }
+                }
                 if src.health.is_zombie() {
-                    log("audio stream zombie detected (stalled callbacks / zero-buffer streak) — rebuilding");
+                    log("audio stream zombie detected (callbacks stalled >2.8s) — rebuilding");
                     let prev_phase = self.phase;
                     self.stop_audio();
                     match prev_phase {
                         Phase::Wake => {
                             self.phase = Phase::Idle;
                             self.zombie_retries = self.zombie_retries.saturating_add(1);
-                            let wait = [2.0, 5.0, 10.0][(self.zombie_retries - 1).min(2)];
+                            let wait = [3.0, 6.0, 15.0, 30.0][(self.zombie_retries - 1).min(3)];
                             self.wake_retry_at = now + wait;
                             self.emit_wake_state("backoff");
                         }
@@ -517,7 +539,7 @@ impl Voice {
             Phase::Speaking => {
                 if chord && !prev && !self.blocked {
                     emit(json!({ "type": "barge_in", "trigger": "chord" }));
-                    self.stop_speaking();
+                    self.stop_speaking(false);
                     self.arm(now);
                 }
             }
@@ -645,6 +667,7 @@ impl Voice {
         };
         self.source = Some(started?);
         self.zombie_retries = 0;
+        self.mic_muted_logged = false;
         Ok(())
     }
 
@@ -658,6 +681,7 @@ impl Voice {
 
     fn stop_audio(&mut self) {
         self.source = None;
+        self.mic_muted_logged = false;
     }
 
     // While listening: re-read the whole take now and then, for live text and pause detection.
@@ -796,6 +820,7 @@ impl Voice {
                 self.utter_at = now;
                 self.utter_read = false;
                 self.early_wake_read = false;
+                self.mid_wake_read = false;
             }
         }
         let floor_thresh = self.floor.voice_min().min(SPEECH_LEVEL);
@@ -822,6 +847,7 @@ impl Voice {
             self.utter = None;
             self.utter_read = false;
             self.early_wake_read = false;
+            self.mid_wake_read = false;
             self.wake_reading = false;
             self.buf.lock().unwrap().clear();
         }
@@ -839,14 +865,40 @@ impl Voice {
         log("barge-in: listening with AEC while JARVIS speaks");
     }
 
-    fn stop_speaking(&mut self) {
+    fn stop_speaking(&mut self, keep_wake_warm: bool) {
         if self.phase != Phase::Speaking {
             return;
         }
-        self.stop_audio();
-        self.buf.lock().unwrap().clear();
-        self.phase = Phase::Idle;
         self.barge_run = 0.0;
+        self.buf.lock().unwrap().clear();
+        // Keep the WASAPI mic stream warm across Speaking -> Wake so the Windows tray mic icon never drops out
+        // and the user can immediately say "Hey Jarvis" after a reply with 0 ms device-reopen latency!
+        if keep_wake_warm
+            && self.wake_on
+            && !self.wake_hold
+            && self.source.is_some()
+            && (self.engine.is_some() || self.oww.is_some())
+        {
+            let now = self.now();
+            self.phase = Phase::Wake;
+            self.take += 1;
+            self.best.clear();
+            self.woke = false;
+            self.utter = None;
+            self.utter_read = false;
+            self.early_wake_read = false;
+            self.mid_wake_read = false;
+            self.wake_reading = false;
+            self.wake_cooldown_until = 0.0;
+            self.voice_at = now;
+            self.heard_at = now;
+            self.emit_wake_state("listening");
+            log("barge-in ended -> resumed wake warmly");
+            return;
+        }
+        self.wake_cooldown_until = 0.0;
+        self.stop_audio();
+        self.phase = Phase::Idle;
     }
 
     fn tick_speaking(&mut self) {
@@ -899,6 +951,7 @@ impl Voice {
         self.utter = None;
         self.utter_read = false;
         self.early_wake_read = false;
+        self.mid_wake_read = false;
         self.wake_reading = false;
         self.woke = true;
         self.wake_words = 0;
@@ -975,14 +1028,43 @@ impl Voice {
         emit(json!({ "type": "state", "state": "idle", "cancelled": true }));
     }
 
-    /// Start listening hands-free without a key press (after an area snap). Ends on a pause or a tap.
+    /// Start listening hands-free without a key press (auto-listen, area snap, or toggle). Ends on a pause or a tap.
+    /// Reuses an already-open WASAPI mic stream from Wake or Speaking to avoid a 300ms device reopen gap & tray mic blink!
     fn listen_now(&mut self, wait: Option<f64>) {
+        let now = self.now();
+        self.wake_cooldown_until = 0.0;
+        if matches!(self.phase, Phase::Wake | Phase::Speaking) && self.source.is_some() {
+            self.buf.lock().unwrap().clear();
+            self.utter = None;
+            self.utter_read = false;
+            self.early_wake_read = false;
+            self.mid_wake_read = false;
+            self.wake_reading = false;
+            self.barge_run = 0.0;
+            self.woke = false;
+            self.wake_words = 0;
+            self.nothing_wait = wait.unwrap_or(8.0).clamp(3.0, 15.0);
+            self.chord_at = now;
+            self.best.clear();
+            self.last_audio_file = None;
+            self.spoke = false;
+            self.needs_voice = false;
+            self.voice_run = 0.0;
+            self.last_level = now;
+            self.take += 1;
+            self.reading = false;
+            self.read_len = 0;
+            self.heard_len = 0;
+            self.phase = Phase::HandsFree;
+            self.blocked = true;
+            self.show_listening("handsfree", now);
+            return;
+        }
         self.stop_wake();
-        self.stop_speaking();
+        self.stop_speaking(false);
         if self.phase != Phase::Idle {
             return;
         }
-        let now = self.now();
         self.arm(now);
         self.nothing_wait = wait.unwrap_or(8.0).clamp(3.0, 15.0);
         self.phase = Phase::HandsFree;
@@ -1011,7 +1093,7 @@ impl Voice {
     /// Roamies saw its show/hide shortcut: that chord press was a shortcut, not a request to talk.
     fn external_cancel(&mut self) {
         if self.phase == Phase::Speaking {
-            self.stop_speaking();
+            self.stop_speaking(false);
         } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
             self.cancel();
         }
@@ -1078,6 +1160,7 @@ impl Voice {
         self.utter = None;
         self.utter_read = false;
         self.early_wake_read = false;
+        self.mid_wake_read = false;
         self.wake_reading = false;
         self.voice_at = now;
         self.heard_at = now;
@@ -1116,11 +1199,12 @@ impl Voice {
         self.utter = None;
         self.utter_read = false;
         self.early_wake_read = false;
+        self.mid_wake_read = false;
         self.wake_reading = false;
         self.best.clear();
     }
 
-    // Reads each thing said quickly (including an early 0.65s streaming probe for continuous speech),
+    // Reads each thing said quickly (early 0.65s + mid 1.45s streaming probes for continuous speech),
     // and keeps only the last moment of sound while nobody talks.
     fn tick_wake(&mut self, now: f64) {
         let quiet = now - self.voice_at >= WAKE_PAUSE;
@@ -1129,11 +1213,14 @@ impl Voice {
             if !self.utter_read && !self.wake_reading {
                 let final_due = quiet || elapsed >= WAKE_LONGEST;
                 let early_due = !self.early_wake_read && elapsed >= 0.65;
-                if final_due || early_due {
+                let mid_due = self.early_wake_read && !self.mid_wake_read && elapsed >= 1.45;
+                if final_due || early_due || mid_due {
                     if final_due {
                         self.utter_read = true;
-                    } else {
+                    } else if early_due {
                         self.early_wake_read = true;
+                    } else {
+                        self.mid_wake_read = true;
                     }
                     if let Some(engine) = &self.engine {
                         let audio = {
@@ -1151,6 +1238,7 @@ impl Voice {
                 self.utter = None;
                 self.utter_read = false;
                 self.early_wake_read = false;
+                self.mid_wake_read = false;
             }
         }
         // Read and not the phrase (or nothing being said): trim old audio without shredding active unprobed speech.
@@ -1217,7 +1305,7 @@ impl Voice {
                     log(&format!("mic: {}", id.as_deref().unwrap_or("default")));
                     *audio::CHOSEN.lock().unwrap() = id;
                     self.stop_wake(); // wake listening starts again on the new mic
-                    self.stop_speaking();
+                    self.stop_speaking(false);
                 }
                 Some("wake") => self.set_wake(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("wake_name") => {
@@ -1234,12 +1322,15 @@ impl Voice {
                     if on && barge_in {
                         self.start_speaking(now);
                     } else {
-                        self.stop_speaking();
+                        self.stop_speaking(true);
                     }
                 }
                 Some("load_wake_models") => {
                     if let Some(dir) = msg.get("dir").and_then(Value::as_str) {
                         self.load_wake_models(Path::new(dir));
+                        if let Some(oww) = self.oww.as_mut() {
+                            oww.set_threshold((0.72 - 0.32 * self.floor.sensitivity) as f32);
+                        }
                         emit(json!({
                             "type": "wake_models",
                             "silero_vad": self.silero.is_some(),
@@ -1287,7 +1378,7 @@ impl Voice {
                     let now = self.now();
                     self.back_off_wake(now);
                 } else if self.phase == Phase::Speaking {
-                    self.stop_speaking();
+                    self.stop_speaking(false);
                 } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
                     emit(mic_error(&e));
                     self.cancel();
@@ -1351,7 +1442,7 @@ fn main() {
         return;
     }
 
-    let (tx, rx): (Sender<Ev>, Receiver<Ev>) = mpsc::channel();
+    let (tx, rx): (SyncSender<Ev>, Receiver<Ev>) = mpsc::sync_channel(512);
     let (engine, engine_thread) = if no_model {
         log("low-RAM cloud-only mode: skipping local Parakeet model load");
         (None, None)
@@ -1438,7 +1529,7 @@ mod tests {
         }
         w.finalize().expect("wav written");
         let (jobs, jrx) = mpsc::channel();
-        let (tx, _events) = mpsc::channel();
+        let (tx, _events) = mpsc::sync_channel(512);
         (Voice::new(Some(jobs), Some(wav.clone()), tx), jrx, wav)
     }
 
@@ -1537,7 +1628,7 @@ mod tests {
 
     #[test]
     fn toggle_without_a_speech_model_stays_idle() {
-        let (tx, _events) = mpsc::channel();
+        let (tx, _events) = mpsc::sync_channel(64);
         let mut v = Voice::new(None, None, tx);
         v.toggle();
         assert_eq!(v.phase, Phase::Idle);
@@ -1802,7 +1893,7 @@ mod tests {
 
     #[test]
     fn low_ram_cloud_stt_works_without_local_model() {
-        let (tx, _events) = mpsc::channel();
+        let (tx, _events) = mpsc::sync_channel(64);
         let wav = std::env::temp_dir().join(format!("roamies-voice-cloud-{}.wav", std::process::id()));
         let spec = hound::WavSpec { channels: 1, sample_rate: RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         let mut w = hound::WavWriter::create(&wav, spec).expect("test wav");
@@ -1880,5 +1971,86 @@ mod tests {
         assert_eq!(w.match_rest("Hey. Jarvis, draw the blackboard").as_deref(), Some("draw the blackboard"));
         assert_eq!(w.match_rest("Hey! Jarvis open Moodle").as_deref(), Some("open Moodle"));
         assert_eq!(w.match_rest("Okay? Jaris check time").as_deref(), Some("check time"));
+    }
+
+    #[test]
+    fn speaking_ends_warmly_back_to_wake_without_closing_mic() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
+        assert!(v.source.is_some());
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        assert_eq!(v.phase, Phase::Speaking);
+        assert!(v.source.is_some());
+        // Speech ends -> must transition warmly back to Phase::Wake without dropping mic!
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": false, "barge_in": false })));
+        assert_eq!(v.phase, Phase::Wake, "speaking=false must resume Wake warmly when wake_on");
+        assert!(v.source.is_some(), "mic stream must remain open with zero tray drop-out");
+        assert_eq!(v.wake_state, "listening");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn listen_now_reuses_warm_mic_from_wake_or_speaking() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        assert_eq!(v.phase, Phase::Speaking);
+        assert!(v.source.is_some());
+        // Auto-listen fires right after speaking -> reuses warm mic straight into HandsFree!
+        v.handle(Ev::Cmd(json!({ "cmd": "listen", "wait": 12.0 })));
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert!(v.source.is_some());
+        assert_eq!(v.nothing_wait, 12.0);
+        assert!(v.needs_voice);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn wake_cooldown_never_suppresses_listen_now_or_post_reply_rearm() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.wake_cooldown_until = v.now() + 10.0;
+        // Explicit listen_now must bypass & clear WAKE_COOLDOWN immediately!
+        v.handle(Ev::Cmd(json!({ "cmd": "listen", "wait": 9.0 })));
+        assert_eq!(v.phase, Phase::HandsFree);
+        assert_eq!(v.wake_cooldown_until, 0.0);
+        // Post-reply speaking=false also clears WAKE_COOLDOWN so wake re-arms immediately
+        v.cancel();
+        v.wake_cooldown_until = v.now() + 10.0;
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": false, "barge_in": false })));
+        assert_eq!(v.phase, Phase::Wake);
+        assert_eq!(v.wake_cooldown_until, 0.0);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn mid_utterance_wake_probe_fires_at_1_45s() {
+        let (mut v, jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        assert_eq!(v.phase, Phase::Wake);
+        v.buf.lock().unwrap().extend(vec![0.1f32; RATE as usize * 2]);
+        let now = v.now();
+        v.utter = Some(0);
+        v.utter_at = now - 0.70;
+        v.voice_at = now;
+        v.tick_wake(now);
+        assert!(v.early_wake_read, "early 0.65s wake probe should fire");
+        let j1 = jobs.try_recv().expect("early wake job");
+        assert!(j1.wake);
+        // Simulate non-matching early probe result, then continuous speech reaches 1.50s
+        v.on_wake_text(j1.take, "um background".into());
+        assert!(!v.wake_reading);
+        v.utter_at = now - 1.50;
+        v.voice_at = now;
+        v.tick_wake(now);
+        assert!(v.mid_wake_read, "mid 1.45s wake probe should fire for continuous speech");
+        let j2 = jobs.try_recv().expect("mid wake job");
+        assert!(j2.wake);
+        let _ = std::fs::remove_file(wav);
     }
 }

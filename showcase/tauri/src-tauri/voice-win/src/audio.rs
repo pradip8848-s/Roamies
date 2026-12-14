@@ -8,21 +8,32 @@ use crate::{Ev, RATE};
 use crate::log;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Shared health metrics updated from the real-time audio callback without blocking,
-/// allowing the main loop to detect WASAPI zombie streams after Windows sleep or BT/Zoom changes.
+/// allowing the main loop to detect WASAPI zombie streams (stalled callbacks), hardware mute,
+/// and any real-time lock/channel drops without allocating on the audio thread.
 pub struct AudioHealth {
     t0: Instant,
     last_cb_ms: AtomicU64,
     zero_streak: AtomicU32,
+    buf_drops: AtomicU64,
+    channel_drops: AtomicU64,
+    aec_skips: AtomicU64,
 }
 
 impl AudioHealth {
     pub fn new() -> Self {
-        Self { t0: Instant::now(), last_cb_ms: AtomicU64::new(0), zero_streak: AtomicU32::new(0) }
+        Self {
+            t0: Instant::now(),
+            last_cb_ms: AtomicU64::new(0),
+            zero_streak: AtomicU32::new(0),
+            buf_drops: AtomicU64::new(0),
+            channel_drops: AtomicU64::new(0),
+            aec_skips: AtomicU64::new(0),
+        }
     }
 
     pub fn touch(&self, all_zero: bool) {
@@ -35,16 +46,41 @@ impl AudioHealth {
         }
     }
 
-    /// True if callbacks stopped for >2.8s after initial startup or delivered 250+ consecutive exact-zero buffers.
+    pub fn record_buf_drop(&self) {
+        self.buf_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_channel_drop(&self) {
+        self.channel_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_aec_skip(&self) {
+        self.aec_skips.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Atomically drain diagnostic drop counters (buf_drops, channel_drops, aec_skips) for 1 Hz logging.
+    pub fn take_drops(&self) -> (u64, u64, u64) {
+        (
+            self.buf_drops.swap(0, Ordering::Relaxed),
+            self.channel_drops.swap(0, Ordering::Relaxed),
+            self.aec_skips.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    /// True when the mic is delivering healthy periodic callbacks of exact zeros (e.g., hardware mute switch).
+    /// Separate from is_zombie() so hardware-muting a headset NEVER triggers a 3-second WASAPI reopen loop!
+    pub fn is_muted(&self) -> bool {
+        self.zero_streak.load(Ordering::Relaxed) >= 250
+    }
+
+    /// True ONLY if WASAPI callbacks actually stalled for >2.8s after startup (sleep/wake, BT HFP switch, device loss).
     pub fn is_zombie(&self) -> bool {
         let now_ms = self.t0.elapsed().as_millis() as u64;
         let last = self.last_cb_ms.load(Ordering::Relaxed);
         if now_ms < 3000 {
             return false;
         }
-        (last > 0 && now_ms.saturating_sub(last) > 2800)
-            || (last == 0 && now_ms > 3500)
-            || self.zero_streak.load(Ordering::Relaxed) >= 250
+        (last > 0 && now_ms.saturating_sub(last) > 2800) || (last == 0 && now_ms > 3500)
     }
 }
 
@@ -84,10 +120,10 @@ impl Resampler {
     }
 }
 
-/// Where captured audio goes: the take buffer (16 kHz mono), optional AEC echo removal, and level events.
+/// Where captured audio goes: the take buffer (16 kHz mono), optional AEC echo removal, and bounded event dispatch.
 pub struct Sink {
     buf: Arc<Mutex<Vec<f32>>>,
-    tx: Sender<Ev>,
+    tx: SyncSender<Ev>,
     resampler: Option<Resampler>,
     hpf: HighPass80,
     aec: Option<Arc<Mutex<EchoCanceller>>>,
@@ -100,7 +136,7 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: Sender<Ev>, aec: Option<Arc<Mutex<EchoCanceller>>>, health: Arc<AudioHealth>) -> Self {
+    pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: SyncSender<Ev>, aec: Option<Arc<Mutex<EchoCanceller>>>, health: Arc<AudioHealth>) -> Self {
         Sink {
             buf,
             tx,
@@ -182,6 +218,7 @@ impl Sink {
                 }
                 &self.cleaned
             } else {
+                self.health.record_aec_skip();
                 &self.out
             }
         } else {
@@ -191,11 +228,16 @@ impl Sink {
         let rms = (processed.iter().map(|s| s * s).sum::<f32>() / processed.len() as f32).sqrt();
         // Same scale as the Mac helper: about -55 dB is silence, -15 dB is loud speech.
         let level = ((20.0 * rms.max(1e-7).log10() as f64 + 55.0) / 40.0).clamp(0.0, 1.0);
-        // Non-blocking append so WASAPI audio thread never stalls on lock contention
+        // Non-blocking append so WASAPI audio thread never stalls on lock contention; drops are counted for 1 Hz logging.
         if let Ok(mut guard) = self.buf.try_lock() {
             guard.extend_from_slice(processed);
+        } else {
+            self.health.record_buf_drop();
         }
-        let _ = self.tx.send(Ev::AudioChunk { level, samples: processed.to_vec() });
+        // Bounded try_send prevents unbounded memory growth if main thread stalls during model warm-up or sleep.
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(Ev::AudioChunk { level, samples: processed.to_vec() }) {
+            self.health.record_channel_drop();
+        }
     }
 }
 
@@ -441,7 +483,7 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
 
-    fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, mut sink: Sink, err_tx: Sender<Ev>) -> Result<cpal::Stream, cpal::Error>
+    fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, mut sink: Sink, err_tx: SyncSender<Ev>) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample,
         f32: FromSample<T>,
@@ -456,7 +498,7 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
             },
             move |e| {
                 if let Some(p) = mic_problem(&e, false) {
-                    let _ = err_tx.send(Ev::AudioFailed(p));
+                    let _ = err_tx.try_send(Ev::AudioFailed(p));
                 }
             },
             None,
@@ -537,6 +579,38 @@ mod tests {
         let mut same = Vec::new();
         Resampler::new(16_000).push(&[0.1, 0.2, 0.3], &mut same);
         assert_eq!(same, vec![0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn hardware_mute_is_not_classified_as_zombie() {
+        let health = AudioHealth::new();
+        for _ in 0..300 {
+            health.touch(true);
+        }
+        assert!(health.is_muted(), "300 consecutive zero callbacks flag hardware mute");
+        assert!(!health.is_zombie(), "hardware mute with active callbacks must NOT trigger zombie reopen loop");
+        health.touch(false);
+        assert!(!health.is_muted(), "any non-zero audio frame clears hardware mute state");
+    }
+
+    #[test]
+    fn sink_counts_buf_and_channel_drops_without_blocking() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Ev>(1);
+        let health = Arc::new(AudioHealth::new());
+        let mut sink = Sink::new(buf.clone(), tx, None, health.clone());
+        sink.start(RATE, 1);
+        let frame = vec![0.25f32; 160];
+        // First feed fills channel slot 1; second feed hits full channel while buf lock is held.
+        sink.feed(&frame);
+        let _lock = buf.lock().unwrap();
+        sink.feed(&frame);
+        drop(_lock);
+        let (buf_drops, ch_drops, aec_skips) = health.take_drops();
+        assert_eq!(buf_drops, 1, "contended buffer try_lock drop counted");
+        assert_eq!(ch_drops, 1, "bounded sync_channel full drop counted");
+        assert_eq!(aec_skips, 0);
+        assert_eq!(health.take_drops(), (0, 0, 0), "take_drops atomically resets counters");
     }
 
     // Each failure gets the reason the user is told; glitches must not end a take ("I can't find a microphone").

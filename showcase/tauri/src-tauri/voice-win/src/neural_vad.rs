@@ -7,6 +7,7 @@ use crate::onnx;
 use parakeet_rs::ort::{self, session::Session, value::Tensor};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::time::Instant;
 
 const SILERO_CHUNK: usize = 512; // 32 ms @ 16 kHz
 const SILERO_CTX: usize = 64;    // 4 ms context prefix required by Silero VAD v5
@@ -18,6 +19,8 @@ const OWW_MEL_WIN: usize = 76;   // 76 mel frames -> 1 embedding (96-d)
 const OWW_MEL_STEP: usize = 8;   // 8 mel frames per 80 ms hop
 const OWW_EMB_DIM: usize = 96;
 const OWW_EMB_WIN: usize = 16;   // 16 embeddings -> wake classifier
+const OWW_REQUIRED_HITS: u8 = 2; // 2 consecutive 80 ms frames (160 ms) to reject TV/music spikes
+const OWW_REFRACTORY_SECS: f64 = 1.2;
 
 pub struct SileroVad {
     session: Session,
@@ -25,29 +28,56 @@ pub struct SileroVad {
     ctx: [f32; SILERO_CTX],
     pending: VecDeque<f32>,
     last_prob: f32,
+    err_logged: bool,
 }
 
 impl SileroVad {
     pub fn load(dir: &Path) -> Option<Self> {
         let model = dir.join("silero_vad.onnx");
         if !model.is_file() {
+            crate::log(&format!(
+                "Silero VAD unavailable: missing {} (install Neural Wake Pack in Control Center -> Listening)",
+                model.display()
+            ));
             return None;
         }
-        let env = onnx::environment().ok()?;
-        let session = Session::builder(&env)
-            .ok()?
-            .with_intra_threads(1)
-            .ok()?
-            .commit_from_file(&model)
-            .ok()?;
-        crate::log("Silero VAD v5 ONNX loaded (<25 MB low-RAM neural VAD active)");
-        Some(Self {
+        let env = match onnx::environment() {
+            Ok(e) => e,
+            Err(e) => {
+                crate::log(&format!("Silero VAD ORT init failed: {e}"));
+                return None;
+            }
+        };
+        let session = match Session::builder(&env)
+            .map_err(|e| e.to_string())
+            .and_then(|b| b.with_intra_threads(1).map_err(|e| e.to_string()))
+            .and_then(|mut b| b.commit_from_file(&model).map_err(|e| e.to_string()))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log(&format!("Silero VAD failed to load {}: {e}", model.display()));
+                return None;
+            }
+        };
+        let mut vad = Self {
             session,
             state: vec![0.0; SILERO_STATE_LEN],
             ctx: [0.0; SILERO_CTX],
             pending: VecDeque::with_capacity(SILERO_CHUNK * 4),
             last_prob: 0.0,
-        })
+            err_logged: false,
+        };
+        // Validate v5 tensor contract (input/state/sr -> output/stateN) immediately at load time
+        // so an incompatible v4 model never fails silently on every audio frame.
+        if let Err(e) = vad.score_frame(vec![0.0; SILERO_CTX + SILERO_CHUNK]) {
+            crate::log(&format!(
+                "Silero VAD v5 tensor validation failed (expected input/state/sr -> output/stateN): {e} — falling back to adaptive RMS VAD"
+            ));
+            return None;
+        }
+        vad.reset();
+        crate::log("Silero VAD v5 ONNX loaded & verified (<25 MB low-RAM neural VAD active)");
+        Some(vad)
     }
 
     pub fn reset(&mut self) {
@@ -68,9 +98,17 @@ impl SileroVad {
                 frame.push(self.pending.pop_front().unwrap_or(0.0));
             }
             self.ctx.copy_from_slice(&frame[SILERO_CHUNK..SILERO_CHUNK + SILERO_CTX]);
-            if let Ok(p) = self.score_frame(frame) {
-                self.last_prob = p;
-                max_p = Some(max_p.map_or(p, |m| m.max(p)));
+            match self.score_frame(frame) {
+                Ok(p) => {
+                    self.last_prob = p;
+                    max_p = Some(max_p.map_or(p, |m| m.max(p)));
+                }
+                Err(e) => {
+                    if !self.err_logged {
+                        self.err_logged = true;
+                        crate::log(&format!("Silero VAD runtime error (falling back to RMS gate): {e}"));
+                    }
+                }
             }
         }
         max_p
@@ -93,48 +131,25 @@ impl SileroVad {
     }
 }
 
-pub struct OpenWakeWord {
-    mel: Session,
-    emb: Session,
-    wake: Session,
-    audio_q: VecDeque<f32>,
-    mel_buf: VecDeque<[f32; OWW_MEL_BINS]>,
-    emb_buf: VecDeque<[f32; OWW_EMB_DIM]>,
+/// Pure debounce + refractory gate for neural wake-word scores:
+/// requires `required_hits` consecutive frames >= threshold AND enforces a 1.2s refractory window after each trigger.
+pub struct WakeDebounce {
     threshold: f32,
+    required_hits: u8,
+    refractory_secs: f64,
     hits: u8,
+    refractory_until: Option<f64>,
 }
 
-impl OpenWakeWord {
-    pub fn load(dir: &Path, wake_file: &str) -> Option<Self> {
-        let mel_p = dir.join("melspectrogram.onnx");
-        let emb_p = dir.join("embedding_model.onnx");
-        let wake_p = dir.join(wake_file);
-        if !mel_p.is_file() || !emb_p.is_file() || !wake_p.is_file() {
-            return None;
-        }
-        let env = onnx::environment().ok()?;
-        let load_s = |p: &Path| {
-            Session::builder(&env)
-                .ok()?
-                .with_intra_threads(1)
-                .ok()?
-                .commit_from_file(p)
-                .ok()
-        };
-        let mel = load_s(&mel_p)?;
-        let emb = load_s(&emb_p)?;
-        let wake = load_s(&wake_p)?;
-        crate::log(&format!("openWakeWord ONNX loaded ({wake_file}) — <25 MB instant wake active!"));
-        Some(Self {
-            mel,
-            emb,
-            wake,
-            audio_q: VecDeque::with_capacity(OWW_HOP * 4),
-            mel_buf: VecDeque::with_capacity(OWW_MEL_WIN + 32),
-            emb_buf: VecDeque::with_capacity(OWW_EMB_WIN + 4),
-            threshold: 0.55,
+impl WakeDebounce {
+    pub fn new(threshold: f32, required_hits: u8, refractory_secs: f64) -> Self {
+        Self {
+            threshold: threshold.clamp(0.25, 0.90),
+            required_hits: required_hits.max(1),
+            refractory_secs: refractory_secs.max(0.0),
             hits: 0,
-        })
+            refractory_until: None,
+        }
     }
 
     pub fn set_threshold(&mut self, t: f32) {
@@ -142,10 +157,112 @@ impl OpenWakeWord {
     }
 
     pub fn reset(&mut self) {
+        self.hits = 0;
+    }
+
+    pub fn feed(&mut self, score: f32, now_secs: f64) -> Option<f32> {
+        if self.refractory_until.is_some_and(|until| now_secs < until) {
+            self.hits = 0;
+            return None;
+        }
+        if score >= self.threshold {
+            self.hits = self.hits.saturating_add(1);
+            if self.hits >= self.required_hits {
+                self.hits = 0;
+                self.refractory_until = Some(now_secs + self.refractory_secs);
+                return Some(score);
+            }
+        } else {
+            self.hits = 0;
+        }
+        None
+    }
+}
+
+pub struct OpenWakeWord {
+    mel: Session,
+    emb: Session,
+    wake: Session,
+    audio_q: VecDeque<f32>,
+    mel_buf: VecDeque<[f32; OWW_MEL_BINS]>,
+    emb_buf: VecDeque<[f32; OWW_EMB_DIM]>,
+    debounce: WakeDebounce,
+    t0: Instant,
+    err_logged: bool,
+}
+
+impl OpenWakeWord {
+    pub fn load(dir: &Path, wake_file: &str) -> Option<Self> {
+        let mel_p = dir.join("melspectrogram.onnx");
+        let emb_p = dir.join("embedding_model.onnx");
+        let wake_p = dir.join(wake_file);
+        let mut missing = Vec::new();
+        if !mel_p.is_file() {
+            missing.push("melspectrogram.onnx");
+        }
+        if !emb_p.is_file() {
+            missing.push("embedding_model.onnx");
+        }
+        if !wake_p.is_file() {
+            missing.push(wake_file);
+        }
+        if !missing.is_empty() {
+            crate::log(&format!(
+                "openWakeWord unavailable: missing [{}] in {} (install Neural Wake Pack in Control Center -> Listening)",
+                missing.join(", "),
+                dir.display()
+            ));
+            return None;
+        }
+        let env = match onnx::environment() {
+            Ok(e) => e,
+            Err(e) => {
+                crate::log(&format!("openWakeWord ORT init failed: {e}"));
+                return None;
+            }
+        };
+        let load_s = |p: &Path, label: &str| {
+            match Session::builder(&env)
+                .map_err(|e| e.to_string())
+                .and_then(|b| b.with_intra_threads(1).map_err(|e| e.to_string()))
+                .and_then(|mut b| b.commit_from_file(p).map_err(|e| e.to_string()))
+            {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    crate::log(&format!("openWakeWord failed to load {label} ({}): {e}", p.display()));
+                    None
+                }
+            }
+        };
+        let mel = load_s(&mel_p, "melspectrogram.onnx")?;
+        let emb = load_s(&emb_p, "embedding_model.onnx")?;
+        let wake = load_s(&wake_p, wake_file)?;
+        crate::log(&format!(
+            "openWakeWord ONNX loaded ({wake_file}) — <25 MB instant wake active (2-frame debounce + {:.1}s refractory)!",
+            OWW_REFRACTORY_SECS
+        ));
+        Some(Self {
+            mel,
+            emb,
+            wake,
+            audio_q: VecDeque::with_capacity(OWW_HOP * 4),
+            mel_buf: VecDeque::with_capacity(OWW_MEL_WIN + 32),
+            emb_buf: VecDeque::with_capacity(OWW_EMB_WIN + 4),
+            debounce: WakeDebounce::new(0.55, OWW_REQUIRED_HITS, OWW_REFRACTORY_SECS),
+            t0: Instant::now(),
+            err_logged: false,
+        })
+    }
+
+    pub fn set_threshold(&mut self, t: f32) {
+        self.debounce.set_threshold(t);
+    }
+
+    pub fn reset(&mut self) {
         self.audio_q.clear();
         self.mel_buf.clear();
         self.emb_buf.clear();
-        self.hits = 0;
+        self.debounce.reset();
     }
 
     /// Feed 16 kHz mono float samples (-1..1). Returns Some(score) when wake phrase triggers!
@@ -158,16 +275,20 @@ impl OpenWakeWord {
                 // openWakeWord melspectrogram.onnx expects int16-range float32 values (-32768..32767)
                 pcm16.push((self.audio_q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0)) * 32767.0);
             }
-            if let Ok(score) = self.step_hop(pcm16) {
-                if score >= self.threshold {
-                    self.hits = self.hits.saturating_add(1);
-                    if self.hits >= 1 {
-                        triggered = Some(score);
+            let now_secs = self.t0.elapsed().as_secs_f64();
+            match self.step_hop(pcm16) {
+                Ok(score) => {
+                    if let Some(hit) = self.debounce.feed(score, now_secs) {
+                        triggered = Some(hit);
                         self.reset();
                         break;
                     }
-                } else {
-                    self.hits = 0;
+                }
+                Err(e) => {
+                    if !self.err_logged {
+                        self.err_logged = true;
+                        crate::log(&format!("openWakeWord runtime error: {e}"));
+                    }
                 }
             }
         }
@@ -230,5 +351,35 @@ impl OpenWakeWord {
         let w_out = self.wake.run(ort::inputs![w_in]).map_err(|e| e.to_string())?;
         let (_, score) = w_out[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
         Ok(score.first().copied().unwrap_or(0.0).clamp(0.0, 1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_debounce_requires_two_consecutive_frames_and_enforces_refractory() {
+        let mut d = WakeDebounce::new(0.55, 2, 1.2);
+        // Single 80 ms spike (TV/music) must NOT trigger wake
+        assert_eq!(d.feed(0.82, 0.08), None);
+        assert_eq!(d.feed(0.10, 0.16), None);
+        assert_eq!(d.feed(0.75, 0.24), None);
+        // Second consecutive over-threshold frame triggers cleanly
+        assert_eq!(d.feed(0.78, 0.32), Some(0.78));
+        // Refractory window (1.2 s -> until 1.52 s) suppresses immediate re-triggers
+        assert_eq!(d.feed(0.95, 0.50), None);
+        assert_eq!(d.feed(0.95, 0.58), None);
+        assert_eq!(d.feed(0.95, 1.40), None);
+        // Once refractory expires (>= 1.52 s), 2 consecutive frames trigger again
+        assert_eq!(d.feed(0.65, 1.60), None);
+        assert_eq!(d.feed(0.68, 1.68), Some(0.68));
+    }
+
+    #[test]
+    fn missing_model_dir_returns_none_without_panicking() {
+        let dir = Path::new("/nonexistent/jarvis-vad-wake-test");
+        assert!(SileroVad::load(dir).is_none());
+        assert!(OpenWakeWord::load(dir, "hey_jarvis_v0.1.onnx").is_none());
     }
 }

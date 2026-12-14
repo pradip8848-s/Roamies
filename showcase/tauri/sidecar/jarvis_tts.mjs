@@ -9,8 +9,11 @@ import { cleanForSpeech, extractCompleteSentences } from './jarvis_sapi.mjs';
 const EDGE_HOST = 'speech.platform.bing.com';
 const EDGE_PORT = 443;
 const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-const CHROMIUM_FULL_VERSION = '130.0.2849.68';
-const SEC_MS_GEC_VERSION = `1-${CHROMIUM_FULL_VERSION}`;
+export const DEFAULT_CHROMIUM_VERSION = '130.0.2849.68';
+export function resolveChromiumVersion(override = null) {
+  const candidate = String(override || process.env.JARVIS_EDGE_TTS_VERSION || '').trim();
+  return /^\d+\.\d+\.\d+\.\d+$/.test(candidate) ? candidate : DEFAULT_CHROMIUM_VERSION;
+}
 const WIN_EPOCH_SEC = 11644473600;
 export const DEFAULT_EDGE_VOICE = 'en-GB-RyanNeural';
 const OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
@@ -100,6 +103,7 @@ export function synthesizeEdgeSentence(text, {
   pitch = '-2Hz',
   ttfaTimeoutMs = 1200,
   totalTimeoutMs = 8000,
+  chromiumVersion = null,
   signal = null,
   connectImpl = tls.connect,
 } = {}) {
@@ -112,7 +116,9 @@ export function synthesizeEdgeSentence(text, {
     const reqId = crypto.randomBytes(16).toString('hex');
     const secKey = crypto.randomBytes(16).toString('base64');
     const gec = computeSecMsGec();
-    const wsPath = `/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connId}`;
+    const ver = resolveChromiumVersion(chromiumVersion);
+    const major = ver.split('.')[0] || '130';
+    const wsPath = `/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=1-${ver}&ConnectionId=${connId}`;
 
     let settled = false;
     let upgraded = false;
@@ -285,7 +291,7 @@ export function synthesizeEdgeSentence(text, {
         'Pragma: no-cache',
         'Cache-Control: no-cache',
         'Origin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
-        `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0`,
+        `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36 Edg/${major}.0.0.0`,
         '',
         '',
       ].join('\r\n');
@@ -322,7 +328,7 @@ export function synthesizeEdgeSentence(text, {
  * Unified JARVIS Voice Speaker:
  * - Primary: Streaming Microsoft Edge Neural TTS (en-GB-RyanNeural, $0, ~150ms TTFA) via voice-out.js
  * - Automatic Failover: Instant handoff to deadlock-free Windows SAPI worker if Edge is offline/slow (>1.2s TTFA)
- * - Supports full sentence-by-sentence streaming, instant stop(), and 2-minute circuit breaker.
+ * - Supports full sentence-by-sentence streaming, instant stop(), and 2-to-10-minute adaptive circuit breaker.
  */
 export function createJarvisTts({
   ui = () => {},
@@ -331,24 +337,110 @@ export function createJarvisTts({
   rate = '+6%',
   pitch = '-2Hz',
   ttfaTimeoutMs = 1200,
+  chromiumVersion = () => null,
   enabled = () => true,
+  onBreakerChange = () => {},
   synthesizeImpl = synthesizeEdgeSentence,
   log = (msg) => process.stderr.write(`[jarvis-tts] ${msg}\n`),
 } = {}) {
   let seq = 0;
   let activeId = null;
+  let webAudioPlayingId = null;
   let activeAbort = null;
   let speaking = false;
   let edgeDownUntil = 0;
+  let breakerReason = null;
+  let consecutiveFailures = 0;
   let lastEngine = 'edge';
+  // Tiny LRU cache of pre-synthesized MP3 buffers (e.g., upcoming draw beats) for 0-ms audio-pointer sync.
+  const preloadCache = new Map(); // normalized text -> { mp3, at }
+  const preloadInFlight = new Map(); // normalized text -> Promise<Buffer|null>
+  const PRELOAD_TTL_MS = 45_000;
+  const PRELOAD_MAX = 14;
+
+  function currentChromiumVersion() {
+    const raw = typeof chromiumVersion === 'function' ? chromiumVersion() : chromiumVersion;
+    return resolveChromiumVersion(raw);
+  }
+
+  function cacheGet(sentence) {
+    const entry = preloadCache.get(sentence);
+    if (!entry) return null;
+    if (Date.now() - entry.at > PRELOAD_TTL_MS) {
+      preloadCache.delete(sentence);
+      return null;
+    }
+    return entry.mp3;
+  }
+
+  function cacheSet(sentence, mp3) {
+    if (!sentence || !mp3 || mp3.length < 32) return;
+    preloadCache.set(sentence, { mp3, at: Date.now() });
+    if (preloadCache.size > PRELOAD_MAX) {
+      preloadCache.delete(preloadCache.keys().next().value);
+    }
+  }
 
   function isEdgeAvailable() {
     return enabled() && Date.now() >= edgeDownUntil;
   }
 
   function tripBreaker(reason) {
-    edgeDownUntil = Date.now() + 120_000;
-    log(`Edge Neural TTS unavailable (${reason}) — failing over to local Windows SAPI for 120s`);
+    consecutiveFailures++;
+    const msg = String(reason || 'unavailable');
+    const authOrVersionRejected = /\b40[13]\b|forbidden|unauthorized/i.test(msg);
+    // Pin offline SAPI for 10 minutes on HTTP 403/401 or repeated failures so zero utterances pay a 1.2s retry penalty!
+    const backoffMs = authOrVersionRejected || consecutiveFailures >= 2 ? 600_000 : 120_000;
+    edgeDownUntil = Date.now() + backoffMs;
+    breakerReason = msg.slice(0, 120);
+    log(`Edge Neural TTS unavailable (${breakerReason}) — pinned to offline Windows SAPI for ${Math.round(backoffMs / 1000)}s`);
+    try { onBreakerChange(status()); } catch {}
+  }
+
+  function status() {
+    const now = Date.now();
+    const circuitOpen = now < edgeDownUntil;
+    return {
+      engine: circuitOpen || !enabled() ? 'sapi' : lastEngine,
+      circuitOpen,
+      breakerUntil: circuitOpen ? edgeDownUntil : 0,
+      breakerReason: circuitOpen ? breakerReason : null,
+      consecutiveFailures,
+      chromiumVersion: currentChromiumVersion(),
+    };
+  }
+
+  /** Pre-synthesize a short beat sentence into memory so draw_beat speaks with 0 ms latency when pointer lands. */
+  async function preload(text) {
+    const clean = cleanForSpeech(text, 420);
+    if (!clean || !isEdgeAvailable()) return false;
+    if (cacheGet(clean)) return true;
+    if (preloadInFlight.has(clean)) {
+      const buf = await preloadInFlight.get(clean);
+      return !!buf;
+    }
+    const p = synthesizeImpl(clean, { voice, rate, pitch, ttfaTimeoutMs, chromiumVersion: currentChromiumVersion() })
+      .then((mp3) => {
+        if (mp3 && mp3.length >= 32) {
+          cacheSet(clean, mp3);
+          return mp3;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => { preloadInFlight.delete(clean); });
+    preloadInFlight.set(clean, p);
+    const buf = await p;
+    return !!buf;
+  }
+
+  function markWebAudioEnded(id) {
+    if (!id || webAudioPlayingId === id) {
+      webAudioPlayingId = null;
+      if (!activeId) speaking = false;
+      return true;
+    }
+    return false;
   }
 
   function stop() {
@@ -356,9 +448,10 @@ export function createJarvisTts({
       try { activeAbort.abort(); } catch {}
       activeAbort = null;
     }
-    if (activeId) {
+    if (activeId || webAudioPlayingId) {
       ui({ kind: 'voice', stop: true });
       activeId = null;
+      webAudioPlayingId = null;
     }
     speaking = false;
     try { sapi?.stop?.(); } catch {}
@@ -367,7 +460,7 @@ export function createJarvisTts({
   function speak(text, { onDone = () => {}, onStart = () => {} } = {}) {
     const clean = cleanForSpeech(text);
     if (!clean) {
-      try { onDone(); } catch {}
+      try { onDone({ id: null, usedWebAudio: false, chars: 0 }); } catch {}
       return false;
     }
     const stream = createStream({ onStart, onDone });
@@ -398,18 +491,24 @@ export function createJarvisTts({
       if (started) return;
       started = true;
       speaking = true;
-      try { onStart(); } catch {}
+      try { onStart({ id }); } catch {}
     };
 
     const fireDone = () => {
       if (doneFired) return;
       doneFired = true;
+      const usedWebAudio = started && !fellBackToSapi;
       if (activeId === id) {
         activeId = null;
         activeAbort = null;
-        speaking = false;
+        if (usedWebAudio) {
+          // Keep webAudioPlayingId active so stop() still halts WebAudio playback mid-sentence until speech_ended arrives!
+          webAudioPlayingId = id;
+        } else {
+          speaking = false;
+        }
       }
-      try { onDone(); } catch {}
+      try { onDone({ id, usedWebAudio, chars: sentChars }); } catch {}
     };
 
     const switchToSapi = (firstSentence, remainingQueue) => {
@@ -440,18 +539,28 @@ export function createJarvisTts({
             return;
           }
           try {
-            const mp3 = await synthesizeImpl(sentence, {
-              voice,
-              rate,
-              pitch,
-              ttfaTimeoutMs,
-              signal: ac.signal,
-            });
+            let mp3 = cacheGet(sentence);
+            if (!mp3 && preloadInFlight.has(sentence)) {
+              mp3 = await preloadInFlight.get(sentence);
+            }
+            if (!mp3) {
+              mp3 = await synthesizeImpl(sentence, {
+                voice,
+                rate,
+                pitch,
+                ttfaTimeoutMs,
+                chromiumVersion: currentChromiumVersion(),
+                signal: ac.signal,
+              });
+            }
             if (aborted || activeId !== id) return;
             if (!mp3 || mp3.length < 32) {
               throw new Error('edge_tts_empty_audio');
             }
+            consecutiveFailures = 0;
+            breakerReason = null;
             lastEngine = 'edge';
+            webAudioPlayingId = id;
             fireStart();
             sentChars += sentence.length;
             ui({
@@ -472,7 +581,6 @@ export function createJarvisTts({
           if (started) {
             ui({ kind: 'voice', id, end: true, chars: sentChars });
           }
-          // Let caller wait for voiceOut.finished(id) when started via WebAudio, or resolve immediately if empty
           fireDone();
         }
       } finally {
@@ -521,19 +629,29 @@ export function createJarvisTts({
         buf = '';
         pending.length = 0;
         if (fellBackToSapi) sapiStream?.abort();
-        if (activeId === id) stop();
+        if (activeId === id || webAudioPlayingId === id) stop();
       },
       get started() { return started; },
       get usedWebAudio() { return started && !fellBackToSapi; },
+      get chars() { return sentChars; },
     };
   }
 
   return {
     speak,
     stop,
+    preload,
     createStream,
-    isSpeaking: () => speaking || !!sapi?.isSpeaking?.(),
+    markWebAudioEnded,
+    activeWebAudioId: () => webAudioPlayingId,
+    isSpeaking: () => speaking || !!webAudioPlayingId || !!sapi?.isSpeaking?.(),
     lastEngine: () => lastEngine,
-    resetBreaker: () => { edgeDownUntil = 0; },
+    status,
+    resetBreaker: () => {
+      edgeDownUntil = 0;
+      breakerReason = null;
+      consecutiveFailures = 0;
+      try { onBreakerChange(status()); } catch {}
+    },
   };
 }
