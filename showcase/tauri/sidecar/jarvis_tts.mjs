@@ -3,6 +3,8 @@
 // voice-out.js WebAudio (full lip-sync, volume slider, <40ms fade-stop on Esc/barge-in),
 // with automatic <1.2s TTFA failover to the deadlock-free offline Windows SAPI worker.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import tls from 'node:tls';
 import { cleanForSpeech, extractCompleteSentences } from './jarvis_sapi.mjs';
 
@@ -339,6 +341,7 @@ export function createJarvisTts({
   ttfaTimeoutMs = 1200,
   chromiumVersion = () => null,
   enabled = () => true,
+  cacheDir = null,
   onBreakerChange = () => {},
   synthesizeImpl = synthesizeEdgeSentence,
   log = (msg) => process.stderr.write(`[jarvis-tts] ${msg}\n`),
@@ -352,11 +355,55 @@ export function createJarvisTts({
   let breakerReason = null;
   let consecutiveFailures = 0;
   let lastEngine = 'edge';
-  // Tiny LRU cache of pre-synthesized MP3 buffers (e.g., upcoming draw beats) for 0-ms audio-pointer sync.
-  const preloadCache = new Map(); // normalized text -> { mp3, at }
-  const preloadInFlight = new Map(); // normalized text -> Promise<Buffer|null>
-  const PRELOAD_TTL_MS = 45_000;
-  const PRELOAD_MAX = 14;
+  // Two-tier 0-ms phrase cache: RAM Hot LRU (48 entries, ~1.2 MB) + optional Disk cache (250 files / 8 MB, <=180 chars).
+  // Checked BEFORE isEdgeAvailable() so cached replies play in crisp en-GB-RyanNeural at 0 ms even offline!
+  const preloadCache = new Map(); // cacheKey -> { mp3, at }
+  const preloadInFlight = new Map(); // cacheKey -> Promise<Buffer|null>
+  const PRELOAD_TTL_MS = 10 * 60_000;
+  const PRELOAD_MAX = 48;
+  const DISK_PHRASE_MAX_CHARS = 180;
+  const DISK_CACHE_MAX_FILES = 250;
+  const DISK_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+  let diskDirReady = false;
+  let diskPruneCounter = 0;
+
+  function cacheKeyFor(sentence) {
+    const norm = String(sentence || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    return crypto.createHash('sha256').update(`${voice}|${rate}|${pitch}|${norm}`, 'utf8').digest('hex').slice(0, 24);
+  }
+
+  function ensureDiskDir() {
+    if (!cacheDir || diskDirReady) return !!cacheDir;
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      diskDirReady = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function pruneDiskCacheIfNeeded() {
+    if (!cacheDir || !diskDirReady) return;
+    if (++diskPruneCounter % 15 !== 0) return;
+    try {
+      const entries = fs.readdirSync(cacheDir)
+        .filter((f) => f.endsWith('.mp3'))
+        .map((f) => {
+          const full = path.join(cacheDir, f);
+          const st = fs.statSync(full);
+          return { full, size: st.size, mtimeMs: st.mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      let totalBytes = entries.reduce((a, e) => a + e.size, 0);
+      while (entries.length > DISK_CACHE_MAX_FILES || totalBytes > DISK_CACHE_MAX_BYTES) {
+        const victim = entries.pop();
+        if (!victim) break;
+        totalBytes -= victim.size;
+        try { fs.unlinkSync(victim.full); } catch {}
+      }
+    } catch {}
+  }
 
   function currentChromiumVersion() {
     const raw = typeof chromiumVersion === 'function' ? chromiumVersion() : chromiumVersion;
@@ -364,20 +411,49 @@ export function createJarvisTts({
   }
 
   function cacheGet(sentence) {
-    const entry = preloadCache.get(sentence);
-    if (!entry) return null;
-    if (Date.now() - entry.at > PRELOAD_TTL_MS) {
-      preloadCache.delete(sentence);
-      return null;
+    const key = cacheKeyFor(sentence);
+    const entry = preloadCache.get(key);
+    if (entry) {
+      if (Date.now() - entry.at <= PRELOAD_TTL_MS) {
+        // Refresh LRU position
+        preloadCache.delete(key);
+        preloadCache.set(key, { mp3: entry.mp3, at: Date.now() });
+        return entry.mp3;
+      }
+      preloadCache.delete(key);
     }
-    return entry.mp3;
+    if (cacheDir && sentence.length <= DISK_PHRASE_MAX_CHARS && ensureDiskDir()) {
+      try {
+        const file = path.join(cacheDir, `${key}.mp3`);
+        if (fs.existsSync(file)) {
+          const mp3 = fs.readFileSync(file);
+          if (mp3.length >= 32) {
+            preloadCache.set(key, { mp3, at: Date.now() });
+            if (preloadCache.size > PRELOAD_MAX) preloadCache.delete(preloadCache.keys().next().value);
+            return mp3;
+          }
+        }
+      } catch {}
+    }
+    return null;
   }
 
   function cacheSet(sentence, mp3) {
     if (!sentence || !mp3 || mp3.length < 32) return;
-    preloadCache.set(sentence, { mp3, at: Date.now() });
+    const key = cacheKeyFor(sentence);
+    preloadCache.delete(key);
+    preloadCache.set(key, { mp3, at: Date.now() });
     if (preloadCache.size > PRELOAD_MAX) {
       preloadCache.delete(preloadCache.keys().next().value);
+    }
+    if (cacheDir && sentence.length <= DISK_PHRASE_MAX_CHARS && ensureDiskDir()) {
+      try {
+        const file = path.join(cacheDir, `${key}.mp3`);
+        if (!fs.existsSync(file)) {
+          fs.writeFileSync(file, mp3);
+          pruneDiskCacheIfNeeded();
+        }
+      } catch {}
     }
   }
 
@@ -407,16 +483,19 @@ export function createJarvisTts({
       breakerReason: circuitOpen ? breakerReason : null,
       consecutiveFailures,
       chromiumVersion: currentChromiumVersion(),
+      cachedPhrases: preloadCache.size,
     };
   }
 
-  /** Pre-synthesize a short beat sentence into memory so draw_beat speaks with 0 ms latency when pointer lands. */
+  /** Pre-synthesize a short beat sentence into memory/disk so draw_beat or fast replies speak with 0 ms latency. */
   async function preload(text) {
     const clean = cleanForSpeech(text, 420);
-    if (!clean || !isEdgeAvailable()) return false;
+    if (!clean) return false;
     if (cacheGet(clean)) return true;
-    if (preloadInFlight.has(clean)) {
-      const buf = await preloadInFlight.get(clean);
+    if (!isEdgeAvailable()) return false;
+    const key = cacheKeyFor(clean);
+    if (preloadInFlight.has(key)) {
+      const buf = await preloadInFlight.get(key);
       return !!buf;
     }
     const p = synthesizeImpl(clean, { voice, rate, pitch, ttfaTimeoutMs, chromiumVersion: currentChromiumVersion() })
@@ -428,8 +507,8 @@ export function createJarvisTts({
         return null;
       })
       .catch(() => null)
-      .finally(() => { preloadInFlight.delete(clean); });
-    preloadInFlight.set(clean, p);
+      .finally(() => { preloadInFlight.delete(key); });
+    preloadInFlight.set(key, p);
     const buf = await p;
     return !!buf;
   }
@@ -533,15 +612,19 @@ export function createJarvisTts({
       try {
         while (pending.length > 0 && !aborted && !fellBackToSapi) {
           const sentence = pending.shift();
-          if (!isEdgeAvailable()) {
+          // Check 0-ms RAM/Disk phrase cache BEFORE network/circuit-breaker so cached phrases play even offline!
+          const key = cacheKeyFor(sentence);
+          let mp3 = enabled() ? cacheGet(sentence) : null;
+          let fromCache = !!mp3;
+          if (!mp3 && !isEdgeAvailable()) {
             const rest = pending.splice(0);
             switchToSapi(sentence, rest);
             return;
           }
           try {
-            let mp3 = cacheGet(sentence);
-            if (!mp3 && preloadInFlight.has(sentence)) {
-              mp3 = await preloadInFlight.get(sentence);
+            if (!mp3 && preloadInFlight.has(key)) {
+              mp3 = await preloadInFlight.get(key);
+              fromCache = !!mp3;
             }
             if (!mp3) {
               mp3 = await synthesizeImpl(sentence, {
@@ -552,14 +635,19 @@ export function createJarvisTts({
                 chromiumVersion: currentChromiumVersion(),
                 signal: ac.signal,
               });
+              if (mp3 && mp3.length >= 32 && sentence.length <= DISK_PHRASE_MAX_CHARS) {
+                cacheSet(sentence, mp3);
+              }
             }
             if (aborted || activeId !== id) return;
             if (!mp3 || mp3.length < 32) {
               throw new Error('edge_tts_empty_audio');
             }
-            consecutiveFailures = 0;
-            breakerReason = null;
-            lastEngine = 'edge';
+            if (!fromCache) {
+              consecutiveFailures = 0;
+              breakerReason = null;
+            }
+            lastEngine = fromCache ? 'edge-cache' : 'edge';
             webAudioPlayingId = id;
             fireStart();
             sentChars += sentence.length;

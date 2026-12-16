@@ -327,21 +327,30 @@ async function handleRpc(method, params) {
       top: w.top,
       width: w.width,
       height: w.height,
-      tabs: (w.tabs || []).map((t) => ({
-        id: t.id,
-        index: t.index,
-        title: t.title || '',
-        url: t.url || '',
-        active: !!t.active,
-        pinned: !!t.pinned,
-        audible: !!t.audible,
-        muted: !!t.mutedInfo?.muted,
-        group: t.groupId >= 0 ? (groupMap.get(t.groupId) || null) : null,
-      })),
+      tabs: (w.tabs || []).map((t) => {
+        const access = safety.checkUrlAccess(t.url || '', cfg.siteRules);
+        const hidden = !access.allowed && /^https?:/i.test(t.url || '');
+        return {
+          id: t.id,
+          index: t.index,
+          title: hidden ? '[Protected Tab]' : (t.title || ''),
+          url: hidden ? '[protected]' : (t.url || ''),
+          protected: hidden || undefined,
+          active: !!t.active,
+          pinned: !!t.pinned,
+          audible: !!t.audible,
+          muted: !!t.mutedInfo?.muted,
+          group: t.groupId >= 0 ? (groupMap.get(t.groupId) || null) : null,
+        };
+      }),
     }));
     const totalTabs = out.reduce((s, w) => s + w.tabs.length, 0);
     addLog('list_tabs', `Listed ${totalTabs} tabs across ${out.length} window(s)`);
     return { totalTabs, windowCount: out.length, windows: out };
+  }
+
+  if (method === 'workflow') {
+    return await handleWorkflow(params);
   }
 
   if (method === 'manage_tabs') {
@@ -411,10 +420,11 @@ async function handleRpc(method, params) {
       maxResults: Math.min(50, Math.max(1, Number(params.maxResults) || 15)),
       startTime: typeof params.days === 'number' ? Date.now() - params.days * 86400_000 : Date.now() - 14 * 86400_000,
     });
-    addLog('history', `Searched history "${params.query || '*'}" (${items.length} hits)`);
+    const safeItems = items.filter((i) => safety.checkUrlAccess(i.url || '', cfg.siteRules).allowed);
+    addLog('history', `Searched history "${params.query || '*'}" (${safeItems.length} hits)`);
     return {
-      count: items.length,
-      items: items.map((i) => ({ title: i.title || '', url: i.url || '', lastVisitTime: i.lastVisitTime, visitCount: i.visitCount })),
+      count: safeItems.length,
+      items: safeItems.map((i) => ({ title: i.title || '', url: i.url || '', lastVisitTime: i.lastVisitTime, visitCount: i.visitCount })),
     };
   }
 
@@ -425,6 +435,8 @@ async function handleRpc(method, params) {
       const title = String(params.title || tab.title || 'Bookmark');
       const url = String(params.url || tab.url || '');
       if (!/^https?:\/\//i.test(url)) throw new Error('Cannot bookmark non-web URL.');
+      const check = safety.checkUrlAccess(url, cfg.siteRules);
+      if (!check.allowed) throw new Error(check.reason);
       const bm = await chrome.bookmarks.create({ title, url });
       addLog('bookmarks', `Bookmarked "${bm.title}"`);
       return { ok: true, bookmark: { id: bm.id, title: bm.title, url: bm.url } };
@@ -432,7 +444,7 @@ async function handleRpc(method, params) {
     const items = params.query
       ? await chrome.bookmarks.search(String(params.query))
       : await chrome.bookmarks.getRecent(Math.min(30, Number(params.maxResults) || 15));
-    const filtered = items.filter((b) => b.url).slice(0, Number(params.maxResults) || 20);
+    const filtered = items.filter((b) => b.url && safety.checkUrlAccess(b.url, cfg.siteRules).allowed).slice(0, Number(params.maxResults) || 20);
     addLog('bookmarks', `Listed ${filtered.length} bookmark(s)`);
     return { count: filtered.length, items: filtered.map((b) => ({ id: b.id, title: b.title, url: b.url })) };
   }
@@ -473,12 +485,162 @@ async function handleRpc(method, params) {
   throw new Error(`Unknown RPC method: ${method}`);
 }
 
+async function waitForTabComplete(tabId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const t = await chrome.tabs.get(tabId);
+    if (t?.status === 'complete') return t;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return await chrome.tabs.get(tabId);
+}
+
+function sanitizeDownloadLeaf(raw, fallback = 'file.bin') {
+  const leaf = String(raw || '').split(/[\\/]/).pop() || fallback;
+  const clean = leaf.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/^\.+/, '').slice(0, 100).trim();
+  return clean || fallback;
+}
+
+function sanitizeDownloadSubfolder(raw, fallback = 'Inbox') {
+  const segs = String(raw || '')
+    .split(/[\\/]+/)
+    .map((s) => s.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/^\.+/, '').slice(0, 48).trim())
+    .filter((s) => s && s !== '.' && s !== '..')
+    .slice(0, 4);
+  return segs.length ? segs.join('/') : fallback;
+}
+
+function compileFilterOrRegex(raw) {
+  const parts = String(raw || '')
+    .split('|')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 12)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return parts.length ? new RegExp(parts.join('|'), 'i') : null;
+}
+
+async function handleWorkflow(params = {}) {
+  const steps = Array.isArray(params.steps) ? params.steps.slice(0, 32) : [];
+  if (!steps.length) throw new Error('Workflow requires at least one step.');
+  const allowedHosts = Array.isArray(params.allowedHosts) ? params.allowedHosts.map((h) => String(h).toLowerCase()) : [];
+  const assertHost = (url) => {
+    const check = safety.checkUrlAccess(url, cfg.siteRules);
+    if (!check.allowed) throw new Error(`E_SACRED_HOST: ${check.reason}`);
+    if (allowedHosts.length) {
+      const h = new URL(url).hostname.toLowerCase();
+      const ok = allowedHosts.some((a) => h === a || h.endsWith(`.${a}`));
+      if (!ok) throw new Error(`E_HOST_NOT_ALLOWED: ${h} is outside allowedHosts.`);
+    }
+  };
+
+  // Optional session idempotency journal so retrying a Moodle download never double-downloads the same URL.
+  const wfKey = params.workflowId ? `wf_dl_${String(params.workflowId).slice(0, 96)}` : null;
+  let seenDownloads = new Set();
+  if (wfKey && chrome.storage?.session?.get) {
+    try {
+      const saved = await chrome.storage.session.get(wfKey);
+      if (Array.isArray(saved?.[wfKey])) seenDownloads = new Set(saved[wfKey]);
+    } catch {}
+  }
+
+  const t0 = Date.now();
+  let tab = params.tabId ? await chrome.tabs.get(params.tabId) : await resolveTab(null);
+  const results = [];
+  let collectedLinks = [];
+  const downloads = [];
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i] || {};
+    const op = String(step.op || '');
+    const st0 = Date.now();
+    if (op === 'navigate') {
+      const url = String(step.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) throw new Error('E_PLAN_INVALID: navigate requires http(s) URL.');
+      assertHost(url);
+      if (step.newTab) {
+        tab = await chrome.tabs.create({ url, active: step.activate !== false });
+      } else {
+        await chrome.tabs.update(tab.id, { url, active: step.activate !== false });
+      }
+      tab = await waitForTabComplete(tab.id, Number(step.timeoutMs) || 8000);
+      assertHost(tab.url || url);
+      results.push({ step: i, op, ok: true, ms: Date.now() - st0, url: tab.url });
+    } else if (op === 'wait_for_autofill') {
+      assertHost(tab.url || '');
+      const res = await sendToTabContent(tab, { type: 'jarvis_wait_for_autofill', params: { timeoutMs: step.timeoutMs || 4500 } }, { write: false });
+      results.push({ step: i, op, ok: !!res.ok, ms: Date.now() - st0, present: !!res.present, ready: !!res.ready });
+    } else if (op === 'wait_for' || op === 'click') {
+      assertHost(tab.url || '');
+      const res = await sendToTabContent(tab, { type: 'jarvis_act', params: { action: op, text: step.text, selector: step.selector, ref: step.ref, timeoutMs: step.timeoutMs || 5000 } }, { write: op === 'click' });
+      if (!res.ok) throw new Error(`${res.needsConfirmation ? 'E_CONFIRM_REQUIRED' : 'E_TARGET_NOT_FOUND'}: ${res.error || op}`);
+      if (step.waitForLoad) tab = await waitForTabComplete(tab.id, 6000);
+      results.push({ step: i, op, ok: true, ms: Date.now() - st0 });
+    } else if (op === 'query_links') {
+      assertHost(tab.url || '');
+      const res = await sendToTabContent(tab, { type: 'jarvis_query_links', params: step }, { write: false });
+      collectedLinks = Array.isArray(res.links) ? res.links : [];
+      results.push({ step: i, op, ok: true, ms: Date.now() - st0, count: collectedLinks.length });
+    } else if (op === 'download_links') {
+      const subfolder = sanitizeDownloadSubfolder(step.subfolder || 'Inbox', 'Inbox');
+      const maxParallel = Math.min(4, Math.max(1, Number(step.parallel) || 4));
+      const maxDl = Math.min(16, Math.max(1, Number(step.maxDownloads) || 12));
+      const dlFilter = compileFilterOrRegex(step.includeText || step.filter);
+      const rawQueue = Array.isArray(step.urls) ? step.urls.map((u) => ({ href: u, text: '' })) : collectedLinks;
+      const queue = rawQueue
+        .filter((item) => !dlFilter || dlFilter.test(item.text || '') || dlFilter.test(item.href || ''))
+        .filter((item) => !seenDownloads.has(item.href))
+        .slice(0, maxDl);
+      for (let j = 0; j < queue.length; j += maxParallel) {
+        const batch = queue.slice(j, j + maxParallel);
+        const batchOut = await Promise.all(batch.map(async (item, k) => {
+          assertHost(item.href);
+          let leaf = sanitizeDownloadLeaf(new URL(item.href).pathname, `resource_${j + k + 1}.pdf`);
+          if (!leaf.includes('.') && item.text) leaf = sanitizeDownloadLeaf(`${item.text}.pdf`, leaf);
+          const dlId = await chrome.downloads.download({
+            url: item.href,
+            filename: `JARVIS-Inbox/${subfolder}/${leaf}`,
+            conflictAction: 'uniquify',
+            saveAs: false,
+          });
+          seenDownloads.add(item.href);
+          return { id: dlId, filename: `JARVIS-Inbox/${subfolder}/${leaf}`, safeHref: item.safeHref || item.href };
+        }));
+        downloads.push(...batchOut);
+      }
+      if (wfKey && downloads.length && chrome.storage?.session?.set) {
+        await chrome.storage.session.set({ [wfKey]: [...seenDownloads].slice(-64) }).catch(() => {});
+      }
+      results.push({ step: i, op, ok: true, ms: Date.now() - st0, count: downloads.length });
+    } else if (op === 'read_summary') {
+      assertHost(tab.url || '');
+      const res = await sendToTabContent(tab, { type: 'jarvis_read_page', params: { maxChars: 2400, maxElements: 35 } }, { write: false });
+      results.push({ step: i, op, ok: !!res.ok, ms: Date.now() - st0, title: res.data?.title || '', headings: res.data?.headings?.slice(0, 12) || [] });
+    }
+  }
+
+  addLog('workflow', `Completed ${results.length} steps in ${Date.now() - t0}ms (${downloads.length} downloads)`);
+  return {
+    ok: true,
+    tabId: tab.id,
+    finalUrl: tab.url || '',
+    wallMs: Date.now() - t0,
+    steps: results,
+    links: collectedLinks.map((l) => ({ text: l.text, safeHref: l.safeHref })),
+    downloads,
+  };
+}
+
 async function handleManageTabs(params = {}) {
   const op = String(params.op || '');
 
   if (op === 'open') {
     const url = params.url ? String(params.url).trim() : undefined;
     if (url && !/^https?:\/\//i.test(url)) throw new Error('Only http:// and https:// URLs can be opened.');
+    if (url) {
+      const check = safety.checkUrlAccess(url, cfg.siteRules);
+      if (!check.allowed) throw new Error(check.reason);
+    }
     const created = await chrome.tabs.create({
       url,
       active: params.active !== false,

@@ -50,7 +50,23 @@ pub(crate) fn start_voice(app: &AppHandle) {
         cmd.arg("--model").arg(dir);
     }
     if let Ok(data_dir) = app.path().app_data_dir() {
-        cmd.arg("--wake-models").arg(data_dir.join("models").join("vad-wake"));
+        let wake_dir = data_dir.join("models").join("vad-wake");
+        if !wake_dir.exists() {
+            if let Some(parent) = data_dir.parent() {
+                let legacy = parent.join("com.kenkai.roamies").join("models").join("vad-wake");
+                if legacy.is_dir() && std::fs::create_dir_all(&wake_dir).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&legacy) {
+                        for ent in entries.flatten() {
+                            let src = ent.path();
+                            if src.is_file() {
+                                let _ = std::fs::copy(&src, wake_dir.join(ent.file_name()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cmd.arg("--wake-models").arg(wake_dir);
     }
     // Microsoft's ONNX Runtime, bundled as a resource (fetch-onnxruntime.sh); the helper loads it at run time.
     #[cfg(any(windows, target_os = "linux"))]

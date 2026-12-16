@@ -44,7 +44,7 @@ static AUDIO_OVERLAY: Mutex<Option<String>> = Mutex::new(None);
 /// Tracks whether JARVIS avatar is currently visible on the active monitor so monitor switches preserve visibility.
 static SIDEKICK_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// Per-overlay clickable state so one overlay going cold never clobbers another overlay's hot state.
-static HOT_OVERLAYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+pub(crate) static HOT_OVERLAYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// Windows Control Center Panel mode: pinned (true = stays open like a real desktop app) vs quick-hide on blur (false).
 static PANEL_PINNED: AtomicBool = AtomicBool::new(cfg!(target_os = "windows"));
 
@@ -382,9 +382,9 @@ fn set_hot(window: WebviewWindow, hot: bool) {
     if cfg!(target_os = "linux") {
         return;
     }
-    // A fullscreen game in front gets every click (fullscreen.rs).
+    // A fullscreen game in front gets every click on its own monitor only (fullscreen.rs).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let hot = hot && !fullscreen::GAME.load(Ordering::Relaxed);
+    let hot = hot && !fullscreen::is_game_on(window.label());
     let set = HOT_OVERLAYS.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut guard) = set.lock() {
         let label = window.label().to_string();
@@ -1079,8 +1079,18 @@ fn show_panel(app: &AppHandle, rect: Option<tauri::Rect>, toggle: bool) {
     };
     let rect = rect.or_else(|| app.tray_by_id("roamies").and_then(|t| t.rect().ok().flatten()));
     *PANEL_FROM.lock().unwrap() = rect;
-    // On Windows preserve user's resized/maximized window bounds after first placement!
-    if !cfg!(target_os = "windows") || !PANEL_PLACED_ONCE.swap(true, Ordering::SeqCst) {
+    // On Windows preserve user's resized/maximized bounds after first placement, EXCEPT if monitor was unplugged!
+    let mut off_screen = false;
+    if cfg!(target_os = "windows") {
+        if let (Ok(pos), Ok(mons)) = (w.outer_position(), app.available_monitors()) {
+            off_screen = !mons.iter().any(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                pos.x >= mp.x - 40 && pos.x < mp.x + ms.width as i32 - 40 && pos.y >= mp.y - 40 && pos.y < mp.y + ms.height as i32 - 40
+            });
+        }
+    }
+    if !cfg!(target_os = "windows") || !PANEL_PLACED_ONCE.swap(true, Ordering::SeqCst) || off_screen {
         PANEL_FROM_BOTTOM.store(place_panel(app, &w, rect), Ordering::SeqCst);
     }
     PANEL_GEN.fetch_add(1, Ordering::SeqCst);
@@ -1614,7 +1624,8 @@ fn pick_workplace_monitor(count: usize, requested: Option<usize>) -> Option<usiz
 }
 
 fn open_workplace_hud(app: &AppHandle, requested: Option<usize>) {
-    let Ok(monitors) = app.available_monitors() else { return };
+    let Ok(mut monitors) = app.available_monitors() else { return };
+    monitors.sort_by_key(|m| (m.position().x, m.position().y));
     let Some(idx) = pick_workplace_monitor(monitors.len(), requested) else { return };
     let mon = &monitors[idx];
     let scale = mon.scale_factor();
@@ -2615,7 +2626,7 @@ fn update(app: &AppHandle, install: bool) {
         };
         let found = match app.updater() {
             Ok(u) => u.check().await,
-            Err(e) => Err(e),
+            Err(_) => Ok(None),
         };
         match found {
             Ok(None) => status("none", json!({})),
@@ -2721,11 +2732,12 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         Some("talk_toggle") => to_voice(app, &json!({ "cmd": "toggle" })),
         // Roamies is answering or speaking: the wake word waits, so it can't wake itself.
         Some("wake_hold") => to_voice(app, &json!({ "cmd": "wake_hold", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
-        // Windows speaker barge-in: keep AEC mic active while JARVIS speaks so user can interrupt mid-sentence.
+        // Windows speaker barge-in: keep AEC mic active while JARVIS speaks (default wake-word only).
         Some("speaking") => to_voice(app, &json!({
             "cmd": "speaking",
             "on": msg.get("on").and_then(Value::as_bool) == Some(true),
             "barge_in": msg.get("barge_in").and_then(Value::as_bool).unwrap_or(true),
+            "mode": msg.get("mode").and_then(Value::as_str).unwrap_or("wake"),
         })),
         Some("load_wake_models") => {
             if let Some(dir) = msg.get("dir").and_then(Value::as_str) {
@@ -2763,6 +2775,8 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                 to_voice(app, &json!({ "cmd": "sound", "on": sound }));
                 let cloud = msg.get("cloudStt").and_then(Value::as_bool).unwrap_or(false) || want_no_model;
                 to_voice(app, &json!({ "cmd": "cloud_stt", "on": cloud }));
+                let barge_mode = msg.get("bargeInMode").and_then(Value::as_str).unwrap_or("wake");
+                to_voice(app, &json!({ "cmd": "barge_in_mode", "mode": barge_mode }));
                 // Allow wake in Low-RAM mode too when lightweight openWakeWord ONNX is present!
                 let wake = msg.get("wake").and_then(Value::as_bool).unwrap_or(false);
                 to_voice(app, &json!({ "cmd": "wake", "on": wake }));

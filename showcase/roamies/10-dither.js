@@ -604,7 +604,16 @@
         ghost: () => !!plug?.ghost?.(),
         morph,
         get look() { return look; },
-        setLook(l) { look = pickLook(l); jst.spin = 0; jst.tail = null; },
+        setLook(l) {
+          look = pickLook(l);
+          jst.spin = 0; jst.tail = null;
+          if (look === 'jarvis' && window.Roamie.jarvisHolo) {
+            off.width = 1; off.height = 1; img = null; u32 = null; pd = null;
+            if (bloom) { bloom.width = 1; bloom.height = 1; }
+          } else if (!img && lastEnv) {
+            this.resize(lastEnv);
+          }
+        },
         resize(env) {
           lastEnv = env;
           const S = Roamie.unit(env);
@@ -612,8 +621,13 @@
           P = K > 1 ? K * Math.max(1, Math.round(base / K)) : Math.max(o.pixel < 1 ? 2 : 3, Math.round(base));
           gw = Math.ceil(env.w / P); gh = Math.ceil(env.h / P);
           IW = gw * K; IH = gh * K;
-          off.width = IW; off.height = IH; img = octx.createImageData(IW, IH); u32 = new Uint32Array(img.data.buffer); pd = null;
-          if (bloom) { bloom.width = Math.ceil(gw / 4); bloom.height = Math.ceil(gh / 4); }
+          if (look === 'jarvis' && window.Roamie.jarvisHolo) {
+            off.width = 1; off.height = 1; img = null; u32 = null; pd = null;
+            if (bloom) { bloom.width = 1; bloom.height = 1; }
+          } else {
+            off.width = IW; off.height = IH; img = octx.createImageData(IW, IH); u32 = new Uint32Array(img.data.buffer); pd = null;
+            if (bloom) { bloom.width = Math.ceil(gw / 4); bloom.height = Math.ceil(gh / 4); }
+          }
           R = form === 'cursor' ? 26 : clamp(S * 0.15, 28, 140) * (form === 'small' ? 0.5 : 1); m.radius = R * (o.ears || o.antenna ? 1.35 : 1.25);
         },
         boop() { sq.kick(11); S('boop'); if (ant) ant.forEach((p, i) => { p.vx += rand(-1, 1) * 260 * i; }); if (!forced) startAct('hype', true); },
@@ -745,7 +759,20 @@
         paint(env) {
           ready = false; rect = null;
           // Drawn natively while it follows (m.native): nothing here until the page takes it back.
-          if (!img || pres.state === 'hidden' || m.native) return null;
+          if (pres.state === 'hidden' || m.native) return null;
+          const holoOnly = look === 'jarvis' && !!window.Roamie.jarvisHolo;
+          if (holoOnly) {
+            const bx = m.x + ox, by = m.y + oy;
+            const pad = Math.ceil(R * 2.1);
+            const gx0 = clamp(Math.floor((bx - pad) / P), 0, gw);
+            const gy0 = clamp(Math.floor((by - pad) / P), 0, gh);
+            const gx1 = clamp(Math.ceil((bx + pad) / P), 0, gw);
+            const gy1 = clamp(Math.ceil((by + pad) / P), 0, gh);
+            rect = [gx0, gy0, gx1, gy1];
+            ready = true;
+            return { x: gx0 * P, y: gy0 * P, w: (gx1 - gx0) * P, h: (gy1 - gy0) * P };
+          }
+          if (!img) return null;
           d = img.data; clear = !!env.transparent;
           dx0 = gw; dy0 = gh; dx1 = -1; dy1 = -1;
           const performing = pres.state === 'in' || pres.state === 'out';

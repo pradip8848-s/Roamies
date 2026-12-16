@@ -173,6 +173,48 @@ enum Phase {
     Finishing,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BargeInMode {
+    /// Default: interrupt TTS ONLY on "Jarvis" / "Hey Jarvis" (OWW or Parakeet scan_barge_in), ignoring room noise.
+    Wake,
+    /// Opt-in: interrupt TTS on any sustained clean human voice.
+    Voice,
+    /// Disable audio barge-in during TTS (talk chord / toggle still interrupts).
+    Off,
+}
+
+impl BargeInMode {
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "voice" | "any" => Self::Voice,
+            "off" | "none" | "disabled" => Self::Off,
+            _ => Self::Wake,
+        }
+    }
+}
+
+/// Pre-finish speech-energy gate: rejects silence or transient clicks (<180 ms of voiced frames)
+/// before exporting a WAV or emitting "Transcribing…".
+fn has_real_speech(samples: &[f32]) -> bool {
+    const FRAME: usize = 480; // 30 ms @ 16 kHz
+    const MIN_VOICED_FRAMES: usize = 6; // 180 ms total voiced energy
+    const MIN_FRAME_RMS: f32 = 0.006;
+    if samples.len() < FRAME * MIN_VOICED_FRAMES {
+        return false;
+    }
+    let mut voiced = 0usize;
+    for chunk in samples.chunks_exact(FRAME) {
+        let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+        if rms >= MIN_FRAME_RMS {
+            voiced += 1;
+            if voiced >= MIN_VOICED_FRAMES {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const TAP_LIMIT: f64 = 0.25;
 // A release must last this long to count, so one glitchy frame of key state can't end a session.
 const RELEASE_DEBOUNCE: f64 = 0.09;
@@ -185,10 +227,12 @@ const READ_EVERY: f64 = 0.8;
 // Parakeet makes up words ("Thank you.") from silence, so a take is only read once the mic heard a voice:
 // about -49 dBFS, above room noise and below quiet speech.
 const SPEECH_LEVEL: f64 = 0.15;
-// A take the app opened itself (auto-listen) counts as speech only once a voice stays up this long without a break: a
-// click, tap or bump (~50 ms) is shorter, while even a crisp word ("Yes", "Stop") stays up >= 80 ms (#131).
-const VOICE_ONSET: f64 = 0.08;
-// Sustained clean human voice duration required to trigger speaker barge-in while TTS plays.
+// A take the app opened itself (auto-listen) counts as speech only once a voice stays up this long without a break:
+// 220 ms rejects desk taps, clicks, coughs, and brief room noise while catching real spoken words cleanly.
+const VOICE_ONSET: f64 = 0.22;
+// Brief settle window after TTS ends so decaying speaker reverb doesn't false-trigger HandsFree/Wake.
+const REVERB_SETTLE: f64 = 0.28;
+// Sustained clean human voice duration required to trigger speaker barge-in (Voice mode) or wake-probe (Wake mode).
 const BARGE_ONSET: f64 = 0.26;
 // Pre-roll kept during Speaking so the first syllable of a barge-in command is never clipped.
 const BARGE_PREROLL: f64 = 0.40;
@@ -329,8 +373,12 @@ struct Voice {
     mic_muted_logged: bool,
     last_drop_log: f64,
     // Speaker barge-in state (Phase::Speaking)
+    barge_in_mode: BargeInMode,
     speaking_started_at: f64,
+    reverb_settle_until: f64,
     barge_run: f64,
+    barge_probe_at: f64,
+    barge_reading: bool,
     // What's being said while listening for the phrase: where it starts in the buffer, when, whether it was read.
     utter: Option<usize>,
     utter_at: f64,
@@ -397,8 +445,12 @@ impl Voice {
             zombie_retries: 0,
             mic_muted_logged: false,
             last_drop_log: 0.0,
+            barge_in_mode: BargeInMode::Wake,
             speaking_started_at: 0.0,
+            reverb_settle_until: 0.0,
             barge_run: 0.0,
+            barge_probe_at: 0.0,
+            barge_reading: false,
             utter: None,
             utter_at: 0.0,
             utter_read: false,
@@ -720,6 +772,12 @@ impl Voice {
     fn close_take(&mut self, now: f64) {
         self.stop_audio();
         let audio = std::mem::take(&mut *self.buf.lock().unwrap());
+        let voiced = !self.best.is_empty() || has_real_speech(&audio);
+        if !voiced {
+            self.spoke = false;
+            self.last_audio_file = None;
+            return self.finalize();
+        }
         self.last_audio_file = if self.cloud_stt && self.spoke { write_temp_wav(&audio, self.take) } else { None };
         if self.cloud_stt && self.last_audio_file.is_some() {
             return self.finalize();
@@ -738,7 +796,11 @@ impl Voice {
             self.reading = false;
         }
         // A take started by the wake phrase: the phrase itself isn't part of what was said.
-        let text = if self.woke && !text.is_empty() { self.wake.match_rest(&text).unwrap_or_else(|| wake::dropping(self.wake_words, &text)) } else { text };
+        let text = if self.woke && !text.is_empty() {
+            self.wake.scan_barge_in(&text).rest.unwrap_or_else(|| wake::dropping(self.wake_words, &text))
+        } else {
+            text
+        };
         // A closing read that came back empty keeps whatever the live reads heard.
         if !text.is_empty() && text != self.best {
             if words(&text) != words(&self.best) {
@@ -766,16 +828,23 @@ impl Voice {
         let now = self.now();
         let silero_prob = self.silero.as_mut().and_then(|vad| vad.process(samples));
         if matches!(self.phase, Phase::Wake | Phase::Speaking) {
-            if let Some(oww) = self.oww.as_mut() {
-                if let Some(score) = oww.process(samples) {
-                    if self.phase == Phase::Speaking {
-                        log(&format!("barge-in: openWakeWord triggered ({score:.2})"));
-                        self.trigger_barge_in("wake", now);
-                        return;
-                    } else if self.phase == Phase::Wake {
-                        log(&format!("wake: openWakeWord triggered ({score:.2})"));
-                        self.trigger_neural_wake(now);
-                        return;
+            let allow_oww = self.phase == Phase::Wake
+                || (self.barge_in_mode != BargeInMode::Off && now - self.speaking_started_at >= 0.35);
+            if allow_oww {
+                if let Some(oww) = self.oww.as_mut() {
+                    if let Some(score) = oww.process(samples) {
+                        if self.phase == Phase::Speaking {
+                            // Require slightly stronger OWW confidence during active TTS playback.
+                            if score >= 0.62 {
+                                log(&format!("barge-in: openWakeWord triggered ({score:.2})"));
+                                self.trigger_barge_in("wake", now);
+                                return;
+                            }
+                        } else if self.phase == Phase::Wake && now >= self.reverb_settle_until {
+                            log(&format!("wake: openWakeWord triggered ({score:.2})"));
+                            self.trigger_neural_wake(now);
+                            return;
+                        }
                     }
                 }
             }
@@ -797,18 +866,55 @@ impl Voice {
             None => energy_voice,
         };
         if self.phase == Phase::Speaking {
+            if self.barge_in_mode == BargeInMode::Off {
+                return;
+            }
             // Allow 350ms settle window after TTS begins so speaker click doesn't false-barge.
             if now - self.speaking_started_at >= 0.35 {
                 let strong_human = match silero_prob {
-                    Some(p) => p >= 0.65 && v > self.floor.voice_min().max(0.22),
+                    Some(p) => p >= 0.68 && v > self.floor.voice_min().max(0.24),
                     None => energy_voice && v > (self.floor.voice_min() + 0.10).max(0.32),
                 };
                 self.barge_run = if strong_human { self.barge_run + dt } else { (self.barge_run - dt * 2.0).max(0.0) };
-                if self.barge_run >= BARGE_ONSET {
-                    log(&format!("barge-in: sustained human voice ({:.2}s, level {:.2})", self.barge_run, v));
-                    self.trigger_barge_in("voice", now);
+                match self.barge_in_mode {
+                    BargeInMode::Voice => {
+                        if self.barge_run >= BARGE_ONSET {
+                            log(&format!("barge-in: sustained human voice ({:.2}s, level {:.2})", self.barge_run, v));
+                            self.trigger_barge_in("voice", now);
+                        }
+                    }
+                    BargeInMode::Wake => {
+                        // In Wake barge-in mode, NEVER interrupt on arbitrary room sound/voice.
+                        // When Parakeet is loaded, run lightweight wake-only probes on sustained speech
+                        // so bare "Jarvis" or "Hey Jarvis" interrupts reliably even without OWW.
+                        if self.barge_run >= 0.28
+                            && !self.barge_reading
+                            && now - self.barge_probe_at >= 0.65
+                        {
+                            if let Some(engine) = &self.engine {
+                                let audio = {
+                                    let buf = self.buf.lock().unwrap();
+                                    let take_n = (2.0 * RATE as f64) as usize;
+                                    let start = buf.len().saturating_sub(take_n);
+                                    buf[start..].to_vec()
+                                };
+                                if has_real_speech(&audio) {
+                                    self.barge_probe_at = now;
+                                    self.barge_reading = engine
+                                        .send(Job { take: self.take, audio, last: false, wake: true })
+                                        .is_ok();
+                                }
+                            }
+                        }
+                    }
+                    BargeInMode::Off => {}
                 }
             }
+            return;
+        }
+        // Suppress residual speaker reverb right after TTS stops so echo tail never triggers false listening.
+        if now < self.reverb_settle_until {
+            self.voice_run = 0.0;
             return;
         }
         self.voice_run = if voice { self.voice_run + dt } else { 0.0 };
@@ -851,9 +957,18 @@ impl Voice {
             self.wake_reading = false;
             self.buf.lock().unwrap().clear();
         }
+        if let Some(s) = self.silero.as_mut() {
+            s.reset();
+        }
+        if let Some(o) = self.oww.as_mut() {
+            o.reset();
+        }
         self.phase = Phase::Speaking;
+        self.take += 1;
         self.speaking_started_at = now;
         self.barge_run = 0.0;
+        self.barge_probe_at = now;
+        self.barge_reading = false;
         self.last_level = now;
         if !had_source && keys::mic_allowed() {
             if let Err(e) = self.open_audio() {
@@ -862,15 +977,24 @@ impl Voice {
                 return;
             }
         }
-        log("barge-in: listening with AEC while JARVIS speaks");
+        log(&format!("barge-in: listening with AEC while JARVIS speaks (mode={:?})", self.barge_in_mode));
     }
 
     fn stop_speaking(&mut self, keep_wake_warm: bool) {
         if self.phase != Phase::Speaking {
             return;
         }
+        let now = self.now();
         self.barge_run = 0.0;
+        self.barge_reading = false;
+        self.reverb_settle_until = now + REVERB_SETTLE;
         self.buf.lock().unwrap().clear();
+        if let Some(s) = self.silero.as_mut() {
+            s.reset();
+        }
+        if let Some(o) = self.oww.as_mut() {
+            o.reset();
+        }
         // Keep the WASAPI mic stream warm across Speaking -> Wake so the Windows tray mic icon never drops out
         // and the user can immediately say "Hey Jarvis" after a reply with 0 ms device-reopen latency!
         if keep_wake_warm
@@ -879,7 +1003,6 @@ impl Voice {
             && self.source.is_some()
             && (self.engine.is_some() || self.oww.is_some())
         {
-            let now = self.now();
             self.phase = Phase::Wake;
             self.take += 1;
             self.best.clear();
@@ -902,7 +1025,10 @@ impl Voice {
     }
 
     fn tick_speaking(&mut self) {
-        let keep = (BARGE_PREROLL * RATE as f64) as usize;
+        // Keep up to 2.0s in Wake barge-in mode so Parakeet wake-probes capture the full phrase;
+        // trigger_barge_in trims down to BARGE_PREROLL (400ms) when handing off to HandsFree.
+        let keep_secs = if self.barge_in_mode == BargeInMode::Wake && self.engine.is_some() { 2.0 } else { BARGE_PREROLL };
+        let keep = (keep_secs * RATE as f64) as usize;
         let mut buf = self.buf.lock().unwrap();
         if buf.len() > keep + RATE as usize / 10 {
             let cut = buf.len() - keep;
@@ -912,8 +1038,9 @@ impl Voice {
 
     fn trigger_barge_in(&mut self, trigger: &str, now: f64) {
         emit(json!({ "type": "barge_in", "trigger": trigger }));
-        // Retain last 400ms pre-roll so the user's interrupting words are preserved seamlessly!
-        let keep = (BARGE_PREROLL * RATE as f64) as usize;
+        // Retain last 400ms pre-roll for voice barge-in, or 200ms after wake word so trailing command starts cleanly.
+        let keep_secs = if trigger == "wake" { 0.20 } else { BARGE_PREROLL };
+        let keep = (keep_secs * RATE as f64) as usize;
         {
             let mut buf = self.buf.lock().unwrap();
             if buf.len() > keep {
@@ -921,15 +1048,26 @@ impl Voice {
                 buf.drain(..cut);
             }
         }
+        if let Some(s) = self.silero.as_mut() {
+            s.reset();
+        }
+        if let Some(o) = self.oww.as_mut() {
+            o.reset();
+        }
         self.woke = trigger == "wake";
         self.wake_words = 0;
         self.barge_run = 0.0;
+        self.barge_reading = false;
+        self.reverb_settle_until = if trigger == "voice" { 0.0 } else { now + REVERB_SETTLE };
         self.phase = Phase::HandsFree;
         self.nothing_wait = self.default_nothing_wait;
         self.chord_at = now;
         self.take += 1;
+        // Only mark spoke=true for voice barge-in; for wake/toggle barge-in, wait for real speech
+        // so saying just "Jarvis" to stop TTS never submits an empty WAV to "Transcribing…".
         self.spoke = trigger == "voice";
-        self.needs_voice = false;
+        self.needs_voice = trigger != "voice";
+        self.voice_run = 0.0;
         self.reading = false;
         self.read_len = 0;
         self.heard_len = 0;
@@ -1034,13 +1172,22 @@ impl Voice {
         let now = self.now();
         self.wake_cooldown_until = 0.0;
         if matches!(self.phase, Phase::Wake | Phase::Speaking) && self.source.is_some() {
+            let from_speaking = self.phase == Phase::Speaking;
             self.buf.lock().unwrap().clear();
+            if let Some(s) = self.silero.as_mut() {
+                s.reset();
+            }
+            if let Some(o) = self.oww.as_mut() {
+                o.reset();
+            }
             self.utter = None;
             self.utter_read = false;
             self.early_wake_read = false;
             self.mid_wake_read = false;
             self.wake_reading = false;
             self.barge_run = 0.0;
+            self.barge_reading = false;
+            self.reverb_settle_until = if from_speaking { now + REVERB_SETTLE } else { 0.0 };
             self.woke = false;
             self.wake_words = 0;
             self.nothing_wait = wait.unwrap_or(8.0).clamp(3.0, 15.0);
@@ -1253,7 +1400,34 @@ impl Voice {
     }
 
     fn on_wake_text(&mut self, take: u64, text: String) {
-        if take != self.take || self.phase != Phase::Wake {
+        if take != self.take {
+            return;
+        }
+        if self.phase == Phase::Speaking {
+            self.barge_reading = false;
+            if self.barge_in_mode != BargeInMode::Wake {
+                return;
+            }
+            let scan = self.wake.scan_barge_in(&text);
+            let Some(rest) = scan.rest else {
+                if !text.is_empty() {
+                    log(&format!("barge-in wake: ignored non-wake speech ({} words)", wake::tokens(&text).len()));
+                }
+                return;
+            };
+            log(&format!("barge-in: wake phrase heard during speech (distance {})", scan.distance.unwrap_or(0)));
+            let now = self.now();
+            self.trigger_barge_in("wake", now);
+            self.wake_words = wake::tokens(&text).len().saturating_sub(wake::tokens(&rest).len());
+            if !rest.is_empty() {
+                self.best = rest;
+                self.spoke = true;
+                self.needs_voice = false;
+                emit(json!({ "type": "partial", "text": self.best }));
+            }
+            return;
+        }
+        if self.phase != Phase::Wake {
             return;
         }
         self.wake_reading = false;
@@ -1314,12 +1488,21 @@ impl Voice {
                 }
                 // Roamies is answering or speaking: don't listen for the phrase (it mustn't wake itself).
                 Some("wake_hold") => self.set_wake_hold(msg.get("on").and_then(Value::as_bool) == Some(true)),
+                Some("barge_in_mode") => {
+                    if let Some(m) = msg.get("mode").and_then(Value::as_str) {
+                        self.barge_in_mode = BargeInMode::from_str(m);
+                        log(&format!("barge_in_mode: {:?}", self.barge_in_mode));
+                    }
+                }
                 // Speaker barge-in mode: keep AEC mic active while TTS plays so user can interrupt mid-sentence.
                 Some("speaking") => {
                     let on = msg.get("on").and_then(Value::as_bool) == Some(true);
                     let barge_in = msg.get("barge_in").and_then(Value::as_bool).unwrap_or(true);
+                    if let Some(m) = msg.get("mode").and_then(Value::as_str) {
+                        self.barge_in_mode = BargeInMode::from_str(m);
+                    }
                     let now = self.now();
-                    if on && barge_in {
+                    if on && barge_in && self.barge_in_mode != BargeInMode::Off {
                         self.start_speaking(now);
                     } else {
                         self.stop_speaking(true);
@@ -1942,7 +2125,7 @@ mod tests {
     #[test]
     fn speaking_barge_in_transitions_to_handsfree_preserving_preroll() {
         let (mut v, _jobs, wav) = voice();
-        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true, "mode": "voice" })));
         assert_eq!(v.phase, Phase::Speaking);
         assert!(v.source.is_some());
         v.buf.lock().unwrap().extend(vec![0.25f32; RATE as usize]); // 1.0s audio
@@ -1957,7 +2140,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(v.phase, Phase::HandsFree, "sustained human speech during TTS must barge in to HandsFree");
+        assert_eq!(v.phase, Phase::HandsFree, "sustained human speech during TTS must barge in to HandsFree in voice mode");
         assert!(v.spoke);
         let kept = v.buf.lock().unwrap().len();
         assert!(kept <= (BARGE_PREROLL * RATE as f64) as usize + 1024 && kept > 0, "must preserve ~400ms pre-roll (got {kept})");
@@ -2051,6 +2234,69 @@ mod tests {
         assert!(v.mid_wake_read, "mid 1.45s wake probe should fire for continuous speech");
         let j2 = jobs.try_recv().expect("mid wake job");
         assert!(j2.wake);
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn default_wake_barge_in_ignores_loud_room_noise_and_interrupts_on_jarvis() {
+        let (mut v, jobs, wav) = voice();
+        v.handle(Ev::Cmd(json!({ "cmd": "wake_name", "word": "Jarvis" })));
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        assert_eq!(v.phase, Phase::Speaking);
+        assert_eq!(v.barge_in_mode, BargeInMode::Wake);
+        v.buf.lock().unwrap().extend(vec![0.25f32; RATE as usize]);
+        v.speaking_started_at = v.now() - 1.0;
+        v.barge_probe_at = v.now() - 1.0;
+        let mut t = v.now();
+        v.last_level = t;
+        for _ in 0..40 {
+            t += 0.01;
+            v.level_reading_with_vad(0.85, t, Some(0.92));
+        }
+        // Loud non-wake noise must NOT directly barge into HandsFree!
+        assert_eq!(v.phase, Phase::Speaking, "default Wake mode must NEVER interrupt on arbitrary voice/noise");
+        // Parakeet wake-probe job was dispatched; non-wake text must be ignored cleanly.
+        let job = jobs.try_recv().expect("barge wake probe job");
+        assert!(job.wake);
+        v.on_wake_text(job.take, "that sounds interesting wait a second".into());
+        assert_eq!(v.phase, Phase::Speaking, "non-wake probe text must keep JARVIS speaking");
+        // Bare "Jarvis" OR "Hey Jarvis" at start of probe interrupts cleanly!
+        v.on_wake_text(v.take, "Jarvis stop explain the second part".into());
+        assert_eq!(v.phase, Phase::HandsFree, "saying bare Jarvis during TTS must interrupt into HandsFree");
+        assert_eq!(v.best, "stop explain the second part");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn has_real_speech_rejects_silence_and_transient_clicks() {
+        assert!(!has_real_speech(&vec![0.0f32; RATE as usize]));
+        let mut click = vec![0.0f32; RATE as usize];
+        for s in &mut click[100..250] {
+            *s = 0.5;
+        }
+        assert!(!has_real_speech(&click), "short 10ms click must be rejected");
+        let speech = vec![0.05f32; RATE as usize / 2];
+        assert!(has_real_speech(&speech), "500ms voiced audio must pass");
+    }
+
+    #[test]
+    fn reverb_settle_suppresses_post_tts_echo_after_speaking() {
+        let (mut v, _jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        v.handle(Ev::Cmd(json!({ "cmd": "speaking", "on": true, "barge_in": true })));
+        v.handle(Ev::Cmd(json!({ "cmd": "listen", "wait": 8.0 })));
+        assert_eq!(v.phase, Phase::HandsFree);
+        // Immediately after Speaking -> HandsFree, residual echo within 280ms settle must NOT set spoke=true
+        let now = v.now();
+        v.level_reading_with_vad(0.80, now + 0.05, Some(0.90));
+        assert!(!v.spoke, "echo during 280ms post-TTS reverb settle must not mark spoke=true");
+        // After settle expires, real speech counts normally
+        v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.05, Some(0.90));
+        v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.15, Some(0.90));
+        v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.25, Some(0.90));
+        v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.35, Some(0.90));
+        assert!(v.spoke, "sustained speech after reverb settle must mark spoke=true");
         let _ = std::fs::remove_file(wav);
     }
 }

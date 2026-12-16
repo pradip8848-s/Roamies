@@ -658,7 +658,8 @@
       // Everyone gone: nothing to draw, so the canvas is cleared once and only the bookkeeping (timers,
       // closing bubbles) ticks, ten times a second, off the display clock. A host message wakes it at once.
       const gone = list.length > 0 && list.every((o) => o.c.gone && !o.c.mover.dragging);
-      if (gone && blank && now - last < 100) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, 100 - (now - last)); return; }
+      const dormantMs = R.monActive === false ? 500 : 100;
+      if (gone && blank && now - last < dormantMs) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, dormantMs - (now - last)); return; }
       // On a 120 Hz screen only a moving cursor being followed (or a drag) needs every frame; the rest runs at 60.
       const fast = list.some((o) => o.c.mover.dragging || (o.c.mover.drive && now - pointer.last < 150));
       skip = !gone && !skip && now - last < 12 && !fast;
@@ -685,7 +686,7 @@
         }
         c.update(dt, env);
       }
-      if (gone) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, 100); return; }
+      if (gone) { nap = setTimeout(() => { nap = 0; requestAnimationFrame(frame); }, dormantMs); return; }
       const order = [...list].sort((a, b) => a.c.mover.y - b.c.mover.y);
       let U = null, sig = '';
       for (const o of order) {

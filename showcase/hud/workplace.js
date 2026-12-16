@@ -32,13 +32,13 @@
     }
   }
 
-  // ---------- High-DPI Canvas Resize Cache (Zero per-frame layout reflows, DPR capped at 1.5) ----------
+  // ---------- High-DPI Canvas Resize Cache (Zero per-frame layout reflows, crisp 4K DPR up to 2.0) ----------
   const canvasCache = new WeakMap();
   const canvasObserver = typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver((entries) => {
         for (const entry of entries) {
           const canvas = entry.target;
-          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+          const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
           const cw = Math.max(10, entry.contentRect.width || canvas.clientWidth || 10);
           const ch = Math.max(10, entry.contentRect.height || canvas.clientHeight || 10);
           const pw = Math.round(cw * dpr);
@@ -57,7 +57,7 @@
   function fitCanvas(canvas) {
     const cached = canvasCache.get(canvas);
     if (cached) return cached;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
     const r = canvas.getBoundingClientRect();
     const cw = Math.max(10, r.width || canvas.width || 10);
     const ch = Math.max(10, r.height || canvas.height || 10);

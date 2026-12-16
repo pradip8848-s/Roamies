@@ -5,61 +5,7 @@
   const R = window.Roamie;
   const { clamp, lerp } = R;
 
-  // ---------- dot-matrix glyphs: real font, supersampled, thresholded to two brightness levels ----------
-  const CW = 6, CH = 10, SS = 4;
-  const glyphs = new Map();
-  let gcan = null, gctx = null;
-  const glyph = (ch) => {
-    let g = glyphs.get(ch);
-    if (g) return g;
-    if (!gcan) {
-      gcan = document.createElement('canvas'); gcan.width = CW * SS; gcan.height = CH * SS;
-      gctx = gcan.getContext('2d', { willReadFrequently: true });
-    }
-    gctx.clearRect(0, 0, gcan.width, gcan.height);
-    gctx.fillStyle = '#fff'; gctx.textAlign = 'center'; gctx.textBaseline = 'alphabetic';
-    gctx.font = `700 ${9 * SS}px Menlo, "SF Mono", ui-monospace, monospace`;
-    gctx.fillText(ch, 2.5 * SS, 8 * SS);
-    const px = gctx.getImageData(0, 0, gcan.width, gcan.height).data;
-    const pts = [];
-    for (let y = 0; y < CH; y++) for (let x = 0; x < CW - 1; x++) {
-      let a = 0;
-      for (let j = 0; j < SS; j++) for (let i = 0; i < SS; i++) a += px[((y * SS + j) * gcan.width + x * SS + i) * 4 + 3];
-      a /= SS * SS * 255;
-      if (a > 0.5) pts.push(x, y, 2); else if (a > 0.26) pts.push(x, y, 1);
-    }
-    g = pts; glyphs.set(ch, g);
-    return g;
-  };
-
-  // Emoji: drawn as two cells of coloured LED dots. They take two UTF-16 units (a surrogate pair, or a symbol
-  // plus its emoji selector), which is also two columns in the layout, so wrapping and streaming line up.
   const EMOJI = /\p{Extended_Pictographic}/u;
-  const emojis = new Map();
-  let ecan = null, ectx = null;
-  // Returns [x, y, r, g, b, ...] dots on a (2*CW-1) x CH grid, or null if this font can't draw it.
-  const emojiGlyph = (cluster) => {
-    if (emojis.has(cluster)) return emojis.get(cluster);
-    const EW = CW * 2 - 1, S = 8;
-    if (!ecan) { ecan = document.createElement('canvas'); ecan.width = EW * S; ecan.height = CH * S; ectx = ecan.getContext('2d', { willReadFrequently: true }); }
-    ectx.clearRect(0, 0, ecan.width, ecan.height);
-    ectx.textAlign = 'center'; ectx.textBaseline = 'middle';
-    ectx.font = `${CH * S * 0.82}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
-    ectx.fillText(cluster, (EW * S) / 2, (CH * S) / 2 + S * 0.3);
-    const px = ectx.getImageData(0, 0, ecan.width, ecan.height).data;
-    const pts = [];
-    for (let y = 0; y < CH; y++) for (let x = 0; x < EW; x++) {
-      let r = 0, g = 0, bl = 0, a = 0;
-      for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
-        const o = ((y * S + j) * ecan.width + x * S + i) * 4, al = px[o + 3] / 255;
-        r += px[o] * al; g += px[o + 1] * al; bl += px[o + 2] * al; a += al;
-      }
-      if (a / (S * S) > 0.35) pts.push(x, y, Math.round(r / a), Math.round(g / a), Math.round(bl / a));
-    }
-    const g = pts.length ? pts : null;
-    emojis.set(cluster, g);
-    return g;
-  };
   // At index j of s: the emoji that starts there and how many units it covers, or null.
   const emojiAt = (s, j) => {
     const cp = s.codePointAt(j);
@@ -637,8 +583,8 @@
       const streaming = bb.kind !== 'thought' && (bb.shown < bb.text.length || (bb.input?.focused && !bb.input.processing && !bb.closing));
       if (streaming && f.w > 40) {
         const run = f.w - 32, u = pen.reduced ? 0.4 : (now * 0.8) % 1;
-        ctx.save(); ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; ctx.fillStyle = G.HOT;
-        ctx.fillRect(f.x + 8 + run * u, f.y - 0.25, 16, 1.5); ctx.restore();
+        ctx.save(); ctx.fillStyle = G.rgba(G.ACC, 0.35); ctx.fillRect(f.x + 6 + run * u, f.y - 1.5, 20, 4);
+        ctx.fillStyle = G.HOT; ctx.fillRect(f.x + 8 + run * u, f.y - 0.25, 16, 1.5); ctx.restore();
       }
       // Thinking: three small squares, one lit at a time; before the words when there are any.
       if (bb.kind === 'thought' && bb.cloud.x > 0.3) {
@@ -646,7 +592,7 @@
         for (let i = 0; i < 3; i++) {
           const on = i === lit;
           ctx.save();
-          if (on) { ctx.shadowColor = G.rgba(G.ACC, 0.8); ctx.shadowBlur = 6; } else ctx.globalAlpha *= 0.55;
+          if (!on) ctx.globalAlpha *= 0.55;
           ctx.fillStyle = on ? G.ACC : G.MID; ctx.fillRect(Math.round(dx + i * 10), Math.round(cy - 2 - (on ? 1.5 : 0)), 4, 4);
           ctx.restore();
         }
@@ -657,7 +603,7 @@
         const n = Math.max(1, Math.floor((x1 - x0) / 5));
         while (inp.levels.length < n) inp.levels.unshift(0);
         if (inp.levels.length > n) inp.levels.splice(0, inp.levels.length - n);
-        ctx.save(); ctx.shadowColor = G.rgba(G.ACC, 0.6); ctx.shadowBlur = 4; ctx.fillStyle = G.ACC;
+        ctx.save(); ctx.fillStyle = G.ACC;
         for (let i = 0; i < n; i++) {
           let v = inp.levels[i];
           if (inp.processing) v = 0.15 + 0.7 * Math.max(0, Math.sin(now * 9 - i * 0.55)) ** 3;

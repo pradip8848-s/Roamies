@@ -156,6 +156,95 @@ const HANDS = process.env.ROAMIES_HANDS || '';
 const HANDS_OK = (process.platform === 'darwin' || !!HANDS) && (process.platform !== 'linux' || !!process.env.HYPRLAND_INSTANCE_SIGNATURE);
 const CAN_RUN = !!HANDS && (process.platform !== 'linux' || !!process.env.HYPRLAND_INSTANCE_SIGNATURE);
 const runHands = (args, opts) => (HANDS.endsWith('.mjs') ? run(process.execPath, [HANDS, ...args], opts) : run(HANDS, args, opts));
+
+// Build #9 Track E: Persistent hands-win --daemon client on Windows keeps COM + UIA warm (<20ms vs ~300ms spawn).
+const DAEMON_CMDS = new Set(['windows', 'front', 'monitors', 'locate', 'media-key', 'wm', 'ui', 'locate-control', 'find-text', 'capture', 'ocr-find', 'refine']);
+let handsDaemon = null;
+function killHandsDaemon() {
+  if (!handsDaemon) return;
+  const d = handsDaemon;
+  handsDaemon = null;
+  clearTimeout(d.idleTimer);
+  try { d.proc.stdin.end('{"cmd":"quit"}\n'); } catch {}
+  try { d.proc.kill(); } catch {}
+  for (const [, p] of d.pending) { clearTimeout(p.t); p.reject(new Error('hands daemon stopped')); }
+  d.pending.clear();
+}
+function ensureHandsDaemon() {
+  if (process.platform !== 'win32' || !HANDS || HANDS.endsWith('.mjs')) return null;
+  if (handsDaemon && !handsDaemon.proc.killed && handsDaemon.proc.exitCode == null) return handsDaemon;
+  let proc;
+  try {
+    proc = spawn(HANDS, ['--daemon'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  } catch { return null; }
+  const d = { proc, nextId: 1, buf: '', pending: new Map(), ready: false, readyWaiters: [], idleTimer: null };
+  const touch = () => {
+    clearTimeout(d.idleTimer);
+    d.idleTimer = setTimeout(() => { if (handsDaemon === d && d.pending.size === 0) killHandsDaemon(); }, 5 * 60_000);
+    d.idleTimer.unref?.();
+  };
+  d.touch = touch;
+  proc.stdout.on('data', (chunk) => {
+    d.buf += String(chunk);
+    for (let nl; (nl = d.buf.indexOf('\n')) >= 0; d.buf = d.buf.slice(nl + 1)) {
+      const line = d.buf.slice(0, nl).trim();
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.ready) {
+        d.ready = true;
+        for (const w of d.readyWaiters.splice(0)) w();
+        continue;
+      }
+      const p = d.pending.get(msg.id);
+      if (p) {
+        d.pending.delete(msg.id);
+        clearTimeout(p.t);
+        p.resolve(msg.res ?? { ok: false, error: 'empty daemon response' });
+        touch();
+      }
+    }
+  });
+  const onDead = () => {
+    if (handsDaemon === d) handsDaemon = null;
+    clearTimeout(d.idleTimer);
+    for (const w of d.readyWaiters.splice(0)) w();
+    for (const [, p] of d.pending) { clearTimeout(p.t); p.reject(new Error('hands daemon exited')); }
+    d.pending.clear();
+  };
+  proc.on('error', onDead);
+  proc.on('exit', onDead);
+  handsDaemon = d;
+  touch();
+  return d;
+}
+async function callHandsDaemon(args, timeoutMs = 45_000) {
+  const d = ensureHandsDaemon();
+  if (!d) return null;
+  if (!d.ready) {
+    await Promise.race([
+      new Promise((r) => d.readyWaiters.push(r)),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+  }
+  if (!d.ready || d.proc.killed || d.proc.exitCode != null) return null;
+  const id = d.nextId++;
+  d.touch();
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      d.pending.delete(id);
+      reject(new Error('hands daemon timeout'));
+    }, timeoutMs);
+    d.pending.set(id, { resolve, reject, t });
+    try {
+      d.proc.stdin.write(`${JSON.stringify({ id, args: args.map(String) })}\n`);
+    } catch (e) {
+      d.pending.delete(id);
+      clearTimeout(t);
+      reject(e);
+    }
+  });
+}
 const STALE_ID = 'The page changed since read_window, so that id is out of date. Call read_window again and use the new ids.';
 // An app named in read_window or act_in_app that isn't open: open it (with the open tool's safety check) and wait
 // up to 6 s for its window. True when it's there. Only plain app names, never paths or links.
@@ -334,19 +423,29 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     // its bubble sits on the spot being clicked. Window commands move or focus things too; the read-only ones don't.
     const wmAction = args[0] === 'wm' ? (() => { try { return JSON.parse(args[1]).action; } catch { return null; } })() : null;
     const acting = args[0] === 'act' || (args[0] === 'wm' && !['list', 'monitors', 'workspaces'].includes(wmAction));
+    const streamSteps = args[0] === 'act';
     if (acting) ui({ kind: 'hands', on: true });
     // While it acts, the Sidekick hops to where each step lands. Only the spot is passed on, never what is typed.
-    const onLine = acting ? (line) => {
+    const onLine = streamSteps ? (line) => {
       if (line[0] !== '@') return;
       let ev;
       try { ev = JSON.parse(line.slice(1)); } catch { return; }
       if (ev.ev === 'borrow') ui({ kind: 'hands', borrow: true });
-      else if (ev.ev === 'step' && Array.isArray(ev.bounds) && ev.bounds.length === 4 && ev.bounds.every(Number.isFinite)) ui({ kind: 'hands', step: { bounds: ev.bounds, ...(ev.do === 'hover' ? { hover: true } : {}) } });
+      else if (ev.ev === 'step' && Array.isArray(ev.bounds) && ev.bounds.length === 4 && ev.bounds.every(Number.isFinite)) {
+        const boundsPx = Array.isArray(ev.boundsPx) && ev.boundsPx.length === 4 && ev.boundsPx.every(Number.isFinite) ? ev.boundsPx : null;
+        ui({ kind: 'hands', step: { bounds: ev.bounds, ...(boundsPx ? { boundsPx } : {}), ...(ev.label ? { label: String(ev.label) } : {}), ...(ev.do ? { do: String(ev.do) } : {}), ...(ev.do === 'hover' ? { hover: true } : {}) } });
+      }
     } : undefined;
-    let r;
-    try { r = await runHands(args, { timeout: 120_000, onLine }); } finally { if (acting) ui({ kind: 'hands', on: false }); }
-    let res;
-    try { res = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { throw new Error(`hands helper failed: ${r.stderr.trim().slice(0, 200) || 'no output'}`); }
+    let res = null;
+    try {
+      if (process.platform === 'win32' && !streamSteps && DAEMON_CMDS.has(String(args[0] || ''))) {
+        res = await callHandsDaemon(args).catch(() => null);
+      }
+      if (!res) {
+        const r = await runHands(args, { timeout: 120_000, onLine });
+        try { res = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { throw new Error(`hands helper failed: ${r.stderr.trim().slice(0, 200) || 'no output'}`); }
+      }
+    } finally { if (acting) ui({ kind: 'hands', on: false }); }
     if (res.ok === false && !res.cancelled) {
       if (process.platform === 'darwin' && /Accessibility/i.test(res.error ?? '')) {
         // Open the exact Settings pane (once a minute at most) so the fix is one click away.
@@ -408,6 +507,20 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
     return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
   }
+  async function maybeBridgeImage(res, toolName) {
+    const vb = jarvis?.visionBridge;
+    if (!vb?.isTextOnly?.() || !Array.isArray(res?.content)) return res;
+    const img = res.content.find((p) => p?.type === 'image' && p.data);
+    if (!img) return res;
+    const caption = res.content.filter((p) => p?.type === 'text').map((p) => p.text).join('\n');
+    const inspected = await vb.inspect({
+      imageBase64: img.data,
+      mimeType: img.mediaType || 'image/jpeg',
+      toolName,
+    }).catch(() => null);
+    return `${caption}\n[Split Vision Bridge${inspected?.model ? ` via ${inspected.provider}:${inspected.model}` : ''}]: ${inspected?.text || 'No vision model available to inspect this image.'}`;
+  }
+
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
   // or "window:<id>" from list_windows. Apps that are open but hidden or minimised are brought forward.
   async function screenshot({ target = 'screen' } = {}, ctx) {
@@ -416,7 +529,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const viaHands = CAN_RUN;
     const t = String(target || 'screen').trim();
     const shot = viaHands ? await handsShot(file, t).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
-    if (shot) return shot;
+    if (shot) return maybeBridgeImage(shot, 'take_screenshot');
     if (process.platform === 'win32') {
       // DPI-aware (or scaled displays capture only the top-left part), shrunk to Claude's 1568 px cap, and the
       // file path passed by environment variable so odd characters in it can't break the script.
@@ -442,7 +555,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale), bounds: [0, 0, pw / sc, ph / sc], win: null, turn } : null;
       const data = (await fs.readFile(file)).toString('base64');
       fs.unlink(file).catch(() => {});
-      return { content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] };
+      return maybeBridgeImage({ content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] }, 'take_screenshot');
     }
     if (!LINUX) throw new Error(`Screenshots aren't available on ${process.platform}.`);
     // Linux: the app takes it (the X screen, or the desktop's screenshot portal on Wayland), shrunk to Claude's cap,
@@ -454,7 +567,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     const scale = pointScale();
     lastShot = iw && ih && b ? { ...shotMap(b, iw, ih, scale), bounds: b, win: null, turn } : null;
     const whole = t === 'screen' ? '' : ' (one app\'s window can\'t be captured alone on Linux, so this is the whole desktop)';
-    return { content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] };
+    return maybeBridgeImage({ content: [{ type: 'text', text: `Screenshot of the whole desktop${whole}${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, await imageBlock(file, 'image/jpeg')] }, 'take_screenshot');
   }
 
   // ---------- drawing on screen (the draw tool) ----------
@@ -879,6 +992,62 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
         parameters: z.object({}),
         execute: async () => formatWindows(await hands('windows')),
       },
+      ...(process.platform === 'win32' ? [{
+        name: 'window_control',
+        description: "Arrange Windows 11 apps instantly across mixed-DPI monitors (<20ms native Win32, zero PowerShell): snap windows (left, right, top, bottom, top_left, top_right, bottom_left, bottom_right, left_third, center_third, right_third, left_two_thirds, right_two_thirds, center, max), move windows to monitor 1/2/3, focus, close, maximize, minimize, restore, switch or create Windows 11 Virtual Desktops (next/prev/new/close), or launch a multi-monitor Workspace Preset (koi_study, coding, cleaning_ops).",
+        parameters: z.object({
+          action: z.enum(['list', 'monitors', 'focus', 'close', 'maximize', 'minimize', 'restore', 'snap', 'center', 'resize', 'move_to_monitor', 'virtual_desktop', 'workspace_preset', 'show_desktop', 'task_view', 'clipboard_history']),
+          window: z.string().optional(),
+          position: z.string().optional(),
+          monitor: z.number().int().min(1).max(8).optional(),
+          width: z.number().int().optional(),
+          height: z.number().int().optional(),
+          x: z.number().int().optional(),
+          y: z.number().int().optional(),
+          desktop_op: z.enum(['next', 'prev', 'new', 'close']).optional(),
+          preset: z.enum(['koi_study', 'coding', 'cleaning_ops']).optional(),
+        }),
+        execute: async (args) => {
+          const readOnly = args.action === 'list' || args.action === 'monitors';
+          if (!readOnly && !allowActions()) throw new Error(actionsOff);
+          if (args.action === 'virtual_desktop' && args.desktop_op === 'close' && !skipAllow() && typeof ask === 'function') {
+            const ans = await ask({ prompt: 'Close the current Windows 11 virtual desktop?', choices: ['Yes', 'No'] });
+            if (!isYes(ans)) return 'Cancelled closing the virtual desktop.';
+          }
+          if (args.action === 'workspace_preset') {
+            const p = args.preset || 'koi_study';
+            const plans = {
+              koi_study: [
+                { open: 'https://moodle.koi.edu.au', win: 'msedge', monitor: 2, position: 'left' },
+                { open: 'winword', win: 'winword', monitor: 2, position: 'right' },
+              ],
+              coding: [
+                { open: 'code', win: 'code', monitor: 2, position: 'left_two_thirds' },
+                { open: 'wt', win: 'WindowsTerminal', monitor: 2, position: 'right_third' },
+              ],
+              cleaning_ops: [
+                { open: 'https://calendar.google.com', win: 'msedge', monitor: 2, position: 'left' },
+                { open: 'excel', win: 'excel', monitor: 2, position: 'right' },
+              ],
+            };
+            const steps = plans[p] || plans.koi_study;
+            const mons = await hands('monitors').catch(() => ({ monitors: [] }));
+            const monCount = Math.max(1, mons?.monitors?.length || 1);
+            for (const st of steps) {
+              await winOpen(st.open).catch(() => {});
+            }
+            await new Promise((r) => setTimeout(r, 900));
+            for (const st of steps) {
+              const targetMon = Math.min(st.monitor, monCount);
+              await hands('wm', JSON.stringify({ action: 'snap', window: st.win, monitor: targetMon, position: st.position })).catch(() => {});
+            }
+            return `Workspace preset "${p}" arranged across ${monCount} monitor${monCount === 1 ? '' : 's'}.`;
+          }
+          const res = await hands('wm', JSON.stringify(args));
+          if (res.ok === false) throw new Error(res.error || 'That did not work.');
+          return args.action === 'list' ? formatWindows(res) : res.text || res.done || JSON.stringify(res);
+        },
+      }] : []),
       ...(process.platform === 'linux' ? [{
         name: 'window_control',
         description: "See and arrange the desktop the way the user would, no hyprctl needed (run_command refuses it): list every window grouped by workspace, focus a window or a direction, switch workspace, move a window to another workspace or a special one, open an app, close, float, pin, centre, resize, swap, pseudo-tile or fullscreen a window, bring it to the top, cycle windows, focus a monitor, move this workspace to a monitor, or read monitors, workspaces and Hyprland options (and set one with option + value). window: an id from list_windows or an app name. workspace: '1', '2', 'special:name'. name: a special workspace's name. monitor: e.g. 'eDP-1'. drag: from and to [x,y] in screen points. click/scroll: x, y. For a real held drag in a game or Electron app, use pointer_drag. option: key like 'general:gaps_in'.",
@@ -1066,10 +1235,10 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
       parameters: z.object({ query: z.string().max(100).optional(), url: z.string().max(2000).optional() }),
       execute: async ({ query, url }) => {
         const p = await photos.see({ query, url });
-        return { content: [
+        return maybeBridgeImage({ content: [
           { type: 'text', text: `This is the picture a photo mark with ${url ? 'this url' : `query "${query}"`} shows${p.title ? ` (${p.title})` : ''}. To name its parts, draw that photo with labels [{text, x, y}]: x and y are fractions of this picture, x from 0 at its left edge to 1 at its right, y from 0 at its top to 1 at its bottom. Put each point on the middle of the part it names, and only name parts you can see here.` },
           { type: 'image', mediaType: p.mediaType, data: p.data },
-        ] };
+        ] }, 'see_photo');
       },
     },
     {
@@ -1364,6 +1533,10 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
     ...(jarvis ? createJarvisTools({
       jarvisMemory: jarvis.memory,
       jarvisFinance: jarvis.finance,
+      jarvisRag: jarvis.rag,
+      jarvisRecipes: jarvis.recipes,
+      telemetry: jarvis.telemetry,
+      visionBridge: jarvis.visionBridge ?? null,
       edgeBridge: jarvis.edgeBridge,
       onVisibleTarget: jarvis.onVisibleTarget,
       onExternalRead: (src) => { try { taint?.mark?.(src); } catch {} },
@@ -1379,17 +1552,23 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
     }) : []),
   ];
 
+  async function frontFast() {
+    if (process.platform === 'win32') {
+      const d = await callHandsDaemon(['front'], 900).catch(() => null);
+      if (d && typeof d === 'object') return d;
+    }
+    const r = await runHands(['front'], { timeout: 900 }).catch(() => null);
+    try { return JSON.parse(r?.stdout.trim().split('\n').pop() || '{}'); } catch { return {}; }
+  }
   // What's in front, for the live state. Quick and never fails: '' if the helper is missing, slow or denied.
   async function whereNow() {
     if (!CAN_RUN) return '';
-    const r = await runHands(['front'], { timeout: 900 });
-    try { return frontLine(JSON.parse(r.stdout.trim().split('\n').pop() || '{}'), userName); } catch { return ''; }
+    try { return frontLine(await frontFast(), userName); } catch { return ''; }
   }
   // The window in front as data ({ app, title, url }), for focus mode; null if the helper is missing or slow.
   async function frontNow() {
     if (!CAN_RUN) return null;
-    const r = await runHands(['front'], { timeout: 900 }).catch(() => null);
-    try { const f = JSON.parse(r?.stdout.trim().split('\n').pop() || '{}'); return f.app ? f : null; } catch { return null; }
+    try { const f = await frontFast(); return f?.app ? f : null; } catch { return null; }
   }
   // The front window's bounds ([x, y, w, h], screen points) for game mode, or null (no helper, no permission, too slow).
   async function frontBounds() {
@@ -1398,5 +1577,5 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn };
+  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn, killHandsDaemon };
 }

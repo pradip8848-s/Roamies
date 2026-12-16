@@ -35,13 +35,15 @@
   }
   const steppedPath = (x, y, w, h, c, tail) => { const p = new Path2D(); stepped(x, y, w, h, c, tail).forEach((q, i) => (i ? p.lineTo(q[0], q[1]) : p.moveTo(q[0], q[1]))); p.closePath(); return p; };
 
-  // Dark glass with a soft shadow, the accent edge with its glow, and a glint along the top.
+  // Dark glass with crisp layered shadow/edge glow (zero shadowBlur GPU stall) and a glint along the top.
   function chrome(c, x, y, w, h, o = {}) {
     const path = o.path || steppedPath(x, y, w, h, o.corner ?? 8, o.tail), edge = o.edge || ACC;
     c.save();
-    c.fillStyle = GLASS; c.shadowColor = 'rgba(0,0,0,0.35)'; c.shadowBlur = 14; c.shadowOffsetY = 4; c.fill(path);
-    c.shadowColor = rgba(edge, 0.7); c.shadowBlur = 8; c.shadowOffsetY = 0; c.strokeStyle = edge; c.lineWidth = 1.5; c.globalAlpha *= 0.9; c.stroke(path);
-    if (o.glint !== false && w > 24) { c.globalAlpha *= 0.6; c.shadowBlur = 0; c.strokeStyle = '#ffffff'; c.lineWidth = 1; c.beginPath(); c.moveTo(x + 12, y + 1.5); c.lineTo(x + Math.min(w * 0.45, 90), y + 1.5); c.stroke(); }
+    c.save(); c.translate(0, 3); c.fillStyle = 'rgba(0,0,0,0.32)'; c.fill(path); c.restore();
+    c.fillStyle = GLASS; c.fill(path);
+    c.strokeStyle = rgba(edge, 0.24); c.lineWidth = 4.5; c.stroke(path);
+    c.strokeStyle = edge; c.lineWidth = 1.5; c.globalAlpha *= 0.92; c.stroke(path);
+    if (o.glint !== false && w > 24) { c.globalAlpha *= 0.6; c.strokeStyle = '#ffffff'; c.lineWidth = 1; c.beginPath(); c.moveTo(x + 12, y + 1.5); c.lineTo(x + Math.min(w * 0.45, 90), y + 1.5); c.stroke(); }
     c.restore();
   }
 
@@ -89,14 +91,15 @@
     const a = -2.2 + (i / 30) * Math.PI * 2, k = 1 + 0.06 * Math.sin(i * 1.7 + seed) + (i > 28 ? 0.08 : 0);
     return [cx + Math.cos(a) * r * k, cy + Math.sin(a) * r * k];
   });
-  // The pen's stroke (a dark edge so it reads on white, then the colour with a soft glow), drawn up to u of its length.
+  // The pen's stroke (a dark edge so it reads on white, then a soft halo + crisp core — zero shadowBlur).
   function pen(c, pts, color, w = 2.2, u = 1) {
     const n = Math.max(2, Math.ceil(pts.length * clamp(u, 0, 1)));
     if (u <= 0) return;
     const path = new Path2D(); pts.slice(0, n).forEach((q, i) => (i ? path.lineTo(q[0], q[1]) : path.moveTo(q[0], q[1])));
     c.save(); c.lineCap = 'round'; c.lineJoin = 'round';
     c.strokeStyle = EDGE; c.lineWidth = w + 2; c.stroke(path);
-    c.shadowColor = rgba(color, 0.7); c.shadowBlur = 6; c.strokeStyle = color; c.lineWidth = w; c.stroke(path);
+    c.strokeStyle = rgba(color, 0.28); c.lineWidth = w + 4; c.stroke(path);
+    c.strokeStyle = color; c.lineWidth = w; c.stroke(path);
     c.restore();
   }
 

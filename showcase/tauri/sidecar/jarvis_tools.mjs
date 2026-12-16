@@ -5,7 +5,7 @@ import { MEMORY_CATEGORIES } from './jarvis_memory.mjs';
 import { generateDocx, generatePdf, generatePptx, generateXlsx } from './jarvis_docs.mjs';
 import { createEdgeBrowserTools } from './jarvis_browser_tools.mjs';
 
-export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath, edgeBridge, ask, isYes, onVisibleTarget, onExternalRead = null, requireTaintApproval = null }) {
+export function createJarvisTools({ jarvisMemory, jarvisFinance, jarvisRag = null, jarvisRecipes = null, telemetry = null, visionBridge = null, checkWritePath, edgeBridge, ask, isYes, onVisibleTarget, onExternalRead = null, requireTaintApproval = null }) {
   const tools = [];
 
   if (jarvisMemory) {
@@ -105,6 +105,62 @@ export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath,
     );
   }
 
+  if (jarvisRag) {
+    tools.push(
+      {
+        name: 'jarvis_rag_index',
+        description: 'Index a local PDF, DOCX, PPTX, XLSX, TXT, or Markdown file (or folder of KOI lectures/assignments/cleaning SOPs) into the local SQLite FTS5 BM25 RAG database ($0 offline).',
+        parameters: z.object({
+          targetPath: z.string().min(1),
+          isDirectory: z.boolean().optional().default(false),
+          subject: z.string().optional(),
+          kind: z.enum(['assignment', 'rubric', 'lecture', 'tutorial', 'sop', 'notes', 'general']).optional(),
+        }),
+        async execute({ targetPath, isDirectory, subject, kind }) {
+          const res = isDirectory
+            ? await jarvisRag.indexDirectory(targetPath)
+            : await jarvisRag.indexFile(targetPath, { subject: subject ?? null, kind: kind ?? null });
+          return JSON.stringify(res);
+        },
+      },
+      {
+        name: 'jarvis_rag_search',
+        description: 'Search indexed local KOI PDFs, lecture slides, assignments, and Sydney cleaning SOPs via local SQLite FTS5 BM25 ($0 tokens). Returns ranked snippets and KOI Harvard citations.',
+        parameters: z.object({
+          query: z.string().min(1),
+          subject: z.string().optional(),
+          limit: z.number().int().min(1).max(15).optional().default(6),
+        }),
+        async execute({ query, subject, limit }) {
+          const hits = jarvisRag.search(query, { subject: subject ?? null, limit });
+          return JSON.stringify({ count: hits.length, hits, stats: jarvisRag.stats() });
+        },
+      },
+    );
+  }
+
+  if (jarvisRecipes) {
+    tools.push({
+      name: 'jarvis_recipe',
+      description: 'List or run $0 deterministic cached action recipes (e.g. koi_moodle_week_download, sydney_cleaning_quote_draft, morning_briefing_local).',
+      parameters: z.object({
+        op: z.enum(['list', 'run']),
+        recipeId: z.string().optional(),
+        varsJson: z.string().optional(),
+      }),
+      async execute({ op, recipeId, varsJson }) {
+        if (op === 'list') {
+          return JSON.stringify({ recipes: jarvisRecipes.list().map((r) => ({ id: r.id, name: r.name, kind: r.kind, description: r.description, vars: r.vars })) });
+        }
+        if (!recipeId) throw new Error('recipeId is required for op="run"');
+        let vars = {};
+        if (varsJson) { try { vars = JSON.parse(varsJson); } catch { vars = {}; } }
+        const res = await jarvisRecipes.run(recipeId, vars, { edgeBridge, jarvisMemory, jarvisFinance, telemetry, ask, isYes });
+        return JSON.stringify(res);
+      },
+    });
+  }
+
   tools.push({
     name: 'jarvis_generate_document',
     description: 'Generate a real formatted DOCX, PDF, XLSX, or PPTX file (with KOI headers/footers and Harvard referencing for academic DOCX). Never fabricate references.',
@@ -137,7 +193,7 @@ export function createJarvisTools({ jarvisMemory, jarvisFinance, checkWritePath,
   });
 
   if (edgeBridge) {
-    tools.push(...createEdgeBrowserTools({ edgeBridge, ask, isYes, onVisibleTarget, onExternalRead, requireTaintApproval }));
+    tools.push(...createEdgeBrowserTools({ edgeBridge, ask, isYes, onVisibleTarget, onExternalRead, requireTaintApproval, visionBridge }));
   }
 
   return tools;

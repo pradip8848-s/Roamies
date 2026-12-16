@@ -210,7 +210,30 @@ export function createWindowsSapiSpeaker({
   let activeId = null;
   let activeDone = null;
   let activeWatchdog = null;
+  let idleDisposeTimer = null;
   let queue = []; // { clean, rate, onDone }
+  const IDLE_DISPOSE_MS = 180_000;
+
+  function clearIdleTimer() {
+    if (idleDisposeTimer) {
+      clearTimeout(idleDisposeTimer);
+      idleDisposeTimer = null;
+    }
+  }
+
+  function scheduleIdleDispose() {
+    clearIdleTimer();
+    if (!worker || speaking || queue.length > 0) return;
+    idleDisposeTimer = setTimeout(() => {
+      idleDisposeTimer = null;
+      if (worker && !speaking && queue.length === 0) {
+        try { worker.stdin?.write('QUIT\n'); } catch {}
+        try { worker.kill(); } catch {}
+        worker = null;
+      }
+    }, IDLE_DISPOSE_MS);
+    idleDisposeTimer.unref?.();
+  }
 
   function clearWatchdog() {
     if (activeWatchdog) {
@@ -233,10 +256,12 @@ export function createWindowsSapiSpeaker({
       return;
     }
     speaking = false;
+    scheduleIdleDispose();
     try { cb?.(); } catch {}
   }
 
   function ensureWorker() {
+    clearIdleTimer();
     if (platform !== 'win32') return null;
     if (worker && !worker.killed && worker.stdin && !worker.stdin.destroyed) return worker;
     const encoded = buildPersistentSapiWorkerCommand();
@@ -440,6 +465,7 @@ export function createWindowsSapiSpeaker({
   }
 
   function dispose() {
+    clearIdleTimer();
     stop();
     if (worker) {
       try { worker.stdin?.write('QUIT\n'); } catch {}

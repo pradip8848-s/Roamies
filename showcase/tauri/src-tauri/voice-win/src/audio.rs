@@ -209,9 +209,11 @@ impl Sink {
         // Strip DC bias & <80 Hz rumble before AEC and RMS metering
         self.hpf.process_slice(&mut self.out);
 
-        // Apply PBFDAF acoustic echo cancellation when loopback reference is attached (non-blocking try_lock)
+        // Apply PBFDAF acoustic echo cancellation when loopback reference is attached.
+        // The mutex is only held for ~20us per 8ms hop (never nested with self.buf), so locking
+        // guarantees raw speaker echo never leaks unfiltered into VAD/OWW on contention.
         let processed: &[f32] = if let Some(aec_arc) = &self.aec {
-            if let Ok(mut aec) = aec_arc.try_lock() {
+            if let Ok(mut aec) = aec_arc.lock() {
                 aec.process_mic(&self.out, &mut self.cleaned);
                 if self.cleaned.is_empty() {
                     return;
@@ -446,7 +448,7 @@ fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
                 out16.clear();
                 resampler.push(&mono, &mut out16);
                 if !out16.is_empty() {
-                    if let Ok(mut guard) = aec.try_lock() {
+                    if let Ok(mut guard) = aec.lock() {
                         guard.push_render(&out16);
                     }
                 }

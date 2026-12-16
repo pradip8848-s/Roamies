@@ -81,19 +81,12 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn windows_main(cmd: &str, args: &[String]) -> ! {
+fn dispatch_cmd(cmd: &str, args: &[String]) -> Result<Value, String> {
     use logic::{app_matches, whole_match};
     use win::{no_window, resolve, win_info, windows};
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
     let arg = |i: usize| args.get(i).map(String::as_str);
     match cmd {
-        "--smoke" => smoke::run(),
-        "trusted" | "guide" | "screencheck" => out(json!({ "ok": false, "unsupported": true, "error": "Not needed on Windows." })),
+        "trusted" | "guide" | "screencheck" => Ok(json!({ "ok": false, "unsupported": true, "error": "Not needed on Windows." })),
         "windows" => {
             let front = win::front_pid();
             let list: Vec<Value> = windows().iter().take(30).map(|w| {
@@ -103,12 +96,12 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                 }
                 i
             }).collect();
-            out(json!({ "ok": true, "windows": list }))
+            Ok(json!({ "ok": true, "windows": list }))
         }
         // Where the user is right now: the app in front (never Roamies), its window's title, and a browser's address.
         "front" => {
             let mut o = json!({ "ok": true });
-            let Some(w) = resolve("front") else { out(o) };
+            let Some(w) = resolve("front") else { return Ok(o) };
             o["app"] = w.app.clone().into();
             o["exe"] = w.exe.clone().into();
             let title = if win::front_pid() == Some(w.pid) { win::front_title() } else { w.title.clone() };
@@ -120,13 +113,13 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                     o["url"] = u.into();
                 }
             }
-            out(o)
+            Ok(o)
         }
         "media-key" => {
-            let Some(vk) = arg(1).and_then(|s| s.parse::<u16>().ok()) else { fail("usage: media-key <vk> [repeat]") };
+            let Some(vk) = arg(1).and_then(|s| s.parse::<u16>().ok()) else { return Err("usage: media-key <vk> [repeat]".into()) };
             let repeat = arg(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
             act::send_vk(vk, repeat);
-            out(json!({ "ok": true, "vk": vk, "repeat": repeat }))
+            Ok(json!({ "ok": true, "vk": vk, "repeat": repeat }))
         }
         "monitors" => {
             let list: Vec<Value> = win::monitors_sorted()
@@ -143,34 +136,40 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                         "primary": m.primary,
                         "bounds": m.pt().ints(),
                         "boundsPx": m.px_arr(),
+                        "workPx": m.work_arr(),
                     })
                 })
                 .collect();
-            out(json!({ "ok": true, "monitors": list }))
+            Ok(json!({ "ok": true, "monitors": list }))
+        }
+        "wm" => {
+            let Some(raw) = arg(1) else { return Err("usage: wm <json>".into()) };
+            let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("bad wm json: {e}"))?;
+            Ok(win::wm_apply(&parsed))
         }
         "locate" => {
-            let Some(t) = arg(1) else { fail("usage: locate <target>") };
+            let Some(t) = arg(1) else { return Err("usage: locate <target>".into()) };
             if t == "screen" || t.starts_with("screen:") {
                 if t == "screen:all" {
                     let r = win::all_monitors_bounds_px();
-                    out(json!({ "ok": true, "what": "screen", "boundsPx": [r.left, r.top, r.right - r.left, r.bottom - r.top] }));
+                    return Ok(json!({ "ok": true, "what": "screen", "boundsPx": [r.left, r.top, r.right - r.left, r.bottom - r.top] }));
                 }
                 if let Some((mid, m)) = win::monitor_by_spec(t) {
-                    out(json!({ "ok": true, "what": "screen", "monitorId": mid, "scale": m.scale, "bounds": m.pt().ints(), "boundsPx": m.px_arr() }));
+                    return Ok(json!({ "ok": true, "what": "screen", "monitorId": mid, "scale": m.scale, "bounds": m.pt().ints(), "boundsPx": m.px_arr() }));
                 }
-                out(json!({ "ok": true, "what": "screen" }));
+                return Ok(json!({ "ok": true, "what": "screen" }));
             }
-            let Some(w) = resolve(t) else { fail(&no_window(t)) };
-            out(json!({ "ok": true, "window": win_info(&w) }))
+            let Some(w) = resolve(t) else { return Err(no_window(t)) };
+            Ok(json!({ "ok": true, "window": win_info(&w) }))
         }
         "capture" => {
-            let (Some(file), Some(target)) = (arg(1), arg(2)) else { fail("usage: capture <out> <target> [max] [thumb thumbMax]") };
+            let (Some(file), Some(target)) = (arg(1), arg(2)) else { return Err("usage: capture <out> <target> [max] [thumb thumbMax]".into()) };
             let max = arg(3).and_then(|m| m.parse().ok());
             let thumb = arg(4);
             let thumb_max = arg(5).and_then(|m| m.parse().ok()).unwrap_or(900);
             let (shot, mut o) = if target == "screen:all" {
                 let r = win::all_monitors_bounds_px();
-                let Some(s) = capture::grab_screen(r) else { fail("Screen capture failed.") };
+                let Some(s) = capture::grab_screen(r) else { return Err("Screen capture failed.".into()) };
                 let pt = win::px_to_pt(r);
                 (s, json!({
                     "ok": true,
@@ -180,8 +179,8 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                     "boundsPx": [r.left, r.top, r.right - r.left, r.bottom - r.top],
                 }))
             } else if target == "screen" || target.starts_with("screen:") {
-                let Some((mid, m)) = win::monitor_by_spec(target) else { fail(&format!("No monitor matches {target}.")) };
-                let Some(s) = capture::grab_screen(m.px) else { fail("Screen capture failed.") };
+                let Some((mid, m)) = win::monitor_by_spec(target) else { return Err(format!("No monitor matches {target}.")) };
+                let Some(s) = capture::grab_screen(m.px) else { return Err("Screen capture failed.".into()) };
                 (s, json!({
                     "ok": true,
                     "file": file,
@@ -192,64 +191,64 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                     "boundsPx": m.px_arr(),
                 }))
             } else {
-                let Some(w) = resolve(target) else { fail(&no_window(target)) };
-                let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { fail("Window capture failed.") };
+                let Some(w) = resolve(target) else { return Err(no_window(target)) };
+                let Some((s, _)) = capture::grab_window(win::hwnd(w.id)) else { return Err("Window capture failed.".into()) };
                 (s, json!({ "ok": true, "file": file, "window": win_info(&w) }))
             };
             match capture::save(&shot, file, max, 85) {
                 Ok(px) => o["pixels"] = json!(px),
-                Err(e) => fail(&format!("Couldn't save the screenshot: {e}")),
+                Err(e) => return Err(format!("Couldn't save the screenshot: {e}")),
             }
             if let Some(t) = thumb {
                 let _ = capture::save(&shot, t, Some(thumb_max), 72);
             }
-            out(o)
+            Ok(o)
         }
         "select" => {
-            let Some(file) = arg(1) else { fail("usage: select <out>") };
+            let Some(file) = arg(1) else { return Err("usage: select <out>".into()) };
             match select::select(file) {
-                Ok(Some(_)) => out(json!({ "ok": true, "file": file })),
-                Ok(None) => out(json!({ "ok": false, "cancelled": true })),
-                Err(e) => fail(&e),
+                Ok(Some(_)) => Ok(json!({ "ok": true, "file": file })),
+                Ok(None) => Ok(json!({ "ok": false, "cancelled": true })),
+                Err(e) => Err(e),
             }
         }
         "ui" => {
-            let Some(w) = arg(1).and_then(resolve) else { fail("No matching window is open.") };
+            let Some(w) = arg(1).and_then(resolve) else { return Err("No matching window is open.".into()) };
             let tree = uia::Tree::of_window(&w);
             let items: Vec<Value> = tree.walk(w.r, 260).into_iter().map(|c| c.1).collect();
             // ui <target> controls: just the controls (to re-find ids before acting), without the page's text.
             if arg(2) == Some("controls") {
-                out(json!({ "ok": true, "window": win_info(&w), "controls": items }));
+                return Ok(json!({ "ok": true, "window": win_info(&w), "controls": items }));
             }
             let (on, off) = tree.scan_text(w.r);
             let note = if items.is_empty() { "This app shares no controls. Use a screenshot plus click at coordinates instead." } else { "" };
-            out(json!({ "ok": true, "window": win_info(&w), "controls": items, "texts": logic::page_text(on, 5000), "elsewhere": logic::offscreen_text(off, 4000), "note": note }))
+            Ok(json!({ "ok": true, "window": win_info(&w), "controls": items, "texts": logic::page_text(on, 5000), "elsewhere": logic::offscreen_text(off, 4000), "note": note }))
         }
         "locate-control" => {
-            let (Some(w), Some(id)) = (arg(1).and_then(resolve), arg(2).and_then(|s| s.parse::<usize>().ok())) else { fail("usage: locate-control <target> <id>") };
+            let (Some(w), Some(id)) = (arg(1).and_then(resolve), arg(2).and_then(|s| s.parse::<usize>().ok())) else { return Err("usage: locate-control <target> <id>".into()) };
             let items = uia::Tree::of_window(&w).walk(w.r, 260);
             if id < 1 || id > items.len() {
-                fail(&format!("No control {id} in {}. Read the window again.", w.app));
+                return Err(format!("No control {id} in {}. Read the window again.", w.app));
             }
-            out(json!({ "ok": true, "window": win_info(&w), "control": items[id - 1].1 }))
+            Ok(json!({ "ok": true, "window": win_info(&w), "control": items[id - 1].1 }))
         }
         "refine" => {
-            let Some(list) = arg(1).and_then(|s| serde_json::from_str::<Vec<Vec<f64>>>(s).ok()) else { fail("usage: refine '[[x,y,w,h],...]' [window:<id>]") };
+            let Some(list) = arg(1).and_then(|s| serde_json::from_str::<Vec<Vec<f64>>>(s).ok()) else { return Err("usage: refine '[[x,y,w,h],...]' [window:<id>]".into()) };
             let w = arg(2).and_then(resolve);
             let boxes: Vec<Value> = capture::refine(&list, w.as_ref()).into_iter().map(|r| r.map_or(Value::Null, |r| json!(r.tenths()))).collect();
-            out(json!({ "ok": true, "boxes": boxes }))
+            Ok(json!({ "ok": true, "boxes": boxes }))
         }
         "ocr-find" => {
-            let (Some(t), Some(text)) = (arg(1), arg(2)) else { fail("usage: ocr-find <target> <text> [all]") };
-            let w = if t == "screen" { None } else { Some(resolve(t).unwrap_or_else(|| fail("No matching window is open."))) };
+            let (Some(t), Some(text)) = (arg(1), arg(2)) else { return Err("usage: ocr-find <target> <text> [all]".into()) };
+            let w = if t == "screen" { None } else { Some(resolve(t).ok_or_else(|| "No matching window is open.".to_string())?) };
             match ocr::ocr_find(w.as_ref(), text, arg(3) == Some("all")) {
-                Ok(m) => out(json!({ "ok": true, "matches": m })),
-                Err(e) => fail(&e),
+                Ok(m) => Ok(json!({ "ok": true, "matches": m })),
+                Err(e) => Err(e),
             }
         }
         // Looks through every window of the app ("app:X"), or every window on screen ("screen"), front to back.
         "find-text" => {
-            let (Some(t), Some(q)) = (arg(1), arg(2)) else { fail("usage: find-text <target> <text>") };
+            let (Some(t), Some(q)) = (arg(1), arg(2)) else { return Err("usage: find-text <target> <text>".into()) };
             let wins: Vec<logic::Win> = if t == "screen" {
                 windows()
             } else if t == "front" {
@@ -260,7 +259,7 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
                 resolve(t).into_iter().collect()
             };
             if wins.is_empty() {
-                fail("No matching window is open.");
+                return Err("No matching window is open.".into());
             }
             let search = || {
                 let mut all: Vec<Value> = vec![];
@@ -282,14 +281,70 @@ fn windows_main(cmd: &str, args: &[String]) -> ! {
             // Exact text in any window beats a partial match in the front one.
             let ql = q.trim().to_lowercase();
             let (exact, rest): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|m| m["text"].as_str().unwrap_or("").trim().to_lowercase() == ql);
-            out(json!({ "ok": true, "matches": exact.into_iter().chain(rest).take(8).collect::<Vec<_>>() }))
+            Ok(json!({ "ok": true, "matches": exact.into_iter().chain(rest).take(8).collect::<Vec<_>>() }))
         }
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+#[cfg(windows)]
+fn daemon_loop() -> ! {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{}", json!({ "ready": true, "daemon": true }));
+    let _ = stdout.flush();
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else { break };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            let _ = writeln!(stdout, "{}", json!({ "id": 0, "res": { "ok": false, "error": "invalid json" } }));
+            let _ = stdout.flush();
+            continue;
+        };
+        if req["cmd"].as_str() == Some("quit") {
+            break;
+        }
+        let id = req["id"].clone();
+        let req_args: Vec<String> = req["args"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let res = match req_args.first().map(String::as_str) {
+            Some(c) => match dispatch_cmd(c, &req_args) {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            },
+            None => json!({ "ok": false, "error": "empty args" }),
+        };
+        let _ = writeln!(stdout, "{}", json!({ "id": id, "res": res }));
+        let _ = stdout.flush();
+    }
+    std::process::exit(0)
+}
+
+#[cfg(windows)]
+fn windows_main(cmd: &str, args: &[String]) -> ! {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    match cmd {
+        "--smoke" => smoke::run(),
+        "--daemon" => daemon_loop(),
         "act" => {
-            let Some(plan) = arg(1) else { fail("bad plan") };
+            let Some(plan) = args.get(1).map(String::as_str) else { fail("bad plan") };
             act::act(plan)
         }
-        // secret-* is handled by the sidecar on Windows (secrets.mjs).
-        other => fail(&format!("unknown command {other}")),
+        _ => match dispatch_cmd(cmd, args) {
+            Ok(v) => out(v),
+            Err(e) => fail(&e),
+        },
     }
 }
 

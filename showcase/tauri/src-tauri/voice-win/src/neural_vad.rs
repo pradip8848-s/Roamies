@@ -87,7 +87,9 @@ impl SileroVad {
         self.last_prob = 0.0;
     }
 
-    /// Feed 16 kHz mono samples; returns the max speech probability across any 32 ms frames scored.
+    /// Feed 16 kHz mono samples; returns the max speech probability across any 32 ms frames scored,
+    /// or the most recent scored probability on intermediate sub-512-sample chunks so callers never
+    /// fall back to noisy RMS gating on 3 out of 4 128-sample AEC chunks.
     pub fn process(&mut self, samples: &[f32]) -> Option<f32> {
         self.pending.extend(samples.iter().copied());
         let mut max_p: Option<f32> = None;
@@ -108,10 +110,11 @@ impl SileroVad {
                         self.err_logged = true;
                         crate::log(&format!("Silero VAD runtime error (falling back to RMS gate): {e}"));
                     }
+                    return None;
                 }
             }
         }
-        max_p
+        max_p.or(if self.err_logged { None } else { Some(self.last_prob) })
     }
 
     fn score_frame(&mut self, frame: Vec<f32>) -> Result<f32, String> {

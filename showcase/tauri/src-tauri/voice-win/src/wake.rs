@@ -131,6 +131,34 @@ impl WakeWord {
         Scan { rest: None, distance: closest }
     }
 
+    /// Barge-in scan while JARVIS is speaking: accepts EITHER the standard greeting+name ("Hey Jarvis ...")
+    /// OR a bare wake name at the very start of the utterance (token 0 or 1, e.g. "Jarvis", "Jarvis stop",
+    /// "Wait Jarvis") so the user can cleanly interrupt speech without random noise false triggers.
+    pub fn scan_barge_in(&self, text: &str) -> Scan {
+        let standard = self.scan(text);
+        if standard.rest.is_some() {
+            return standard;
+        }
+        let words = tokens(text);
+        let limit = words.len().min(2);
+        let mut closest = standard.distance;
+        for i in 0..limit {
+            let mut candidates = vec![(words[i].word.clone(), words[i].end, self.allowed_edits())];
+            if i + 1 < words.len() {
+                candidates.push((words[i].word.clone() + &words[i + 1].word, words[i + 1].end, self.allowed_edits() - 1));
+            }
+            for (name, end, allowed) in candidates {
+                let d = self.distance(&name);
+                closest = Some(closest.map_or(d, |c| c.min(d)));
+                if (d as i64) <= allowed && self.plausible(&name) {
+                    let rest = text[end..].trim_start_matches(|c: char| !c.is_alphanumeric());
+                    return Scan { rest: Some(rest.trim().to_string()), distance: Some(d) };
+                }
+            }
+        }
+        Scan { rest: None, distance: closest }
+    }
+
     fn distance(&self, word: &str) -> usize {
         self.names.iter().map(|n| edits(word, n)).min().unwrap_or(usize::MAX)
     }

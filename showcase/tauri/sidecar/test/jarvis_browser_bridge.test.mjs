@@ -74,6 +74,7 @@ function rawUpgrade({ port, token, origin }) {
   });
 }
 
+let safety;
 // 1. Validate extension manifest & shared password firewall (extensions/jarvis-edge/safety.js)
 {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
@@ -84,7 +85,7 @@ function rawUpgrade({ port, token, origin }) {
   const sandbox = { globalThis: {}, URL };
   sandbox.self = sandbox.globalThis;
   vm.runInNewContext(fs.readFileSync(path.join(EXT_DIR, 'safety.js'), 'utf8'), sandbox);
-  const safety = sandbox.globalThis.__jarvisEdgeSafety;
+  safety = sandbox.globalThis.__jarvisEdgeSafety;
   assert.ok(safety, 'safety module exported');
 
   // Protected URLs & password managers
@@ -226,11 +227,23 @@ function rawUpgrade({ port, token, origin }) {
     ask: async () => confirmAnswer,
     isYes: (a) => /^y(es)?$/i.test(String(a || '')),
   });
-  assert.equal(tools.length, 7);
+  assert.equal(tools.length, 8);
   for (const t of tools) {
     const schema = JSON.stringify(resolveToolSchema(t));
     assert.ok(!/"format"\s*:\s*"/.test(schema), `${t.name} has no string format rejected by strict providers`);
     assert.ok(!/"(oneOf|anyOf|allOf)"/.test(schema), `${t.name} uses a flat provider-safe schema`);
+  }
+
+  // Dual-side Sacred Rule 4 AU banking & gov portal blocks
+  const manageTool = tools.find((t) => t.name === 'edge_manage_tabs');
+  const workflowTool = tools.find((t) => t.name === 'edge_workflow');
+  for (const blockedUrl of ['https://www.commbank.com.au/', 'https://www.netbank.com.au/', 'https://www.anz.com/personal/', 'https://www.westpac.com.au/', 'https://www.nab.com.au/', 'https://my.gov.au/']) {
+    const mRes = JSON.parse(await manageTool.execute({ op: 'open', url: blockedUrl }));
+    assert.equal(mRes.blocked, true, `sidecar manage_tabs must block ${blockedUrl}`);
+    const wRes = JSON.parse(await workflowTool.execute({ steps: [{ op: 'navigate', url: blockedUrl }] }));
+    assert.equal(wRes.blocked, true, `sidecar edge_workflow must block ${blockedUrl}`);
+    const eRes = safety.checkUrlAccess(blockedUrl);
+    assert.equal(eRes.allowed, false, `extension safety.js must block ${blockedUrl}`);
   }
 
   const readTool = tools.find((t) => t.name === 'edge_read_page');

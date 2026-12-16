@@ -186,9 +186,26 @@
       meter.getFloatTimeDomainData(buf);
       return buf;
     },
+    // Build #9 Track F: real-time FFT spectrum (zero extra AudioContext; reuses existing 512-bin analyser)
+    spectrum(bins = 48) {
+      if (!meter || !this.playing()) return null;
+      if (!freqBuf || freqBuf.length !== meter.frequencyBinCount) freqBuf = new Uint8Array(meter.frequencyBinCount);
+      meter.getByteFrequencyData(freqBuf);
+      const outBins = new Float32Array(bins);
+      const usable = Math.max(bins, Math.floor(freqBuf.length * 0.65));
+      const step = usable / bins;
+      for (let i = 0; i < bins; i++) {
+        const s0 = Math.floor(i * step), s1 = Math.max(s0 + 1, Math.floor((i + 1) * step));
+        let sum = 0;
+        for (let k = s0; k < s1 && k < freqBuf.length; k++) sum += freqBuf[k];
+        outBins[i] = Math.min(1, (sum / ((s1 - s0) * 255)) * 1.35);
+      }
+      return outBins;
+    },
     stop,
     // Make the audio context ahead of the first reply (host.js calls it when a request starts), so the first
     // chunk doesn't pay for creating it.
     warm() { try { ctx(); } catch { /* no audio */ } },
   };
+  let freqBuf = null;
 })();

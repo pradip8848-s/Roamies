@@ -27,11 +27,36 @@ export function createUsageLog(file, { now = Date.now } = {}) {
     return u;
   }
 
+  const byProviderToday = new Map();
+  let lastProviderDay = dayKey(now());
+
+  function trackProvider(rec) {
+    const dk = dayKey(rec.t ?? now());
+    if (dk !== lastProviderDay) {
+      byProviderToday.clear();
+      lastProviderDay = dk;
+    }
+    if (dk !== dayKey(now())) return;
+    const p = String(rec.provider || 'unknown');
+    const cur = byProviderToday.get(p) ?? empty();
+    cur.requests++;
+    cur.input += rec.in ?? 0;
+    cur.cacheRead += rec.cacheRead ?? 0;
+    cur.cacheWrite += rec.cacheWrite ?? 0;
+    cur.out += rec.out ?? 0;
+    cur.tokens = cur.input + cur.cacheWrite + cur.out;
+    byProviderToday.set(p, cur);
+  }
+
   function load() {
     try {
       for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
         if (!line.trim()) continue;
-        try { add(JSON.parse(line)); } catch {} // a torn last line is not worth failing the start over
+        try {
+          const rec = JSON.parse(line);
+          add(rec);
+          trackProvider(rec);
+        } catch {} // a torn last line is not worth failing the start over
       }
     } catch {}
   }
@@ -40,8 +65,38 @@ export function createUsageLog(file, { now = Date.now } = {}) {
 
   function record(rec) {
     const u = add(rec);
+    trackProvider(rec);
     fs.promises.appendFile(file, JSON.stringify(rec) + '\n', { mode: 0o600 }).catch(() => {});
     return u;
+  }
+
+  function checkCap(dailyCapTokens = 0) {
+    const cap = Number(dailyCapTokens) || 0;
+    const t = today();
+    if (cap <= 0) return { allowed: true, exceeded: false, used: t.tokens, cap: 0, remaining: Infinity, pct: 0, percent: 0 };
+    const remaining = Math.max(0, cap - t.tokens);
+    const pct = Math.min(100, Math.round((t.tokens / cap) * 100));
+    return {
+      allowed: t.tokens < cap,
+      exceeded: t.tokens >= cap,
+      used: t.tokens,
+      cap,
+      remaining,
+      pct,
+      percent: pct,
+    };
+  }
+
+  function inspector(dailyCapTokens = 0) {
+    const t = today();
+    const totalIn = t.input + t.cacheRead + t.cacheWrite;
+    const cacheHitPct = totalIn > 0 ? Math.round((t.cacheRead / totalIn) * 100) : 0;
+    return {
+      today: t,
+      cacheHitPct,
+      cap: checkCap(dailyCapTokens),
+      byProvider: Object.fromEntries(byProviderToday.entries()),
+    };
   }
 
   // One entry per day for the last `days`, including empty days, oldest first.
@@ -65,5 +120,5 @@ export function createUsageLog(file, { now = Date.now } = {}) {
   }
 
   load();
-  return { add, record, today, history, total };
+  return { add, record, today, history, total, checkCap, inspector };
 }

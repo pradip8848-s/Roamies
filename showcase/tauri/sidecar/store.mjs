@@ -129,18 +129,18 @@ const textLen = (c) => (typeof c === 'string' ? c.length : Array.isArray(c) ? c.
 const approxChars = (m) => (m.role === 'tool' ? m.content.reduce((n, r) => n + textLen(r.content), 0) : textLen(m.content));
 
 // Window & browser DOM reads from earlier requests are out of date and large; they shrink to their first line.
-const READ_TOOLS = new Set(['read_window', 'edge_read_page', 'edge_list_tabs']);
+const READ_TOOLS = new Set(['read_window', 'act_in_app', 'edge_read_page', 'edge_list_tabs', 'edge_workflow']);
 const OLD_READ = "[The full list of this window's controls was shown for an earlier request and has been trimmed since to save space; your answer then was based on all of it. The screen has likely changed: read it again if you need it now.]";
 const textOfResult = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : '');
 
 const KEEP_SHOTS = 3;
 /**
  * Before each model call. Window reads from before the newest request collapse to a line, and only the
- * newest three image-bearing messages keep their images (older ones collapse to a line), so an older
- * message changes at most once and the prompt cache keeps hitting. If the history is over budget, the
+ * newest image-bearing messages keep their images (0 when supportsImages === false for text-only local/free models),
+ * so an older message changes at most once and the prompt cache keeps hitting. If the history is over budget, the
  * oldest exchanges are dropped (cutting at a user message so tool calls stay paired).
  */
-export function fitContext(messages, { budgetTokens, force = false }) {
+export function fitContext(messages, { budgetTokens, force = false, supportsImages = true, keepShots = KEEP_SHOTS }) {
   // Images come from screenshot tool results and from area snaps in the user's own message.
   const hasImage = (m) => m.role === 'tool'
     ? m.content.some((r) => Array.isArray(r.content) && r.content.some((p) => p?.type === 'image'))
@@ -148,7 +148,10 @@ export function fitContext(messages, { budgetTokens, force = false }) {
   const isRequest = (m) => m.role === 'user' && (typeof m.content === 'string' || m.content.some((p) => p?.type === 'text'));
   let current = -1;
   messages.forEach((m, i) => { if (isRequest(m)) current = i; });
-  const keepImg = new Set(messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0).slice(-KEEP_SHOTS));
+  const shotLimit = supportsImages === false ? 0 : Math.max(0, keepShots);
+  const keepImg = shotLimit === 0
+    ? new Set()
+    : new Set(messages.map((m, i) => (hasImage(m) ? i : -1)).filter((i) => i >= 0).slice(-shotLimit));
   const names = new Map();
   for (const m of messages) if (m.role === 'assistant' && Array.isArray(m.content)) for (const p of m.content) if (p?.type === 'tool_call') names.set(p.id, p.name);
   let out = messages.map((m, i) => {

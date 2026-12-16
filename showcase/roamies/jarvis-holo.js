@@ -106,13 +106,15 @@
     ctx.strokeStyle = pal.main;
     ctx.lineWidth = Math.max(1.1, r * 0.032);
     ctx.lineCap = 'round';
+    const spec = R.voiceOut?.spectrum?.(bars) || null;
     for (let i = 0; i < bars; i++) {
       const a = (i / bars) * TAU + spin * 0.25;
-      const wave = 0.5 + 0.5 * Math.sin(i * 0.9 + t * (st.mode === 'talk' ? 13 : 5)) * Math.cos(i * 0.45 - t * 3.7);
-      const len = r * (0.06 + v * 0.32 * wave);
+      const synth = 0.5 + 0.5 * Math.sin(i * 0.9 + t * (st.mode === 'talk' ? 13 : 5)) * Math.cos(i * 0.45 - t * 3.7);
+      const wave = spec ? Math.max(0.08, spec[i]) : synth;
+      const len = r * (0.06 + (spec ? 0.44 * wave : v * 0.32 * wave));
       const r0 = r * 1.04;
       const r1 = r0 + len;
-      ctx.globalAlpha = 0.28 + 0.62 * wave * (0.4 + 0.6 * v);
+      ctx.globalAlpha = spec ? (0.3 + 0.68 * wave) : (0.28 + 0.62 * wave * (0.4 + 0.6 * v));
       ctx.beginPath();
       ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
       ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
@@ -510,16 +512,61 @@
     ctx.restore();
   }
 
+  // Build #9 Track F: Stark HUD v4 Lock-On Reticle (mixed-DPI target brackets + Sacred Rule 4 label redaction)
+  let reticle = null; // { x, y, w, h, label, state, age, dur }
+  const SENSITIVE_LABEL_RE = /\b(?:password|passwd|otp|cvv|cvc|pin|secret|token|commbank|netbank|mygov|bitwarden|1password)\b|\b\d{6}\b/i;
+
+  function drawReticle(ctx, dt) {
+    if (!reticle) return;
+    reticle.age += dt;
+    if (reticle.age >= reticle.dur) { reticle = null; return; }
+    const u = clamp(reticle.age / reticle.dur, 0, 1);
+    const fade = u < 0.15 ? u / 0.15 : u > 0.78 ? (1 - u) / 0.22 : 1;
+    const expand = (1 - Math.min(1, reticle.age / 0.18)) * 10;
+    const x = reticle.x - expand, y = reticle.y - expand;
+    const w = reticle.w + expand * 2, h = reticle.h + expand * 2;
+    const col = reticle.state === 'ok' ? '#38ef7d' : reticle.state === 'err' ? '#ff5c5c' : reticle.state === 'lock' ? '#00e5ff' : '#ffb84d';
+    const tk = clamp(Math.min(w, h) * 0.28, 7, 16);
+    ctx.save();
+    ctx.globalAlpha = fade * 0.92;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x, y + tk); ctx.lineTo(x, y); ctx.lineTo(x + tk, y);
+    ctx.moveTo(x + w - tk, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + tk);
+    ctx.moveTo(x, y + h - tk); ctx.lineTo(x, y + h); ctx.lineTo(x + tk, y + h);
+    ctx.moveTo(x + w - tk, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - tk);
+    ctx.stroke();
+    if (reticle.label) {
+      ctx.font = '600 10px "Martian Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(reticle.label).width;
+      const ly = Math.max(16, y - 6);
+      ctx.fillStyle = 'rgba(5, 16, 24, 0.86)';
+      ctx.fillRect(x, ly - 12, tw + 10, 15);
+      ctx.fillStyle = col;
+      ctx.fillText(reticle.label, x + 5, ly - 1);
+    }
+    ctx.restore();
+  }
+
   R.jarvisHolo = {
     draw(ctx, opts) {
       const { bx, by, R: rad, form, hx, hy, st } = opts;
       const dt = st?.dt || 0.016;
       drawRipples(ctx, dt);
+      drawReticle(ctx, dt);
       if (form === 'cursor') {
         drawCursorHead(ctx, bx, by, hx ?? bx - 16, hy ?? by - 16, st);
       } else {
         drawSphere(ctx, bx, by, rad, st);
       }
+    },
+    setReticle(x, y, w = 28, h = 28, label = '', state = 'lock') {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const cleanLabel = label && !SENSITIVE_LABEL_RE.test(label) ? String(label).slice(0, 32) : '';
+      const rw = Math.max(18, Number(w) || 28);
+      const rh = Math.max(18, Number(h) || 28);
+      reticle = { x: x - rw / 2, y: y - rh / 2, w: rw, h: rh, label: cleanLabel, state, age: 0, dur: 1.15 };
     },
     triggerClickRipple(x, y) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -545,6 +592,12 @@
         if (rp.x + 56 > x1) x1 = rp.x + 56;
         if (rp.y + 56 > y1) y1 = rp.y + 56;
       }
+      if (reticle) {
+        x0 = Math.min(x0, reticle.x - 16);
+        y0 = Math.min(y0, reticle.y - 26);
+        x1 = Math.max(x1, reticle.x + reticle.w + 180);
+        y1 = Math.max(y1, reticle.y + reticle.h + 16);
+      }
       return [x0, y0, x1, y1];
     },
     clearTrail() {
@@ -552,6 +605,7 @@
       prevHead = null;
       smoothVx = 0;
       smoothVy = 0;
+      reticle = null;
     },
   };
 })();

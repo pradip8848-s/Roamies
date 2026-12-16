@@ -296,8 +296,12 @@ impl Ctx {
         let mut d = json!({ "ev": "step", "i": self.i, "do": what, "label": prefix(label, 60) });
         if let Some(f) = e.and_then(|e| live_rect(&e.el).or(e.r)) {
             d["bounds"] = json!(f.ints());
+            let r = rect_to_px(f);
+            d["boundsPx"] = json!([r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)]);
         } else if let Some((x, y)) = at {
             d["bounds"] = json!([x as i64 - 6, y as i64 - 6, 12, 12]);
+            let (px, py) = pt_to_px(x, y);
+            d["boundsPx"] = json!([px - 10, py - 10, 20, 20]);
         }
         if let Some(t) = text {
             let secure = e.is_some_and(|e| e.password);

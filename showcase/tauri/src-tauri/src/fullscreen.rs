@@ -156,11 +156,24 @@ mod mac {
 
 #[cfg(target_os = "windows")]
 mod win {
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::{thread, time::Duration};
     use tauri::{AppHandle, Manager};
 
     pub(crate) static GAME: AtomicBool = AtomicBool::new(false);
+    static GAME_OVERLAYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    pub(crate) fn is_game_on(label: &str) -> bool {
+        if !GAME.load(Ordering::Relaxed) {
+            return false;
+        }
+        GAME_OVERLAYS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map_or(false, |s| s.contains(label))
+    }
 
     const QUNS_BUSY: i32 = 2;
     const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
@@ -251,18 +264,30 @@ mod win {
                 if fs_mon != last_rect {
                     last_rect = fs_mon;
                     eprintln!("[fullscreen] windows fullscreen {}", if on { "active" } else { "cleared" });
+                    let mut active_set = HashSet::new();
                     for (label, w) in app.webview_windows() {
                         if !crate::is_overlay(&label) {
                             continue;
                         }
                         let on_this_mon = match (fs_mon, w.outer_position()) {
-                            (Some((mx, my, _, _)), Ok(pos)) => (pos.x - mx).abs() <= 4 && (pos.y - my).abs() <= 4,
+                            (Some((mx, my, _, _)), Ok(pos)) => (pos.x - mx).abs() <= 8 && (pos.y - my).abs() <= 8,
                             _ => false,
                         };
                         if on_this_mon {
+                            active_set.insert(label.clone());
                             let _ = w.set_ignore_cursor_events(true);
+                            if let Some(hot_set) = crate::HOT_OVERLAYS.get() {
+                                if let Ok(mut g) = hot_set.lock() {
+                                    g.remove(&label);
+                                    crate::OVERLAY_HOT.store(!g.is_empty(), Ordering::Relaxed);
+                                }
+                            }
                         }
                         let _ = w.eval(format!("window.__roamieGame&&__roamieGame({on_this_mon})"));
+                    }
+                    let store = GAME_OVERLAYS.get_or_init(|| Mutex::new(HashSet::new()));
+                    if let Ok(mut g) = store.lock() {
+                        *g = active_set;
                     }
                 }
             }
@@ -271,6 +296,11 @@ mod win {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn is_game_on(_label: &str) -> bool {
+    mac::GAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) use mac::{watch, GAME};
 #[cfg(target_os = "windows")]
-pub(crate) use win::{watch, GAME};
+pub(crate) use win::{is_game_on, watch};

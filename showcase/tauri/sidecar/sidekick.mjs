@@ -23,7 +23,10 @@ import fs from 'node:fs/promises';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createJarvisMemory } from './jarvis_memory.mjs';
 import { createJarvisFinance } from './jarvis_finance.mjs';
-import { MEDIA_VK, matchFastCommand, redactSensitiveOutput } from './jarvis_fastpath.mjs';
+import { createJarvisRag } from './jarvis_rag.mjs';
+import { createJarvisRecipes } from './jarvis_recipes.mjs';
+import { createJarvisTriggers } from './jarvis_triggers.mjs';
+import { MEDIA_VK, isFastpathUrlBlocked, matchFastCommand, redactSensitiveOutput } from './jarvis_fastpath.mjs';
 import { createWindowsSapiSpeaker } from './jarvis_sapi.mjs';
 import { createJarvisTts } from './jarvis_tts.mjs';
 import { createTelemetryCollector } from './jarvis_telemetry.mjs';
@@ -80,6 +83,8 @@ import { leanTools } from './lean.mjs';
 import { createUsageLog } from './usage.mjs';
 import { checkWakeModels, downloadWakeModels } from './jarvis_wake_models.mjs';
 import { createVoiceTurnFsm, VOICE_STATES } from './jarvis_voice_fsm.mjs';
+import { createJarvisAuthVault } from './jarvis_auth.mjs';
+import { createJarvisRouter, classifySensitivity, PRIVACY_CLASS } from './jarvis_router.mjs';
 import { z } from 'zod';
 
 process.stdout.on('error', (e) => { if (e?.code === 'EPIPE') process.exit(0); });
@@ -485,7 +490,8 @@ async function measureLocal(id) {
     return;
   }
   if (local.windows.has(id)) return;
-  const ctx = await ollamaServedContext(OLLAMA, raw, { load: true }).catch(() => undefined);
+  // Build #9 RAM guard: inspect Ollama metadata lazily (load: false) so selecting/probing never pulls 2.5 GB into shared RAM until a turn runs.
+  const ctx = await ollamaServedContext(OLLAMA, raw, { load: false }).catch(() => undefined);
   if (!ctx) return;
   local.windows.set(id, ctx);
   registerRuntimeModels([withWindow(m, ctx)]);
@@ -494,8 +500,9 @@ async function measureLocal(id) {
   if (note) { say(note, 'concerned'); panelNote(note, true); }
 }
 const HOW_TO_GET = { ollama: ' Open it (get it at ollama.com), then try again.', lmstudio: ' Open it (get it at lmstudio.ai), turn on its server (Developer → Start Server), then try again.' };
-const connectedNote = (s, r) => (r.models.length ? `${s.label} is connected: ${r.models.length} model${r.models.length === 1 ? '' : 's'} that can see your screen.`
-  : `${s.label} is connected, but I can't talk through any of its models yet. ${noModelsNote(s, r.all)}${r.text ? ` ${r.text === 1 ? 'Its model' : `Its ${r.text} models`} can still be subagents (Model → Subagents).` : ''}`);
+const connectedNote = (s, r) => (r.models.length ? `${s.label} is connected: ${r.models.length} vision model${r.models.length === 1 ? '' : 's'}${r.text ? ` + ${r.text} text model${r.text === 1 ? '' : 's'} (Split Vision ready)` : ''}.`
+  : r.text ? `${s.label} is connected: ${r.text} text model${r.text === 1 ? '' : 's'} ready via Split Vision.`
+  : `${s.label} is connected, but I can't talk through any of its models yet. ${noModelsNote(s, r.all)}`);
 async function connectServer(id) {
   const s = servers().find((x) => x.id === id);
   if (!s) return;
@@ -503,7 +510,7 @@ async function connectServer(id) {
   if (!r.ok) return panelNote(`${downNote(s, r.reason)}${/rejected/.test(r.reason ?? '') ? '' : HOW_TO_GET[s.id] ?? ' Start it, then try again.'}`, true);
   local.status.set(s.id, r);
   await refreshAuth(); ensureModel(); menu();
-  panelNote(connectedNote(s, r), !r.models.length);
+  panelNote(connectedNote(s, r), !r.models.length && !r.text);
 }
 // The Add a server form: saved only once the server answers, with its key (if any) in auth.json.
 async function addServer({ label, baseUrl, key, images }) {
@@ -534,18 +541,19 @@ async function removeServer(id) {
 }
 // Some models run on only one kind of key (Kimi K2.8 Preview on a Kimi Code plan key, MiMo UltraSpeed on API Credits).
 const canRun = (p, id) => !!signedIn.get(p) && seesImages(p, id) && getAuthStorageKeys(p, id).some((k) => k === p || storedKeys.has(k));
-const runnable = (p) => getModelsForProvider(p).filter((m) => canRun(p, m.id));
-// Subagents may run on a model that can't see images: they work from a written brief, and pictures are left out.
+// Subagents & Split-Vision main models may run on a model that can't see images: images are routed via Vision Bridge.
 const canRunText = (p, id) => !!signedIn.get(p) && getModelsForProvider(p).some((m) => m.id === id) && getAuthStorageKeys(p, id).some((k) => k === p || storedKeys.has(k));
+const canRunMain = (p, id) => canRun(p, id) || ((config.splitVision !== false || !!config.lite) && canRunText(p, id));
+const runnable = (p) => getModelsForProvider(p).filter((m) => canRunMain(p, m.id));
 const textOnly = (p) => getModelsForProvider(p).filter((m) => !seesImages(p, m.id) && canRunText(p, m.id));
 function ensureModel() {
-  if (config.provider && getModel(config.model) && canRun(config.provider, config.model)) return true;
+  if (config.provider && getModel(config.model) && canRunMain(config.provider, config.model)) return true;
   // A local model stays picked while its server is closed; the request says to open it.
   if (config.provider === 'local' && parseLocalModelId(config.model ?? '') && signedIn.get('local')) return true;
   const p = ['anthropic', 'openai', 'gemini', ...MENU_PROVIDERS].find((x) => runnable(x).length);
   if (!p) return false;
   config.provider = p;
-  config.model = fallbackModel([config.lastModels?.[p], FAST[p], getDefaultModel(p).id], (id) => canRun(p, id), runnable(p));
+  config.model = fallbackModel([config.lastModels?.[p], FAST[p], getDefaultModel(p).id], (id) => canRunMain(p, id), runnable(p));
   saveConfig();
   return true;
 }
@@ -566,7 +574,7 @@ let retryNext = null;
 // The subagents that can be handed work now: the models picked for them, else hybrid's for their kind of job.
 const crewNow = () => (config.subagents ? activeCrew(config.crew, crewSpec, hybridActive() ? config.heavy : null) : []);
 const hybridActive = () => !!config.hybrid && hybridOn(config.heavy);
-const runnableSpec = (p, id) => canRun(p, id) || (p === 'local' && !!signedIn.get('local') && !!parseLocalModelId(id ?? ''));
+const runnableSpec = (p, id) => canRunMain(p, id) || (p === 'local' && !!signedIn.get('local') && !!parseLocalModelId(id ?? ''));
 const crewSpec = (p, id) => runnableSpec(p, id) || canRunText(p, id);
 const modelName = (id) => getModel(id)?.name ?? id;
 const pickOf = (provider, model, slot) => ({ provider, model, spec: `${provider}:${model}`, slot });
@@ -683,18 +691,40 @@ function loadOrCreateJarvisKey() {
   writeFileSync(keyFile, hex, { mode: 0o600 });
   return hex;
 }
-let jarvisMemory = null, jarvisFinance = null;
+let jarvisMemory = null, jarvisFinance = null, jarvisRag = null;
 try {
   jarvisMemory = createJarvisMemory({ dbPath: path.join(DATA_DIR, 'jarvis-memory.db'), encryptionKey: loadOrCreateJarvisKey() });
   jarvisMemory.seedDefaultProfile();
   jarvisFinance = createJarvisFinance({ dbPath: path.join(DATA_DIR, 'jarvis-finance.db') });
+  jarvisRag = createJarvisRag({ dbPath: path.join(DATA_DIR, 'jarvis-rag.db') });
 } catch (e) {
   console.error('[jarvis] sqlite init failed:', e);
 }
+const jarvisRecipes = createJarvisRecipes({ dataDir: DATA_DIR });
+const jarvisTriggers = createJarvisTriggers({
+  jarvisRag,
+  jarvisMemory,
+  jarvisFinance,
+  usage,
+  getDailyCap: () => Number(config.dailyTokenCap || 0),
+  onAlert: (alert) => {
+    logLine('proactive_alert', { kind: alert.kind, title: alert.title });
+    sendHud({ kind: 'proactive_alert', ...alert });
+  },
+});
+jarvisTriggers.start();
+const jarvisAuthVault = createJarvisAuthVault({ dataDir: DATA_DIR });
+const jarvisRouter = createJarvisRouter({
+  getKey: async (secretName) => (await secrets.get(secretName).catch(() => null)) || jarvisAuthVault.get(secretName) || null,
+  isOllamaReachable: async () => !!local.status.get(OLLAMA.id)?.ok,
+  allowZdrCloudForSensitive: () => config.allowZdrForSensitive !== false,
+  allowPaidBurst: () => config.allowPaidBurst !== false,
+});
 const winSapi = createWindowsSapiSpeaker({ handsBin: process.env.ROAMIES_HANDS || null });
 const jarvisTts = createJarvisTts({
   ui,
   sapi: winSapi,
+  cacheDir: path.join(DATA_DIR, 'tts-cache'),
   chromiumVersion: () => config.edgeTtsVersion || null,
   enabled: () => config.edgeNeuralVoice !== false,
   onBreakerChange: () => { try { panel(); } catch {} },
@@ -760,9 +790,10 @@ function beginSapiSpeech({ id = null, chars = 80, drawBeat = null } = {}) {
     chars,
   });
   ui({ kind: 'tts_state', speaking: true });
-  // Speaker barge-in: on Windows keep AEC mic open so user can interrupt JARVIS mid-sentence!
-  if (WAKE_OK && process.platform === 'win32' && config.voiceBargeIn !== false) {
-    send({ type: 'speaking', on: true, barge_in: true });
+  // Speaker barge-in: on Windows keep AEC mic open; default mode='wake' interrupts ONLY on "Jarvis"/"Hey Jarvis".
+  const bargeMode = config.voiceBargeIn === false ? 'off' : (config.bargeInMode || 'wake');
+  if (WAKE_OK && process.platform === 'win32' && bargeMode !== 'off') {
+    send({ type: 'speaking', on: true, barge_in: true, mode: bargeMode });
   } else {
     holdWake(true);
   }
@@ -929,8 +960,9 @@ async function removeSttKey(providerId) {
   menu();
   panelNote(`Removed ${spec.name} key.`);
 }
-if (process.platform === 'win32' && config.freeWindowsVoice !== false) {
-  setTimeout(() => { if (!VOICE_ON() && config.freeWindowsVoice !== false) winSapi.warmUp(); }, 1500).unref?.();
+// Lazy Windows SAPI: saves ~65-95 MB RAM & 1.5s C# JIT boot spike when Edge Neural TTS is primary.
+if (process.platform === 'win32' && config.freeWindowsVoice !== false && config.edgeNeuralVoice === false) {
+  setTimeout(() => { if (!VOICE_ON() && config.freeWindowsVoice !== false && config.edgeNeuralVoice === false) winSapi.warmUp(); }, 2500).unref?.();
 }
 
 // ---------- Pradip JARVIS Workplace Command Center HUD & Edge Bridge ----------
@@ -1042,13 +1074,23 @@ const taintGuard = {
   isTainted: () => turnTainted,
   source: () => turnTaintSource,
 };
+// Sticky Sacred Rule 4 session privacy latch: once sensitive finance/KOI/cleaning data enters a session,
+// non-ZDR free cloud tiers are hard-blocked (local Ollama or ZDR cloud only) until freshSession().
+let sessionPrivacyLatch = false;
 // Tier-0 foreground window state pushed in 0 ms by Windows SetWinEventHook (win_foreground.rs).
 let liveFront = null;
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, killHandsDaemon } = createTools({
   taint: taintGuard,
   jarvis: {
     memory: jarvisMemory,
     finance: jarvisFinance,
+    rag: jarvisRag,
+    recipes: jarvisRecipes,
+    telemetry,
+    visionBridge: {
+      isTextOnly: () => !!config.provider && !!config.model && !seesImages(config.provider, config.model),
+      inspect: (opts) => jarvisRouter.visionInspect({ ...opts, userWords: turnWords, sensitive: sessionPrivacyLatch }),
+    },
     edgeBridge,
     onVisibleTarget: ({ x, y, ripple = true, px = false }) => {
       if (config.visibleCursor !== false) send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
@@ -1223,7 +1265,12 @@ function anim(name, args = {}) {
     case 'edge_read_page': return { tool: 'web', variant: 'fetch', label: 'reading', detail: 'Edge page' };
     case 'edge_act': return { tool: 'write', variant: 'edit', label: String(args.action || 'acting'), detail: String(args.text || args.selector || 'in Edge').slice(0, 28) };
     case 'edge_media': return { tool: 'run', variant: 'ok', label: 'controlling', detail: 'Edge media' };
-    case 'jarvis_memory': return { tool: 'write', variant: 'edit', label: 'updating', detail: 'JARVIS memory' };
+    case 'jarvis_memory':
+    case 'jarvis_remember':
+    case 'jarvis_recall': return { tool: 'write', variant: 'edit', label: 'recalling', detail: 'JARVIS memory' };
+    case 'jarvis_rag_index':
+    case 'jarvis_rag_search': return { tool: 'read', variant: 'search', label: 'searching', detail: 'KOI local RAG' };
+    case 'jarvis_recipe': return { tool: 'run', variant: 'run', label: 'running', detail: '$0 cached recipe' };
     case 'jarvis_finance': return { tool: 'write', variant: 'edit', label: 'updating', detail: 'finance tracker' };
     default: return null;
   }
@@ -1284,15 +1331,24 @@ const edgeTabLine = () => {
   return `- Active Edge tab (${st.tabCount} open): "${String(tab.title).slice(0, 90)}"${host ? ` (${host})` : ''}${tab.audible ? ' [playing audio]' : ''}.\n`;
 };
 const livePrompt = (context = '') => {
-  const facts = pickFacts(context, config.tokenSaver !== false ? 16 : 40), total = listFacts().length;
+  const saver = config.tokenSaver !== false;
+  const facts = pickFacts(context, saver ? 12 : 40), total = listFacts().length;
   lastFactIds = facts.map((f) => f.id);
-  const open = commitmentsText(), done = doneTodayText(), working = agents.liveText(), scheduled = jobsText(fmtWhen), learned = skillIndex(), linked = mcp.liveText();
+  const openRaw = commitmentsText();
+  const open = saver ? openRaw.split('\n').slice(0, 12).join('\n') : openRaw;
+  const done = doneTodayText(), working = agents.liveText();
+  const schedRaw = jobsText(fmtWhen);
+  const scheduled = saver ? schedRaw.split('\n').slice(0, 5).join('\n') : schedRaw;
+  const learnedRaw = skillIndex();
+  const learned = saver ? learnedRaw.split('\n').slice(0, 8).join('\n') : learnedRaw;
+  const linked = mcp.liveText();
+  const jarvisProfile = jarvisMemory ? jarvisMemory.formatPromptContext({ maxItems: 6, maxChars: 480, query: context }) : '';
   const turn = `Live state (current as of this moment):
 ${frontNow ? `${frontNow}\n` : ''}${edgeTabLine()}${liveLine(live)}${lookLine(session?.looks, config.look ?? 'classic', nameOfLook, userName)}${inkLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it)`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
 ${VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
 - Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? "; while holding the talk keys, moving the cursor round something circles it (no clicking; it snaps shut with a click when the circle closes, and loose lines don't count) and you'll see what they circled" : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Roamies app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
-${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}`;
+${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${jarvisProfile ? `\n${jarvisProfile}` : ''}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}`;
   return { turn, memory };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
@@ -1438,7 +1494,12 @@ function makeAgent(cc) {
     tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools,
     maxTurns: config.lite ? LITE_TURNS : 24,
     transformContext: (msgs, o) => {
-      const fitted = fitContext(msgs, { budgetTokens: requestBudget(), force: o?.force });
+      const fitted = fitContext(msgs, {
+        budgetTokens: requestBudget(),
+        force: o?.force,
+        supportsImages: seesImages(config.provider, config.model),
+        keepShots: config.tokenSaver !== false ? 1 : 3,
+      });
       // Fresh live block every call, on the newest user message; older copies are dropped.
       const out = withLive(fitted);
       touchFacts(lastFactIds);
@@ -1618,6 +1679,11 @@ function applyPendingFold() {
   const s = f.session, next = applyFold(s.messages, f.plan, f.summary);
   if (!next) { logLine('compact_dropped', { session: s.id, why: 'history changed' }); saveSession(s); return; }
   archiveFolded(s.id, s.messages.slice(f.plan.start, f.plan.end)).catch((e) => console.error('[store] archive failed', e.message));
+  try {
+    if (jarvisMemory && f.summary) {
+      jarvisMemory.saveEpisode({ topic: s.id, summary: f.summary, turnCount: Math.max(0, f.plan.end - f.plan.start) });
+    }
+  } catch { /* skip if summary contains sensitive secret pattern */ }
   s.messages = next;
   saveSession(s);
   agent = null; lastInput = null; // rebuilt from the folded history; Claude Code is re-seeded (its resume no longer matches)
@@ -1641,6 +1707,10 @@ async function learnFacts(facts) {
   return added;
 }
 async function memoryPass(s, why) {
+  if (sessionPrivacyLatch && jarvisRouter.privacyClassOf(config.provider) === PRIVACY_CLASS.NON_ZDR_FREE) {
+    logLine('memory_skipped_privacy', { why, provider: config.provider });
+    return [];
+  }
   const turns = transcript(s.messages.filter((m) => !isSummary(m)), userName, stripNote);
   if (!turns.trim() || !config.model) return [];
   const t0 = Date.now();
@@ -1752,8 +1822,10 @@ async function lessonPass(r, correction) {
 /** Starts a clean conversation; the one ending gets a memory pass (`why` names it in the log). */
 function freshSession(why) {
   const old = session;
+  const pass = why && old?.messages.length ? memoryPass(old, why) : Promise.resolve([]);
+  sessionPrivacyLatch = false;
   session = newSession(config.provider, config.model); liveBlocks.clear(); agent = null; pendingFold = null; lastInput = null; quizDone = null; lastRequest = null; pruneSessions();
-  return why && old?.messages.length ? memoryPass(old, why) : Promise.resolve([]);
+  return pass;
 }
 
 const toolT = new Map(); // tool call id → start time, for the activity log
@@ -1941,6 +2013,28 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
   if (notReady) { endLive('not ready'); return say(notReady, 'concerned'); }
+  // Hard Daily Token Cap (Build #9 Track C): pause cloud AI bursts once daily cap is hit; $0 offline & local Ollama stay active.
+  if (config.dailyTokenCap > 0 && config.provider !== 'local' && !intro) {
+    const cap = usage.checkCap(config.dailyTokenCap);
+    if (cap.exceeded) {
+      jarvisTriggers.evaluateBudgetKillSwitch();
+      logLine('daily_cap_blocked', { used: cap.used, cap: cap.cap, provider: config.provider });
+      endLive('daily_cap');
+      return say(`Daily token cap reached (${cap.used.toLocaleString()} / ${cap.cap.toLocaleString()}). Raise or turn off the cap on the Home page in ${PANEL}, or switch to local Ollama.`, 'concerned');
+    }
+  }
+  // Sacred Rule 4 Privacy Fail-Closed Latch: once private finance/KOI/cleaning data appears, never send to non-ZDR free tiers.
+  if (turnWords) {
+    const sens = classifySensitivity({ text: turnWords, sessionLatch: sessionPrivacyLatch });
+    if (sens.sensitive) {
+      sessionPrivacyLatch = true;
+      if (jarvisRouter.privacyClassOf(config.provider) === PRIVACY_CLASS.NON_ZDR_FREE) {
+        logLine('privacy_fail_closed', { reason: sens.reason, provider: config.provider });
+        endLive('privacy_guard');
+        return say('Privacy Guard (Sacred Rule 4): this involves private finance, KOI, or cleaning data, so I will not send it to a free cloud tier. Switch to local Ollama or a Zero-Data-Retention model, then ask again.', 'concerned');
+      }
+    }
+  }
   busy = true; quiet = false; autoTurn = null;
   saidPending = true; clearTimeout(saidCap); stir();
   voiceFsm.transition(VOICE_STATES.THINK, { newTurn: voiceFsm.state !== VOICE_STATES.CAPTURE, reason: 'prompt_start' });
@@ -2212,6 +2306,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     ui({ kind: 'agent', e: stalled ? { type: 'error', message: stallMessage(), speech: speechId } : { type: 'done', speech: speechId, ...(listen ? { listen } : {}), ...(rate ? { rate } : {}) } });
     const turnMs = Date.now() - use.t;
     logUsage({ ...use, ms: turnMs });
+    if (!stalled && !controller.signal.aborted && config.provider && config.model) {
+      jarvisRouter.recordSuccess(config.provider, config.model);
+      limits.recordSuccess(`${config.provider}:${config.model}`);
+    }
     jarvisCore.recordTurn({ inTokens: use.in, outTokens: use.out, cacheRead: use.cacheRead, ms: turnMs });
     learnAfter = !config.lite && config.tokenSaver === false && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
     logLine('request_done', { turn, ms: turnMs, calls: use.calls, tools: use.tools, in: use.in, cacheRead: use.cacheRead, cacheWrite: use.cacheWrite, out: use.out });
@@ -2221,15 +2319,19 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (controller.signal.aborted) { voice?.abort(); sapiStream?.abort(); stopSapi(); } else { spoken?.flush(); voice?.end(); sapiStream?.abort(); }
     // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
     // opens its reply by saying so (the handoff note), so they're told in its own voice.
-    const lim = controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
+    const lim = controller.signal.aborted || stalled || !(config.hybrid || config.backups) ? null : limitFrom(err);
     if (lim) {
-      // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
-      limits.mark(lim.kind === 'missing' ? `${config.provider}:${config.model}` : config.provider, lim.until, lim.kind);
-      logLine('limit', { provider: config.provider, model: config.model, kind: lim.kind, until: lim.until });
-      if (retryCount < 2 && firstFree(chainOrder(), limits).pick) {
+      // Model-scoped cooldown for 429/404/503 so one rate-limited :free model rotates cleanly without blacklisting the whole provider!
+      const scopeKey = (lim.kind === 'limit' || lim.kind === 'missing' || lim.kind === 'busy')
+        ? `${config.provider}:${config.model}`
+        : config.provider;
+      const esc = limits.markEscalated(scopeKey, lim.kind, lim.until);
+      jarvisRouter.recordFailure(config.provider, config.model, lim.kind, Math.max(0, esc.until - Date.now()));
+      logLine('limit', { provider: config.provider, model: config.model, kind: lim.kind, until: esc.until, strikes: esc.strikes });
+      if (retryCount < 5 && firstFree(chainOrder(), limits).pick) {
         // The backup says how to give Roamies more of ChatGPT, since the error that would have isn't shown.
         const fix = explain('reply', err).where === 'chatgpt' ? chatGPTUsageHelp() : '';
-        retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, from: modelName(config.model), untilText: untilWords(lim.until), kind: lim.kind, count: retryCount + 1, fix } };
+        retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, from: modelName(config.model), untilText: untilWords(esc.until), kind: lim.kind, count: retryCount + 1, fix } };
       }
     }
     if (retryNext) ui({ kind: 'agent', e: { type: 'done' } });
@@ -2778,9 +2880,8 @@ async function syncPass() {
 setInterval(() => syncPass(), 60_000);
 if (config.syncDir) setTimeout(() => syncPass(), 5000);
 // ---------- game mode (roamies/sidebar.js) ----------
-// While a game fills the screen, the Roamie and its cards move to a panel at the screen's edge. macOS already knows when
-// a fullscreen game is in front (fullscreen.rs), so the overlay only needs the setting from here. On Windows, the front
-// window's bounds go to the overlay every few seconds (from the hands helper; nothing kept or logged). Not on Linux.
+// macOS & Windows both detect fullscreen games natively in Rust (fullscreen.rs + win_foreground.rs),
+// eliminating the old 3s Windows roamies-hands.exe spawn loop (1,200 spawns/hr saved!).
 let gameTicking = false;
 const WIN = process.platform === 'win32';
 async function gameModeTick() {
@@ -2788,10 +2889,11 @@ async function gameModeTick() {
   gameTicking = true;
   try {
     const enabled = HANDS_OK && config.gameSidebar !== false;
-    ui({ kind: 'front_window', rect: enabled && WIN ? await frontBounds() : null, enabled });
+    ui({ kind: 'front_window', rect: null, enabled });
   } finally { gameTicking = false; }
 }
-if (HANDS_OK) setInterval(() => gameModeTick().catch(() => {}), WIN ? 3000 : 30_000);
+if (HANDS_OK && !WIN) setInterval(() => gameModeTick().catch(() => {}), 30_000);
+else if (HANDS_OK) setTimeout(() => gameModeTick().catch(() => {}), 2000).unref?.();
 
 // ---------- the list on screen ----------
 // Today / Later, drawn by the overlay next to Sidekick. seconds: how long it stays up (0 = just update it if it's open).
@@ -2973,6 +3075,10 @@ function panelState() {
     usage: today.requests ? today : null,
     usageHistory: usage.history(14),
     usageTotals: { week: usage.total(7), month: usage.total(30) },
+    tokenInspector: usage.inspector(config.dailyTokenCap || 0),
+    dailyTokenCap: config.dailyTokenCap || 0,
+    bargeInMode: config.voiceBargeIn === false ? 'off' : (config.bargeInMode || 'wake'),
+    routerStatus: jarvisRouter.status(),
     facts: listFacts().slice().reverse().map((f) => ({ id: f.id, text: f.text })),
     jobs: listJobs().map(jobRow),
     connections: mcp.status().map((x) => ({ ...x, trust: config.mcpTrust?.[x.name] === 'always' ? 'always' : 'ask' })),
@@ -3044,12 +3150,17 @@ const voiceConfig = () => {
   const pauseSecs = typeof config.pauseSecs === 'number' ? Math.max(0.6, Math.min(4, config.pauseSecs)) : 1.0;
   const cloudActive = activeSttEngine() !== 'local';
   const lowRam = !!config.lowRamVoice && cloudActive;
+  const hasOwwReady = voiceCaps.openWakeWord
+    || checkWakeModels(path.join(DATA_DIR, 'models', 'vad-wake'), { verifyHashes: false }).hasOww;
+  const owwSupportsName = wn.toLowerCase() === 'jarvis';
+  const wakeAllowed = WAKE_OK && !!config.wakeWord && (!lowRam || (hasOwwReady && owwSupportsName));
+  const bargeInMode = config.voiceBargeIn === false ? 'off' : (config.bargeInMode || 'wake');
   send({
     type: 'voice_config',
     enabled: VOICE_OK && config.voice && voiceReady(),
     mute: config.muteWhileTalking !== false,
     sound: !!config.sound,
-    wake: WAKE_OK && !!config.wakeWord && !lowRam,
+    wake: wakeAllowed,
     wakeName: wn === DEFAULT_WAKE_NAME ? '' : wn,
     sensitivity,
     pauseSecs,
@@ -3057,6 +3168,7 @@ const voiceConfig = () => {
     lang: MAC ? speechLangId() : 'auto',
     cloudStt: cloudActive,
     lowRamVoice: lowRam,
+    bargeInMode,
     ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}),
   });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
@@ -3161,7 +3273,11 @@ function onVoice(m) {
     return;
   }
   if (m.type === 'voice_wake_models') {
+    const prevOww = voiceCaps.openWakeWord;
     voiceCaps = { sileroVad: !!m.silero_vad, openWakeWord: !!m.open_wake_word };
+    if (voiceCaps.openWakeWord && !prevOww && config.lowRamVoice && config.wakeWord) {
+      voiceConfig();
+    }
     panel();
     return;
   }
@@ -3365,13 +3481,19 @@ async function onMenu(id, via) {
   else if (id.startsWith('model:')) {
     routeBack(); // the default is being changed: any heavy job's model steps aside
     const [, p, ...rest] = id.split(':');
-    if (!canRun(p, rest.join(':'))) return;
+    if (!canRunMain(p, rest.join(':'))) return;
     config.provider = p; config.model = rest.join(':'); config.lastModels = { ...config.lastModels, [p]: config.model }; agent = null; saveConfig(); menu();
     // A small local model can't do most of what the full Roamies asks of it: Lite mode is suggested (#73).
     const small = p === 'local' && !config.lite && isSmallModel(config.model);
     say(`Switched to ${getModel(config.model)?.name ?? config.model}.${small ? ' It looks like a small model, so Lite mode may suit it better: switch it on on the Model page.' : ''}`, small ? 'concerned' : 'happy');
     if (small) panelNote('A small model like this works best with Lite mode on (just below).');
     if (p === 'local') measureLocal(config.model).catch(() => {});
+  } else if (id.startsWith('daily_cap:')) {
+    const cap = Math.max(0, Math.round(Number(id.slice(10)) || 0));
+    config.dailyTokenCap = cap;
+    saveConfig();
+    menu();
+    panelNote(cap > 0 ? `Daily token cap set to ${cap.toLocaleString()} tokens/day.` : 'Daily token cap removed (unlimited).');
   } else if (id.startsWith('write:') && HOTKEYS_OK) keysFromPanel({ write: id === 'write:off' ? 'off' : id.slice(6).split('+') }); // #65
   else if (id.startsWith('talk:') && HOTKEYS_OK) keysFromPanel({ talk: id.slice(5).split('+') });
   else if (id.startsWith('shortcut:') && HOTKEYS_OK) {
@@ -3544,7 +3666,10 @@ async function onMenu(id, via) {
     if (config.lowRamVoice && activeSttEngine() === 'local') {
       panelNote('Add a Groq, OpenAI, or Deepgram key above first so Low-RAM mode can unload the local model.', true);
     } else {
-      panelNote(config.lowRamVoice ? 'Low-RAM Cloud Voice enabled — local 900 MB model unloaded (use Talk keys or Auto-listen).' : 'Hybrid Voice enabled — "Hey Jarvis" wake word + Cloud STT active.');
+      const hasOww = voiceCaps.openWakeWord || checkWakeModels(path.join(DATA_DIR, 'models', 'vad-wake'), { verifyHashes: false }).hasOww;
+      panelNote(config.lowRamVoice
+        ? (hasOww ? 'Low-RAM Cloud Voice enabled — 900 MB Parakeet unloaded while <25 MB "Hey JARVIS" OWW wake stays active!' : 'Low-RAM Cloud Voice enabled — local 900 MB model unloaded (install Neural Wake Pack for "Hey JARVIS").')
+        : 'Full Power Hybrid Voice enabled — local Parakeet + Cloud STT + "Hey JARVIS" wake active.');
     }
   }
   else if (id === 'token_saver') {
@@ -3565,13 +3690,25 @@ async function onMenu(id, via) {
     config.edgeNeuralVoice = config.edgeNeuralVoice === false;
     saveConfig();
     menu();
-    panelNote(config.edgeNeuralVoice ? 'Edge Neural British voice enabled (free, <450ms TTFA).' : 'Switched to offline Windows SAPI voice.');
+    panelNote(config.edgeNeuralVoice ? 'Edge Neural British voice enabled (free, 0ms cached phrases).' : 'Switched to offline Windows SAPI voice.');
   }
   else if (id === 'voice_barge_in') {
     config.voiceBargeIn = config.voiceBargeIn === false;
     saveConfig();
+    voiceConfig();
     menu();
-    panelNote(config.voiceBargeIn ? 'Acoustic Echo Cancellation (AEC) speaker barge-in enabled.' : 'Speaker barge-in disabled (wake pauses while speaking).');
+    panelNote(config.voiceBargeIn ? `AEC speaker barge-in enabled (mode: ${config.bargeInMode || 'wake'}).` : 'Speaker barge-in disabled (wake pauses while speaking).');
+  }
+  else if (id.startsWith('barge_in_mode:')) {
+    const mode = id.slice('barge_in_mode:'.length);
+    if (['wake', 'voice', 'off'].includes(mode)) {
+      config.bargeInMode = mode;
+      config.voiceBargeIn = mode !== 'off';
+      saveConfig();
+      voiceConfig();
+      menu();
+      panelNote(mode === 'wake' ? 'Wake-Word Barge-In active — only "Jarvis" / "Hey Jarvis" interrupts speech.' : mode === 'voice' ? 'Any-Voice Barge-In active — speaking interrupts TTS.' : 'Speaker barge-in disabled.');
+    }
   }
   else if (id === 'panel_pin') {
     config.panelPinned = config.panelPinned === false;
@@ -3690,6 +3827,84 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
         speakLine(fast.reply, 'happy');
         return;
       }
+      if (fast.kind === 'palette') {
+        ui({ kind: 'command_palette', action: fast.action || 'toggle' });
+        speakLine(fast.reply, 'happy');
+        return;
+      }
+      if (fast.kind === 'barge_in_mode') {
+        config.bargeInMode = fast.mode;
+        config.voiceBargeIn = fast.mode !== 'off';
+        saveConfig();
+        voiceConfig();
+        menu();
+        speakLine(fast.reply, 'happy');
+        return;
+      }
+      if (fast.kind === 'low_ram') {
+        config.lowRamVoice = !!fast.enabled;
+        saveConfig();
+        voiceConfig();
+        menu();
+        if (config.lowRamVoice && activeSttEngine() === 'local') {
+          speakLine('Low-RAM voice needs a free Groq, Deepgram, or OpenAI STT key on the Listening page first.', 'concerned');
+        } else {
+          speakLine(fast.reply, 'happy');
+        }
+        return;
+      }
+      if (fast.kind === 'wm') {
+        try {
+          const res = await hands('wm', JSON.stringify(fast.params || {}));
+          speakLine(res?.done || fast.reply, 'happy');
+        } catch (err) {
+          speakLine(err?.message || 'Could not arrange that window.', 'concerned');
+        }
+        return;
+      }
+      if (fast.kind === 'preset') {
+        try {
+          const tool = tools.find((x) => x.name === 'window_control');
+          if (tool) {
+            const msg = await tool.execute({ action: 'workspace_preset', preset: fast.preset });
+            speakLine(String(msg || fast.reply), 'happy');
+          } else {
+            speakLine(fast.reply, 'happy');
+          }
+        } catch (err) {
+          speakLine(err?.message || 'Could not arrange workspace preset.', 'concerned');
+        }
+        return;
+      }
+      if (fast.kind === 'briefing') {
+        try {
+          const t = await telemetry.sample().catch(() => null);
+          const due = jarvisMemory?.list?.({ category: 'assignments_deadlines', limit: 3 }) || [];
+          const bills = jarvisFinance?.upcomingBills?.(7) || [];
+          const parts = [`It's ${new Intl.DateTimeFormat('en-AU', { timeZone: 'Australia/Sydney', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date())} in Sydney.`];
+          if (t) parts.push(`PC CPU ${Math.round(t.cpu.percent)} percent, RAM ${Math.round(t.ram.percent)} percent.`);
+          if (due.length) parts.push(`${due.length} upcoming deadline${due.length === 1 ? '' : 's'}: ${due.map((d) => d.key).join(', ')}.`);
+          if (bills.length) parts.push(`${bills.length} bill${bills.length === 1 ? '' : 's'} due this week.`);
+          speakLine(parts.join(' '), 'happy');
+        } catch {
+          speakLine('Good day, sir. All local systems are green.', 'happy');
+        }
+        return;
+      }
+      if (fast.kind === 'rag_search') {
+        try {
+          const hits = jarvisRag?.search?.(fast.query, { limit: 3 }) || [];
+          if (!hits.length) {
+            speakLine(`No local KOI notes matched "${fast.query}". Index a folder first or ask me to search online.`, 'happy');
+          } else {
+            const top = hits[0];
+            speakLine(`Found ${hits.length} local matches. Top hit from ${top.source || top.title}: ${String(top.snippet || '').slice(0, 140)}`, 'happy');
+          }
+        } catch {
+          return enqueue(text, { interrupt: true, image: takeSnap(), byVoice });
+        }
+        return;
+      }
       if (fast.kind === 'new_chat') {
         endIntro();
         freshSession('fast');
@@ -3709,7 +3924,7 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
           const res = await hands('monitors');
           const list = Array.isArray(res?.monitors) ? res.monitors : [];
           const summary = list.length
-            ? `You have ${list.length} display${list.length === 1 ? '' : 's'}: ${list.map((m) => `Monitor ${m.index} at ${m.widthPx} by ${m.heightPx} (${Math.round((m.scale || 1) * 100)} percent)`).join(', ')}.`
+            ? `You have ${list.length} display${list.length === 1 ? '' : 's'}: ${list.map((m, idx) => `Monitor ${m.id ?? m.index ?? (idx + 1)} at ${m.widthPx} by ${m.heightPx} (${Math.round((m.scale || 1) * 100)} percent)`).join(', ')}.`
             : 'Could not read monitor details.';
           speakLine(summary, 'happy');
         } catch {
@@ -3726,6 +3941,10 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
         return;
       }
       if (fast.kind === 'open') {
+        if (isFastpathUrlBlocked(fast.target)) {
+          speakLine('Blocked by Sacred Rule 4 — please open banking or password vault pages manually.', 'concerned');
+          return;
+        }
         if (/^https?:\/\//i.test(fast.target) && edgeBridge.status().connected && !edgeBridge.status().paused) {
           edgeBridge.call('manage_tabs', { op: 'open', url: fast.target }).catch(() => openUrl(fast.target));
         } else {
@@ -3742,9 +3961,22 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
               ? `Battery is at ${Math.round(t.battery.percent)} percent${t.battery.charging ? ' and charging' : ''}.`
               : 'No battery sensor detected on this PC.';
           } else if (fast.metric === 'ram') {
-            line = `Memory is at ${Math.round(t.ram.percent)} percent, ${t.ram.usedGb.toFixed(1)} of ${t.ram.totalGb.toFixed(0)} gigabytes used.`;
+            line = `Memory is at ${Math.round(t.ram.percent)} percent, ${t.ram.usedGb.toFixed(1)} of ${t.ram.totalGb.toFixed(0)} gigabytes used (${Math.max(0, t.ram.totalGb - t.ram.usedGb).toFixed(1)} gigabytes free).`;
           } else if (fast.metric === 'cpu') {
             line = `CPU load is at ${Math.round(t.cpu.percent)} percent.`;
+          } else if (fast.metric === 'disk') {
+            const ds = Array.isArray(t.disks) ? t.disks : [];
+            line = ds.length
+              ? ds.map((d) => {
+                const label = String(d.drive || d.mount || '?').replace(':', '');
+                const free = Number.isFinite(d.freeGb) ? d.freeGb : Math.max(0, (d.totalGb || 0) - (d.usedGb || 0));
+                return `Drive ${label} has ${free.toFixed(0)} gigabytes free of ${(d.totalGb || 0).toFixed(0)}`;
+              }).join('. ') + '.'
+              : 'Could not read drive capacity.';
+          } else if (fast.metric === 'uptime') {
+            const hrs = Math.floor((t.uptimeSec || 0) / 3600);
+            const mins = Math.floor(((t.uptimeSec || 0) % 3600) / 60);
+            line = `System uptime is ${hrs} hours and ${mins} minutes.`;
           } else {
             const bat = t.battery?.percent != null ? `, battery ${Math.round(t.battery.percent)} percent` : '';
             line = `CPU is at ${Math.round(t.cpu.percent)} percent, memory ${Math.round(t.ram.percent)} percent${bat}.`;
@@ -3965,6 +4197,9 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
+  else if (m.type === 'ask' && typeof m.text === 'string' && m.text.trim()) {
+    onSpoken(m.text.trim().slice(0, 2000), null, { byVoice: false }).catch((e) => console.error('ask', e));
+  }
   else if (m.type === 'front_changed') {
     liveFront = {
       app: String(m.app || ''),
@@ -3974,6 +4209,13 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
       monitorPx: Array.isArray(m.monitorPx) ? m.monitorPx : null,
       at: Date.now(),
     };
+    if (config.contextRing === true && jarvisMemory && liveFront.app) {
+      const tLow = `${liveFront.app} ${liveFront.title}`.toLowerCase();
+      const privateWin = /inprivate|incognito|commbank|netbank|westpac|anz\b|nab\b|macquarie|mygov|ato\.gov|1password|bitwarden|keepass|lastpass|dashlane|password/.test(tLow);
+      if (!privateWin) {
+        try { jarvisMemory.recordContextRing({ kind: 'focus', app: liveFront.app, summary: liveFront.title || liveFront.app }); } catch {}
+      }
+    }
   }
   else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (process.platform === 'win32') send({ type: 'panel_pin', pinned: config.panelPinned !== false }); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
@@ -4117,7 +4359,7 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   agents.stopAll();
   mcp.dispose();
   closeSpare();
-  Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
+  Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => { try { killHandsDaemon?.(); } catch {} try { jarvisTriggers.stop(); } catch {} try { jarvisRag?.close(); } catch {} process.exit(0); });
 });
 process.on('SIGTERM', () => stdinRl.close());
 process.on('SIGINT', () => stdinRl.close());

@@ -119,14 +119,36 @@ export function stripLeadingWake(text, wakeWord = 'jarvis') {
   return s.replace(re, '').trim();
 }
 
+const STT_FALLBACK_ORDER = ['groq', 'deepgram', 'openai'];
+const NON_CASCADING_REASONS = new Set(['silence_audio', 'empty_audio', 'hallucination_filtered', 'local_mode']);
+
 export function createCloudStt({
   getProvider = () => 'groq',
   getKey = async () => null,
   getPrompt = () => DEFAULT_STT_VOCAB_PROMPT,
   fetchImpl = fetch,
   timeoutMs = 7000,
+  cooldownMs = 60_000,
 } = {}) {
-  async function transcribeBuffer(wavBuffer, { provider: forcedProvider = null, language = 'en', woke = false, wakeWord = 'jarvis' } = {}) {
+  const providerCooldown = new Map(); // providerId -> untilMs
+
+  function isCooled(providerId, now = Date.now()) {
+    const until = providerCooldown.get(providerId) || 0;
+    if (until && now >= until) {
+      providerCooldown.delete(providerId);
+      return false;
+    }
+    return until > now;
+  }
+
+  function markCooldown(providerId, reason) {
+    if (!providerId) return;
+    if (/^http_(?:401|403|429|5\d\d)$/.test(String(reason || '')) || reason === 'network_error') {
+      providerCooldown.set(providerId, Date.now() + cooldownMs);
+    }
+  }
+
+  async function transcribeBuffer(wavBuffer, { provider: forcedProvider = null, language = 'en', woke = false, wakeWord = 'jarvis', attemptTimeoutMs = null } = {}) {
     const providerId = forcedProvider || getProvider() || 'local';
     if (providerId === 'local' || !STT_PROVIDERS[providerId]) {
       return { ok: false, engine: 'local', text: '', reason: 'local_mode' };
@@ -145,6 +167,7 @@ export function createCloudStt({
       return { ok: false, engine: providerId, text: '', reason: 'silence_audio' };
     }
 
+    const reqTimeout = attemptTimeoutMs || timeoutMs;
     const t0 = Date.now();
     try {
       let rawText = '';
@@ -167,7 +190,7 @@ export function createCloudStt({
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}` },
           body: form,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(reqTimeout),
         });
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
@@ -196,7 +219,7 @@ export function createCloudStt({
             'Content-Type': 'audio/wav',
           },
           body: wavBuffer,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(reqTimeout),
         });
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
@@ -207,6 +230,7 @@ export function createCloudStt({
       }
 
       const cleaned = woke ? stripLeadingWake(rawText, wakeWord) : rawText;
+      providerCooldown.delete(providerId);
       return {
         ok: !!cleaned,
         engine: providerId,
@@ -227,7 +251,8 @@ export function createCloudStt({
   }
 
   /**
-   * Read a temporary WAV clip from voice-win, transcribe via cloud STT if configured,
+   * Read a temporary WAV clip from voice-win, transcribe via primary cloud STT with automatic
+   * Groq -> Deepgram -> OpenAI fallback on transient/429 errors (never cascading on silence/hallucination),
    * always delete the temp clip, and fall back gracefully to localText if needed.
    */
   async function transcribeFile(audioFile, { fallbackText = '', woke = false, wakeWord = 'jarvis', language = 'en' } = {}) {
@@ -244,22 +269,56 @@ export function createCloudStt({
       await fs.unlink(audioFile).catch(() => {});
     }
 
-    const res = await transcribeBuffer(buf, { woke, wakeWord, language });
-    if (res.ok && res.text) {
-      return { text: res.text, engine: res.engine, ms: res.ms || 0, fallback: false };
+    const primary = getProvider() || 'local';
+    if (primary === 'local' || !STT_PROVIDERS[primary]) {
+      return { text: localClean, engine: 'local', ms: 0, fallback: true, cloudError: 'local_mode' };
     }
+
+    const ordered = [primary, ...STT_FALLBACK_ORDER.filter((p) => p !== primary)];
+    const tried = [];
+    let lastRes = null;
+    const tAll = Date.now();
+
+    for (let i = 0; i < ordered.length; i++) {
+      const pid = ordered[i];
+      if (isCooled(pid)) {
+        tried.push(`${pid}:cooled`);
+        continue;
+      }
+      const res = await transcribeBuffer(buf, {
+        provider: pid,
+        woke,
+        wakeWord,
+        language,
+        attemptTimeoutMs: i === 0 ? Math.min(timeoutMs, 4500) : Math.min(timeoutMs, 5500),
+      });
+      lastRes = res;
+      tried.push(`${pid}:${res.ok ? 'ok' : (res.reason || 'err')}`);
+      if (res.ok && res.text) {
+        return { text: res.text, engine: res.engine, ms: Date.now() - tAll, fallback: i > 0, chain: tried };
+      }
+      if (NON_CASCADING_REASONS.has(res.reason) || (i === 0 && res.reason === 'missing_key')) {
+        break;
+      }
+      if (res.reason !== 'missing_key') {
+        markCooldown(pid, res.reason);
+      }
+    }
+
     // If Whisper explicitly filtered silence/hallucination and local text was empty, do not resurrect noise
     return {
       text: localClean,
       engine: 'local',
-      ms: res.ms || 0,
+      ms: Date.now() - tAll,
       fallback: true,
-      cloudError: res.reason,
+      cloudError: lastRes?.reason || 'all_cooled',
+      chain: tried,
     };
   }
 
   return {
     transcribeBuffer,
     transcribeFile,
+    clearCooldowns: () => providerCooldown.clear(),
   };
 }

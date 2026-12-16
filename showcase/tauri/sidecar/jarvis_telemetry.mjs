@@ -5,6 +5,7 @@
 // - Probes `nvidia-smi` once and permanently skips it on non-NVIDIA laptops.
 // Never fabricates hardware numbers: returns null / N/A when an OS sensor is unavailable.
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 
 const WMO_TEXT = {
@@ -144,22 +145,42 @@ const runCmd = (cmd, args, timeout = 3500) => new Promise((res) => {
   });
 });
 
-// Lightweight batched PowerShell query run at most once every 15s (not every 1.5s!).
+export function readNativeWindowsDisks() {
+  if (process.platform !== 'win32' || typeof fs.statfsSync !== 'function') return [];
+  const disks = [];
+  for (const letter of ['C', 'D', 'E', 'F', 'G', 'H']) {
+    try {
+      const st = fs.statfsSync(`${letter}:\\`);
+      const totalBytes = Number(st.bsize) * Number(st.blocks);
+      const freeBytes = Number(st.bsize) * Number(st.bavail ?? st.bfree);
+      if (totalBytes > 0) {
+        const usedBytes = Math.max(0, totalBytes - freeBytes);
+        disks.push({
+          drive: `${letter}:`,
+          totalGb: Math.round((totalBytes / 1073741824) * 10) / 10,
+          freeGb: Math.round((freeBytes / 1073741824) * 10) / 10,
+          usedPct: Math.round((usedBytes / totalBytes) * 100),
+        });
+      }
+    } catch {}
+  }
+  return disks;
+}
+
+// Lightweight batched PowerShell fallback (battery/net/GPU name) stretched to 45s; disks now use 0-ms native Node statfsSync!
 const WIN_PS_SCRIPT = [
-  '$disks = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,Size,FreeSpace)',
   '$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus',
   '$ns = Get-NetAdapterStatistics -ErrorAction SilentlyContinue | Measure-Object -Property ReceivedBytes,SentBytes -Sum',
   '$rx = ($ns | Where-Object Property -eq ReceivedBytes).Sum; $tx = ($ns | Where-Object Property -eq SentBytes).Sum',
   '$gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1).Name',
-  '$tempK = $null; try { $tempK = (Get-CimInstance -Namespace root/wmi MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object -First 1).CurrentTemperature } catch {}',
-  '@{ disks=$disks; battery=$bat; net=@{ rx=$rx; tx=$tx }; gpuName=$gpuName; gpuUtil=$null; tempK=$tempK } | ConvertTo-Json -Depth 4 -Compress',
+  '@{ disks=@(); battery=$bat; net=@{ rx=$rx; tx=$tx }; gpuName=$gpuName; gpuUtil=$null; tempK=$null } | ConvertTo-Json -Depth 4 -Compress',
 ].join('; ');
 const WIN_PS_ENCODED = Buffer.from(WIN_PS_SCRIPT, 'utf16le').toString('base64');
 
 export function createTelemetryCollector({
   platform = process.platform,
   fetchImpl = fetch,
-  slowIntervalMs = 15_000,
+  slowIntervalMs = 45_000,
   runCmdImpl = runCmd,
 } = {}) {
   let prevCpus = os.cpus();
@@ -184,6 +205,7 @@ export function createTelemetryCollector({
     if (platform !== 'win32' || slowInFlight) return;
     slowInFlight = true;
     try {
+      const nativeDisks = readNativeWindowsDisks();
       const nvPromise = hasNvidia === false
         ? Promise.resolve('')
         : runCmdImpl('nvidia-smi', ['--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'], 2000);
@@ -202,8 +224,9 @@ export function createTelemetryCollector({
         prevNet = win.net;
         prevNetAt = now;
       }
+      const disks = win.disks.length ? win.disks : (nativeDisks.length ? nativeDisks : cachedSlow.disks);
       cachedSlow = {
-        disks: win.disks.length ? win.disks : cachedSlow.disks,
+        disks,
         battery: win.battery ?? cachedSlow.battery,
         gpu,
         cpuTempC: win.cpuTempC,

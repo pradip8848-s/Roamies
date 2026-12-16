@@ -651,6 +651,66 @@
     return getMediaStatus();
   }
 
+  function compileSafeOrRegex(raw) {
+    const parts = String(raw || '')
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 12)
+      .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    return parts.length ? new RegExp(parts.join('|'), 'i') : null;
+  }
+
+  function queryLinks(params = {}) {
+    const scope = params.selector ? document.querySelector(params.selector) : (document.querySelector('main, [role="main"]') || document.body);
+    if (!scope) return [];
+    const exts = Array.isArray(params.extensions) ? params.extensions.map((e) => String(e).toLowerCase().replace(/^\./, '')) : [];
+    const includeRe = compileSafeOrRegex(params.includeText || params.filter);
+    const excludeRe = compileSafeOrRegex(params.excludeText);
+    const maxLinks = Math.min(32, Math.max(1, Number(params.maxLinks) || 20));
+    const seen = new Set();
+    const out = [];
+    for (const a of scope.querySelectorAll('a[href]')) {
+      if (out.length >= maxLinks) break;
+      const href = a.href || '';
+      if (!/^https?:\/\//i.test(href) || seen.has(href)) continue;
+      const text = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (includeRe && !includeRe.test(text) && !includeRe.test(href)) continue;
+      if (excludeRe && (excludeRe.test(text) || excludeRe.test(href))) continue;
+      if (exts.length) {
+        let pathLower = '';
+        try { pathLower = new URL(href).pathname.toLowerCase(); } catch {}
+        const matchesExt = exts.some((e) => pathLower.endsWith(`.${e}`) || href.toLowerCase().includes(`.${e}`) || text.toLowerCase().includes(e));
+        if (!matchesExt) continue;
+      }
+      seen.add(href);
+      let safeHref = href;
+      try { const u = new URL(href); safeHref = `${u.origin}${u.pathname}`; } catch {}
+      out.push({ text, href, safeHref });
+    }
+    return out;
+  }
+
+  /** Value-blind autofill check: returns ONLY booleans computed in-page (never reads or transmits password values!). */
+  async function waitForAutofill(params = {}) {
+    const timeoutMs = Math.min(12_000, Math.max(500, Number(params.timeoutMs) || 4500));
+    const deadline = Date.now() + timeoutMs;
+    const inspect = () => {
+      const pw = document.querySelector('input[type="password"]');
+      const user = document.querySelector('input[type="email"], input[autocomplete*="username"], input[name*="user" i], input[name*="email" i]');
+      const pwPresent = !!pw;
+      const pwFilled = !!(pw && (pw.value.length > 0 || pw.matches?.(':-webkit-autofill')));
+      const userFilled = !!(user && (user.value.length > 0 || user.matches?.(':-webkit-autofill')));
+      return { present: pwPresent, userFilled, passwordFilled: pwFilled, ready: !pwPresent || pwFilled };
+    };
+    let st = inspect();
+    while (!st.ready && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      st = inspect();
+    }
+    return st;
+  }
+
   // ---------- Message Listener from background.js ----------
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
@@ -659,6 +719,8 @@
       if (msg.type === 'jarvis_read_page') return { ok: true, data: readPage(msg.params) };
       if (msg.type === 'jarvis_act') return await performAction(msg.params);
       if (msg.type === 'jarvis_media') return { ok: true, data: controlMedia(msg.params) };
+      if (msg.type === 'jarvis_query_links') return { ok: true, links: queryLinks(msg.params) };
+      if (msg.type === 'jarvis_wait_for_autofill') return { ok: true, ...(await waitForAutofill(msg.params)) };
       return { ok: false, error: 'Unknown content command' };
     })()
       .then((res) => sendResponse(res))

@@ -52,7 +52,9 @@ pub(crate) fn spawn_sidecar(app: &AppHandle) {
     let stderr = log_stdio("sidekick.log");
     let mut cmd = Command::new(node);
     hide_console(&mut cmd);
-    cmd.arg(&script)
+    let heap_mb = std::env::var("JARVIS_NODE_MAX_HEAP_MB").ok().filter(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty()).unwrap_or_else(|| "384".to_string());
+    cmd.arg(format!("--max-old-space-size={heap_mb}"))
+        .arg(&script)
         .env("ROAMIES_VERSION", app.package_info().version.to_string())
         .env("ROAMIES_HANDS", helper_binary("roamies-hands").map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
         .stdin(Stdio::piped())

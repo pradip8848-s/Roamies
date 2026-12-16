@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::Duration;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -21,7 +21,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, MoveWindow, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 pub fn hwnd(id: i64) -> HWND {
@@ -36,6 +37,7 @@ pub fn hwnd(id: i64) -> HWND {
 #[derive(Clone, Copy)]
 pub struct Mon {
     pub px: RECT,
+    pub work: RECT,
     pub scale: f64,
     pub primary: bool,
 }
@@ -48,6 +50,9 @@ impl Mon {
     pub fn px_arr(&self) -> [i32; 4] {
         [self.px.left, self.px.top, self.px.right - self.px.left, self.px.bottom - self.px.top]
     }
+    pub fn work_arr(&self) -> [i32; 4] {
+        [self.work.left, self.work.top, self.work.right - self.work.left, self.work.bottom - self.work.top]
+    }
 }
 
 fn mon_info(h: HMONITOR) -> Option<Mon> {
@@ -57,7 +62,7 @@ fn mon_info(h: HMONITOR) -> Option<Mon> {
     }
     let (mut dx, mut dy) = (96u32, 96u32);
     let _ = unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
-    Some(Mon { px: mi.rcMonitor, scale: dx.max(48) as f64 / 96.0, primary: mi.dwFlags & 1 != 0 })
+    Some(Mon { px: mi.rcMonitor, work: mi.rcWork, scale: dx.max(48) as f64 / 96.0, primary: mi.dwFlags & 1 != 0 })
 }
 
 pub fn monitors() -> Vec<Mon> {
@@ -78,7 +83,12 @@ pub fn monitors_sorted() -> Vec<Mon> {
 }
 
 pub fn primary() -> Mon {
-    monitors().into_iter().find(|m| m.primary).unwrap_or(Mon { px: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0, primary: true })
+    monitors().into_iter().find(|m| m.primary).unwrap_or(Mon {
+        px: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+        scale: 1.0,
+        primary: true,
+    })
 }
 
 pub fn monitor_at_px(x: i32, y: i32) -> Mon {
@@ -531,4 +541,205 @@ pub fn window_at(x: f64, y: f64) -> Option<Win> {
 
 pub fn front_title() -> String {
     text_of(front_hwnd())
+}
+
+fn rect_arr(r: RECT) -> [i32; 4] {
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
+}
+
+fn apply_rect_dwm(h: HWND, target_visible: [i32; 4], crossed_monitor: bool) {
+    unsafe {
+        if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+            sleep(Duration::from_millis(40));
+        }
+        let w0 = rect_arr(window_rect_px(h));
+        let f0 = rect_arr(frame_px(h));
+        let c0 = crate::logic::compensate_dwm_border(target_visible, w0, f0);
+        let _ = MoveWindow(h, c0[0], c0[1], c0[2], c0[3], true);
+        if crossed_monitor {
+            // Re-apply once after monitor DPI transition so Windows settles per-monitor non-client border metrics.
+            sleep(Duration::from_millis(60));
+            let w1 = rect_arr(window_rect_px(h));
+            let f1 = rect_arr(frame_px(h));
+            let c1 = crate::logic::compensate_dwm_border(target_visible, w1, f1);
+            let _ = MoveWindow(h, c1[0], c1[1], c1[2], c1[3], true);
+        }
+    }
+}
+
+fn resolve_wm_window(args: &Value) -> Option<Win> {
+    let spec = args["window"]
+        .as_str()
+        .or_else(|| args["target"].as_str())
+        .or_else(|| args["app"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match spec {
+        None | Some("front") => resolve("front"),
+        Some(s) if s.starts_with("window:") || s.starts_with("app:") => resolve(s),
+        Some(s) if s.chars().all(|c| c.is_ascii_digit() || c == '-') => resolve(&format!("window:{s}")),
+        Some(s) => resolve(&format!("app:{s}")),
+    }
+}
+
+/// Native Windows 11 mixed-DPI window manager & virtual desktop controller (0ms, zero PowerShell).
+pub fn wm_apply(args: &Value) -> Value {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    match action.as_str() {
+        "list" => {
+            let front = front_pid();
+            let list: Vec<Value> = windows()
+                .iter()
+                .take(30)
+                .map(|w| {
+                    let mut i = win_info(w);
+                    if Some(w.pid) == front {
+                        i["frontApp"] = true.into();
+                    }
+                    i
+                })
+                .collect();
+            json!({ "ok": true, "windows": list })
+        }
+        "monitors" => {
+            let list: Vec<Value> = monitors_sorted()
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    json!({
+                        "id": i + 1,
+                        "leftPx": m.px.left,
+                        "topPx": m.px.top,
+                        "widthPx": m.px.right - m.px.left,
+                        "heightPx": m.px.bottom - m.px.top,
+                        "scale": m.scale,
+                        "primary": m.primary,
+                        "bounds": m.pt().ints(),
+                        "boundsPx": m.px_arr(),
+                        "workPx": m.work_arr(),
+                    })
+                })
+                .collect();
+            json!({ "ok": true, "monitors": list })
+        }
+        "virtual_desktop" | "workspace" => {
+            let op = args["desktop_op"]
+                .as_str()
+                .or_else(|| args["workspace"].as_str())
+                .or_else(|| args["direction"].as_str())
+                .unwrap_or("next")
+                .trim()
+                .to_ascii_lowercase();
+            let mods = crate::logic::MOD_WIN | crate::logic::MOD_CTRL;
+            let (vk, label) = match op.as_str() {
+                "next" | "right" => (0x27u16, "Switched to next virtual desktop."),
+                "prev" | "previous" | "left" => (0x25u16, "Switched to previous virtual desktop."),
+                "new" | "create" => (0x44u16, "Created a new virtual desktop."),
+                "close" | "remove" => (0x73u16, "Closed the current virtual desktop."),
+                _ => return json!({ "ok": false, "error": format!("Unknown virtual_desktop op: {op}") }),
+            };
+            crate::act::press_combo(mods, vk);
+            json!({ "ok": true, "done": label })
+        }
+        "show_desktop" => {
+            crate::act::press_combo(crate::logic::MOD_WIN, 0x44);
+            json!({ "ok": true, "done": "Toggled desktop." })
+        }
+        "task_view" => {
+            crate::act::press_combo(crate::logic::MOD_WIN, 0x09);
+            json!({ "ok": true, "done": "Opened Task View." })
+        }
+        "clipboard_history" => {
+            crate::act::press_combo(crate::logic::MOD_WIN, 0x56);
+            json!({ "ok": true, "done": "Opened Clipboard History." })
+        }
+        "focus" | "bring_to_top" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            force_front(hwnd(w.id));
+            json!({ "ok": true, "done": format!("Focused {}.", w.app), "window": win_info(&w) })
+        }
+        "close" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let _ = unsafe { PostMessageW(Some(hwnd(w.id)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            json!({ "ok": true, "done": format!("Closed {}.", w.app) })
+        }
+        "maximize" | "fullscreen" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let h = hwnd(w.id);
+            force_front(h);
+            let _ = unsafe { ShowWindow(h, SW_MAXIMIZE) };
+            json!({ "ok": true, "done": format!("Maximized {}.", w.app) })
+        }
+        "minimize" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let _ = unsafe { ShowWindow(hwnd(w.id), SW_MINIMIZE) };
+            json!({ "ok": true, "done": format!("Minimized {}.", w.app) })
+        }
+        "restore" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let h = hwnd(w.id);
+            let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+            force_front(h);
+            json!({ "ok": true, "done": format!("Restored {}.", w.app) })
+        }
+        "snap" | "center" | "move_to_monitor" | "move" | "resize" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let h = hwnd(w.id);
+            let cur_mon = monitor_at_px(w.px[0] + w.px[2] / 2, w.px[1] + w.px[3] / 2);
+            let target_mon = if let Some(m_num) = args["monitor"]
+                .as_u64()
+                .map(|n| n as usize)
+                .or_else(|| args["monitor"].as_str().and_then(|s| s.trim_start_matches("screen:").parse::<usize>().ok()))
+            {
+                let ms = monitors_sorted();
+                if m_num >= 1 && m_num <= ms.len() {
+                    ms[m_num - 1]
+                } else {
+                    return json!({ "ok": false, "error": format!("Monitor {m_num} not found (have {}).", ms.len()) });
+                }
+            } else {
+                cur_mon
+            };
+            let crossed = cur_mon.px.left != target_mon.px.left || cur_mon.px.top != target_mon.px.top;
+            let pos = args["position"]
+                .as_str()
+                .or_else(|| args["direction"].as_str())
+                .unwrap_or(if action == "center" { "center" } else if action == "move_to_monitor" { "max" } else { "left" });
+            let work = target_mon.work_arr();
+            let rect = if action == "resize" && args["width"].is_number() && args["height"].is_number() {
+                let rw = args["width"].as_i64().unwrap_or(work[2] as i64).clamp(240, work[2] as i64) as i32;
+                let rh = args["height"].as_i64().unwrap_or(work[3] as i64).clamp(180, work[3] as i64) as i32;
+                let rx = args["x"].as_i64().map(|v| v as i32).unwrap_or(work[0] + (work[2] - rw) / 2);
+                let ry = args["y"].as_i64().map(|v| v as i32).unwrap_or(work[1] + (work[3] - rh) / 2);
+                [rx, ry, rw, rh]
+            } else {
+                let Some(r) = crate::logic::compute_snap_px(work, pos) else {
+                    return json!({ "ok": false, "error": format!("Unknown snap position: {pos}") });
+                };
+                r
+            };
+            apply_rect_dwm(h, rect, crossed);
+            force_front(h);
+            json!({
+                "ok": true,
+                "done": format!("Positioned {} ({pos}).", w.app),
+                "boundsPx": rect,
+                "crossedMonitor": crossed,
+            })
+        }
+        other => json!({ "ok": false, "error": format!("Unsupported Windows wm action: {other}") }),
+    }
 }

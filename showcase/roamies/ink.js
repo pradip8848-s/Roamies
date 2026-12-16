@@ -192,8 +192,7 @@
       for (const c of [V, Lc]) c.restore();
       const sx = C[0] * DPR, sy = C[1] * DPR, sw = C[2] * DPR, sh = C[3] * DPR;
       V.save(); V.setTransform(1, 0, 0, 1, 0, 0);
-      if (hasFilter) { V.globalAlpha = 0.75; V.filter = `blur(${4 * DPR}px)`; V.drawImage(litC, sx, sy, sw, sh, sx, sy, sw, sh); V.filter = 'none'; V.globalAlpha = 1; }
-      else { V.shadowColor = rgba(ACC, 0.75); V.shadowBlur = 8 * DPR; }
+      if (hasFilter) { V.globalAlpha = 0.72; V.filter = `blur(${3 * DPR}px)`; V.drawImage(litC, sx, sy, sw, sh, sx, sy, sw, sh); V.filter = 'none'; V.globalAlpha = 1; }
       V.drawImage(litC, sx, sy, sw, sh, sx, sy, sw, sh);
       V.restore();
     });
@@ -252,13 +251,15 @@
     base.save(); base.lineJoin = 'round'; base.lineWidth = 2.5; base.strokeStyle = EDGE; base.stroke(body); base.beginPath(); base.arc(pts[k][0], pts[k][1], ol.hw[k] + 1.2, 0, Math.PI * 2); base.fillStyle = EDGE; base.fill(); base.restore();
     lit.save(); lit.fillStyle = c; lit.fill(body); lit.beginPath(); lit.arc(pts[k][0], pts[k][1], ol.hw[k], 0, Math.PI * 2); lit.arc(pts[0][0], pts[0][1], ol.hw[0], 0, Math.PI * 2); lit.fill(); lit.restore();
   }
-  // Our chrome for cards and chips: stepped corners, dark glass, an accent edge, a glint along the top.
+  // Our chrome for cards and chips: crisp dark glass, zero-shadowBlur layered accent edge, and a glint along the top.
   function chrome(c, x, y, w, h, o = {}) {
     const path = steppedPath(x, y, w, h, o.corner ?? 2 * P), edge = o.edge || ACC;
     c.save();
-    c.fillStyle = o.fill || GLASS; c.shadowColor = 'rgba(0,0,0,0.35)'; c.shadowBlur = 14; c.shadowOffsetY = 4; c.fill(path);
-    c.shadowColor = rgba(edge, 0.7); c.shadowBlur = 8; c.shadowOffsetY = 0; c.strokeStyle = edge; c.lineWidth = 1.5; c.globalAlpha *= 0.9; c.stroke(path);
-    c.globalAlpha *= 0.6; c.shadowBlur = 0; c.strokeStyle = '#ffffff'; c.lineWidth = 1; c.beginPath(); c.moveTo(x + 3 * P, y + 1.5); c.lineTo(x + Math.min(w * 0.45, 90), y + 1.5); c.stroke();
+    c.save(); c.translate(0, 3); c.fillStyle = 'rgba(0,0,0,0.34)'; c.fill(path); c.restore();
+    c.fillStyle = o.fill || GLASS; c.fill(path);
+    c.strokeStyle = rgba(edge, 0.24); c.lineWidth = 4.5; c.stroke(path);
+    c.strokeStyle = edge; c.lineWidth = 1.5; c.globalAlpha *= 0.92; c.stroke(path);
+    c.globalAlpha *= 0.6; c.strokeStyle = '#ffffff'; c.lineWidth = 1; c.beginPath(); c.moveTo(x + 3 * P, y + 1.5); c.lineTo(x + Math.min(w * 0.45, 90), y + 1.5); c.stroke();
     c.restore();
   }
   // Words typing themselves in; the last couple land white.
@@ -981,27 +982,47 @@
       // 12 above the picture, 12 between it and the caption, as at its sides.
       const capY = 12 + ah + 12 + (long ? 12 : 15), credY = capRows.length ? capY + (capRows.length - 1) * capLh + 16 : 12 + ah + 12 + 10;
       const h = 26 + 12 + ah + 12 + capRows.length * capLh + credRows.length * 14 + 12;
+      const classic = !!R.classicDither;
       let ready = false;
       if (img) {
-        const cv = document.createElement('canvas'); cv.width = gw; cv.height = gh;
-        const c2 = cv.getContext('2d', { willReadFrequently: true });
-        c2.drawImage(img, 0, 0, gw, gh); // the frame has the picture's proportions: all of it, none cut off
-        const d = c2.getImageData(0, 0, gw, gh).data;
-        // Into the Sidekick's five LED levels with an ordered dither.
-        for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) { const i = (gy * gw + gx) * 4, lum = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255, v = clamp(lum + (B4[(gy % 4) * 4 + (gx % 4)] / 16 - 0.5) * 0.22, 0, 0.999); cells.push([gx, gy, Math.floor(v * 5)]); }
+        if (classic) {
+          const cv = document.createElement('canvas'); cv.width = gw; cv.height = gh;
+          const c2 = cv.getContext('2d', { willReadFrequently: true });
+          c2.drawImage(img, 0, 0, gw, gh);
+          const d = c2.getImageData(0, 0, gw, gh).data;
+          for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) { const i = (gy * gw + gx) * 4, lum = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255, v = clamp(lum + (B4[(gy % 4) * 4 + (gx % 4)] / 16 - 0.5) * 0.22, 0, 0.999); cells.push([gx, gy, Math.floor(v * 5)]); }
+        }
         ready = true;
       }
       const c = await card(m, w, h, function (b, l, t, x, y, age) {
-        const u = clamp(age / 1, 0, 1);
-        if (ready) for (const [gx, gy, v] of cells) { if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + ix + gx * 3, y + 12 + gy * 3, 3, 3); }
-        else { b.fillStyle = 'rgba(14,92,96,0.25)'; b.fillRect(x + ix, y + 12, pw, ph); typed(b, 'no picture found', x + w / 2, y + 12 + ph / 2, SMALL, DIM, 1, { anchor: 'middle' }); }
+        const u = clamp(age / 0.55, 0, 1);
+        if (ready && !classic) {
+          b.save();
+          b.globalAlpha = u;
+          b.imageSmoothingEnabled = true;
+          b.imageSmoothingQuality = 'high';
+          b.drawImage(img, x + ix, y + 12, pw, ph);
+          b.strokeStyle = rgba(ACC, 0.65); b.lineWidth = 1.25;
+          b.strokeRect(x + ix + 0.5, y + 12.5, pw - 1, ph - 1);
+          const tk = 10;
+          b.strokeStyle = HOT; b.lineWidth = 2;
+          b.beginPath();
+          b.moveTo(x + ix, y + 12 + tk); b.lineTo(x + ix, y + 12); b.lineTo(x + ix + tk, y + 12);
+          b.moveTo(x + ix + pw - tk, y + 12); b.lineTo(x + ix + pw, y + 12); b.lineTo(x + ix + pw, y + 12 + tk);
+          b.moveTo(x + ix, y + 12 + ph - tk); b.lineTo(x + ix, y + 12 + ph); b.lineTo(x + ix + tk, y + 12 + ph);
+          b.moveTo(x + ix + pw - tk, y + 12 + ph); b.lineTo(x + ix + pw, y + 12 + ph); b.lineTo(x + ix + pw, y + 12 + ph - tk);
+          b.stroke();
+          b.restore();
+        } else if (ready) {
+          for (const [gx, gy, v] of cells) { if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + ix + gx * 3, y + 12 + gy * 3, 3, 3); }
+        } else { b.fillStyle = 'rgba(14,92,96,0.25)'; b.fillRect(x + ix, y + 12, pw, ph); typed(b, 'no picture found', x + w / 2, y + 12 + ph / 2, SMALL, DIM, 1, { anchor: 'middle' }); }
         capRows.forEach((r, i) => typed(b, r, x + w / 2, y + capY + i * capLh, CAPF, TEXT, (age - 0.6 - i * 0.15) / 0.5, { anchor: 'middle' }));
         credRows.forEach((r, i) => typed(b, r, x + w / 2, y + credY + i * 14, `400 10px ${MONO}`, DIM, (age - 0.8) / 0.4, { anchor: 'middle' }));
         named.forEach((q, i) => {
           if (q.p <= 0) return;
           pen(b, l, this, placed(this, `n${i}`, q.line, x, y), q.p, this.color, { key: `n${i}`, w: 2.2 });
           q.rows.forEach((r, k) => typed(b, r, x + (q.side ? ix + pw + 10 : ix - 10), y + 12 + q.top + 10 + k * 13, SMALL, TEXT, (t - q.born) / 0.25, { anchor: q.side ? 'start' : 'end' }));
-          if (q.p >= 1) { const px = Math.round(x + q.to[0]), py = Math.round(y + q.to[1]); b.fillStyle = INKDARK; b.fillRect(px - 4, py - 4, 8, 8); l.fillStyle = HOT; l.fillRect(px - 2, py - 2, 4, 4); }
+          if (q.p >= 1) { const px = Math.round(x + q.to[0]), py = Math.round(y + q.to[1]); b.fillStyle = INKDARK; b.beginPath(); b.arc(px, py, 4, 0, Math.PI * 2); b.fill(); l.fillStyle = HOT; l.beginPath(); l.arc(px, py, 2.2, 0, Math.PI * 2); l.fill(); }
         });
       }, { title: 'photo' });
       sfx('scan');
@@ -1087,13 +1108,26 @@
     molecule: (m) => drawMolecule(m),
     async model(m) {
       const w = 320, h = 26 + 236, view3d = R.ink3d?.create(m.parts, w - 24, 210);
-      await card(m, w, h, function (b, l, t, x, y, age) {
+      const c = await card(m, w, h, function (b, l, t, x, y, age) {
         if (!view3d) { typed(b, '3D isn’t available here', x + w / 2, y + 100, SMALL, DIM, 1, { anchor: 'middle' }); return; }
-        const u = clamp(age / 0.8, 0, 1), f = view3d.frame(reduced() ? 0 : t);
-        for (let i = 0; i < f.lv.length; i++) { const v = f.lv[i]; if (!v) continue; const gx = i % f.gw, gy = (i / f.gw) | 0; if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + 12 + gx * 3, y + 6 + gy * 3, 3, 3); }
+        const u = clamp(age / 0.65, 0, 1), f = view3d.frame(reduced() ? 0 : t);
+        if (f.smooth && f.canvas) {
+          b.save();
+          b.globalAlpha = u;
+          b.imageSmoothingEnabled = true;
+          b.imageSmoothingQuality = 'high';
+          b.drawImage(f.canvas, x + 12, y + 6, w - 24, 210);
+          b.restore();
+        } else if (f.lv) {
+          for (let i = 0; i < f.lv.length; i++) { const v = f.lv[i]; if (!v) continue; const gx = i % f.gw, gy = (i / f.gw) | 0; if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + 12 + gx * 3, y + 6 + gy * 3, 3, 3); }
+        }
         // Labels follow their parts as it turns; one that would land on another this frame waits its turn.
-        if (u >= 1) { const took = []; for (const lab of f.labels) { const lx = x + 12 + lab.x, ly = y + 6 + lab.y, r = [lx - 2, ly - 14, textW(lab.text, `600 10px ${MONO}`) + 10, 16]; if (took.some((q) => overlap(q, r) > 0)) continue; took.push(r); b.fillStyle = ACC; b.fillRect(lx - 1.5, ly - 1.5, 3, 3); typed(b, lab.text, lx + 6, ly - 4, `600 10px ${MONO}`, TEXT, 1, { rim: 3 }); } }
+        if (u >= 1) { const took = []; for (const lab of f.labels) { const lx = x + 12 + lab.x, ly = y + 6 + lab.y, r = [lx - 2, ly - 14, textW(lab.text, `600 10px ${MONO}`) + 10, 16]; if (took.some((q) => overlap(q, r) > 0)) continue; took.push(r); b.fillStyle = ACC; b.beginPath(); b.arc(lx, ly, 2.2, 0, Math.PI * 2); b.fill(); typed(b, lab.text, lx + 6, ly - 4, `600 10px ${MONO}`, TEXT, 1, { rim: 3 }); } }
       }, { title: m.title || m.label || 'model', live: () => !!view3d && !reduced() });
+      if (c && view3d?.dispose) {
+        const origDrop = c.drop;
+        c.drop = () => { try { view3d.dispose(); } catch {} return origDrop?.(); };
+      }
       sfx('scan');
     },
     table: (m) => drawTable(m),
@@ -1697,7 +1731,17 @@
   // The sidecar sends the view (west, south, east, north) and which countries to colour in, by their place in
   // world.js. Longitudes are squeezed by the view's latitude so shapes look right; no streets, no terrain.
   async function drawMap(m) {
-    const world = R.world, [vw, vs, ve, vn] = m.view, lon0 = (vw + ve) / 2, lat0 = (vs + vn) / 2, kx = Math.max(0.3, Math.cos((lat0 * Math.PI) / 180));
+    if (!R.world && typeof document !== 'undefined') {
+      await new Promise((res) => {
+        const s = document.createElement('script');
+        s.src = 'roamies/world.js';
+        s.onload = s.onerror = () => res();
+        document.head.appendChild(s);
+      });
+    }
+    const world = R.world;
+    if (!world) return;
+    const [vw, vs, ve, vn] = m.view, lon0 = (vw + ve) / 2, lat0 = (vs + vn) / 2, kx = Math.max(0.3, Math.cos((lat0 * Math.PI) / 180));
     const PW = Math.max(0.5, (ve - vw) * kx), PH = Math.max(0.5, vn - vs), X0 = 12, Y0 = 10, NAMEF = `600 11px ${MONO}`;
     // 420 wide for most places, wider for a wide one (the world, Russia); a tall one (Chile, Norway) is narrower
     // instead of very tall.

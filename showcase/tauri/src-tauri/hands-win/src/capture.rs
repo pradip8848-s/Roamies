@@ -111,25 +111,34 @@ pub fn pixels_of(win: Option<&Win>) -> Option<(Shot, Rect)> {
 }
 
 /// Saves the picture shrunk to at most `max` px on its long side (never enlarged): JPEG, or PNG for a .png file.
+/// Zero-copy over `s.rgba` (saves 33-100 MB transient RAM spikes on 4K/multi-monitor captures).
 /// Returns its final size.
 pub fn save(s: &Shot, file: &str, max: Option<u32>, quality: u8) -> Result<[u32; 2], String> {
-    let img = RgbaImage::from_raw(s.w as u32, s.h as u32, s.rgba.clone()).ok_or("bad picture")?;
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(s.w as u32, s.h as u32, &s.rgba[..]).ok_or("bad picture")?;
     let long = s.w.max(s.h) as u32;
-    let img = match max {
+    let resized: Option<RgbaImage> = match max {
         Some(m) if long > m && m > 0 => {
             let k = m as f64 / long as f64;
             let (nw, nh) = (((s.w as f64 * k).round() as u32).max(1), ((s.h as f64 * k).round() as u32).max(1));
-            image::imageops::resize(&img, nw, nh, FilterType::Triangle)
+            Some(image::imageops::resize(&view, nw, nh, FilterType::Triangle))
         }
-        _ => img,
+        _ => None,
     };
-    let size = [img.width(), img.height()];
+    let (w, h, rgba): (u32, u32, &[u8]) = match &resized {
+        Some(img) => (img.width(), img.height(), img.as_raw().as_slice()),
+        None => (s.w as u32, s.h as u32, s.rgba.as_slice()),
+    };
+    let size = [w, h];
     if file.to_lowercase().ends_with(".png") {
-        img.save_with_format(file, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        image::save_buffer_with_format(file, rgba, w, h, image::ColorType::Rgba8, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     } else {
-        let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        let rgb_img = image::RgbImage::from_raw(w, h, rgb).ok_or("bad rgb")?;
         let f = std::fs::File::create(file).map_err(|e| e.to_string())?;
-        JpegEncoder::new_with_quality(std::io::BufWriter::new(f), quality).encode_image(&rgb).map_err(|e| e.to_string())?;
+        JpegEncoder::new_with_quality(std::io::BufWriter::new(f), quality).encode_image(&rgb_img).map_err(|e| e.to_string())?;
     }
     Ok(size)
 }

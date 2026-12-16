@@ -11,7 +11,7 @@ use std::f32::consts::PI;
 const BLOCK: usize = 128; // 8 ms hop @ 16 kHz
 const FFT_N: usize = 256; // 50% overlap-save
 const BINS: usize = FFT_N / 2 + 1;
-const PARTITIONS: usize = 8; // 8 * 8 ms = 64 ms linear echo tail
+const PARTITIONS: usize = 16; // 16 * 8 ms = 128 ms linear echo tail for room acoustics
 
 #[derive(Clone, Copy, Default)]
 struct C32 {

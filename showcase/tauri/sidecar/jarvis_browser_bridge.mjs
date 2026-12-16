@@ -18,7 +18,7 @@ export function loadOrCreateBridgeToken(dataDir) {
     const existing = fs.readFileSync(tokenPath, 'utf8').trim();
     if (/^[a-f0-9]{32,128}$/i.test(existing)) return existing;
   } catch {}
-  const token = crypto.randomBytes(24).toString('hex');
+  const token = crypto.randomBytes(32).toString('hex');
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
@@ -171,7 +171,7 @@ export function createEdgeBrowserBridge({
   onPrompt = () => {},
   onLog = () => {},
 } = {}) {
-  const token = explicitToken || (dataDir ? loadOrCreateBridgeToken(dataDir) : crypto.randomBytes(24).toString('hex'));
+  const token = explicitToken || (dataDir ? loadOrCreateBridgeToken(dataDir) : crypto.randomBytes(32).toString('hex'));
 
   let server = null;
   let actualPort = port;

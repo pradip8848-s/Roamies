@@ -44,7 +44,7 @@
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
   // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if (cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game); }, 120);
+  if (!LINUX) setInterval(() => { if ((monActive || hot) && cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game); }, 120);
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__roamieGame = (on) => { if (!window.Roamie) return; Roamie.game = !!on; if (on) setHot(false); };
@@ -293,6 +293,7 @@
   let externalSpeaking = false;
   let lastVoiceSeq = 0;
   let monActive = window.ROAMIE_MON_ACTIVE !== false;
+  Roamie.monActive = monActive;
 
   // ---------- agent events -> body language ----------
   let speech = null, thought = null, nextMood = null, listen = null, heard = null, responding = false;
@@ -563,7 +564,8 @@
         research = waveTurn = false;
         endTalk();
         if (monActive) {
-          if (e.listen) captionBar.setState('Will listen next…', 'listening');
+          if (externalSpeaking) captionBar.setState('Speaking… (say "Jarvis" to interrupt)', 'speaking');
+          else if (e.listen) captionBar.setState('Will listen next…', 'listening');
           else captionBar.done('Done — Ready ("Hey JARVIS")');
         }
         // A request that did something can be rated: Good or Wrong under the reply (the sidecar learns from it).
@@ -725,6 +727,7 @@
   // Stationary 1-Overlay-Per-Monitor handoff: instantly activate/sleep this monitor's avatar with zero window moves!
   window.__roamieMonActive = (on, x, y, show) => {
     monActive = !!on;
+    Roamie.monActive = monActive;
     Roamie.jarvisHolo?.clearTrail?.();
     const a = getAgent();
     if (!monActive) {
@@ -819,24 +822,36 @@
       Roamie.agentHome?.event(m.e, { from: a.visible ? [a.pos.x, a.pos.y] : cursor });
       return;
     }
+    if (m.kind === 'command_palette') {
+      if (monActive) toggleCommandPalette(m.action);
+      return;
+    }
     if (m.kind === 'hands') {
       // on/off: it is acting in another app. In between: where each step lands (global screen points) and when a
       // step takes the real cursor; the Sidekick hops there in its cursor form instead of chasing the cursor.
       const hand = getAgent().hand;
       if (m.step) {
-        let px, py;
+        let px, py, rw = 28, rh = 28;
         const mon = window.ROAMIE_MON;
         if (mon && Array.isArray(m.step.boundsPx) && m.step.boundsPx.length === 4) {
           const [bx, by, bw, bh] = m.step.boundsPx, sc = mon.scale || window.devicePixelRatio || 1;
           px = (bx + bw / 2 - mon.leftPx) / sc;
           py = (by + bh / 2 - mon.topPx) / sc;
+          rw = Math.max(18, bw / sc);
+          rh = Math.max(18, bh / sc);
         } else {
           const [x, y, w, h] = m.step.bounds, o = Roamie.origin ?? { x: 0, y: 0 };
           px = x + w / 2 - o.x;
           py = y + h / 2 - o.y;
+          rw = Math.max(18, w);
+          rh = Math.max(18, h);
         }
         // A spot on another display isn't this overlay's to show.
-        if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) { hand?.begin(); hand?.at(px, py, { tap: !m.step.hover }); }
+        if (px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight) {
+          hand?.begin();
+          hand?.at(px, py, { tap: !m.step.hover });
+          Roamie.jarvisHolo?.setReticle?.(px, py, rw, rh, m.step.label || m.step.do || '', m.step.hover ? 'hover' : 'lock');
+        }
       } else if (m.borrow) hand?.begin();
       else { handsBusy = !!m.on; if (handsBusy) setHot(false); else hand?.end(); }
       return;
@@ -906,19 +921,109 @@
     else if (m.kind === 'front_window') Roamie.sidebar?.front(m);
   };
 
+  // ---------- Build #9 Track F: Zero-RAM Command Palette (inside active overlay, 0 extra WebView2 processes) ----------
+  let paletteOpen = false;
+  const PALETTE_ACTIONS = [
+    { label: 'KOI Study Workspace', hint: 'Moodle + Word split', cmd: 'start koi study workspace' },
+    { label: 'Coding Workspace', hint: 'VS Code + Terminal split', cmd: 'start coding workspace' },
+    { label: 'Sydney Cleaning Ops Workspace', hint: 'Calendar + Excel split', cmd: 'start cleaning ops workspace' },
+    { label: 'Morning Briefing ($0 Local)', hint: 'Time, PC, deadlines, bills', cmd: 'morning briefing' },
+    { label: 'Snap Window Left', hint: 'Mixed-DPI DWM exact', cmd: 'snap left' },
+    { label: 'Snap Window Right', hint: 'Mixed-DPI DWM exact', cmd: 'snap right' },
+    { label: 'Move Window to Monitor 1', hint: 'Left display', cmd: 'move window to monitor 1' },
+    { label: 'Move Window to Monitor 2', hint: 'Center 4K display', cmd: 'move window to monitor 2' },
+    { label: 'Move Window to Monitor 3', hint: 'Right display', cmd: 'move window to monitor 3' },
+    { label: 'Open Workplace HUD', hint: 'Full-screen Stark HUD', cmd: 'open workplace hud' },
+    { label: 'Open Control Center', hint: 'Simple / Pro settings', cmd: 'open control center' },
+    { label: 'Barge-In: Wake Word Only', hint: 'No false noise interrupts', cmd: 'set barge in to wake only' },
+    { label: 'Enable Low-RAM Mode', hint: 'Unload Parakeet, keep OWW wake', cmd: 'enable low ram mode' },
+    { label: 'Clear Screen Drawings', hint: 'Wipe ink annotations', cmd: 'clear drawings' },
+    { label: 'Fresh Chat Session', hint: 'Reset conversation context', cmd: 'new chat' },
+  ];
+  let paletteEl = null, paletteInput = null, paletteList = null, paletteIdx = 0, paletteMatches = PALETTE_ACTIONS;
+  function ensurePalette() {
+    if (paletteEl) return paletteEl;
+    const style = document.createElement('style');
+    style.textContent = '#jarvis-palette{position:fixed;left:50%;top:18%;transform:translateX(-50%);width:min(540px,90vw);background:rgba(7,17,24,0.96);border:1px solid rgba(0,229,255,0.45);border-radius:10px;padding:10px;z-index:99999;font-family:"Martian Mono",ui-monospace,monospace;color:#dcfff6;box-shadow:0 16px 40px rgba(0,0,0,0.65);display:none}#jarvis-palette.open{display:block}#jarvis-palette input{width:100%;box-sizing:border-box;background:rgba(0,229,255,0.08);border:1px solid rgba(0,229,255,0.3);border-radius:6px;padding:9px 11px;color:#e6fffa;font:600 12px "Martian Mono",ui-monospace,monospace;outline:none}#jarvis-palette ul{list-style:none;margin:8px 0 0;padding:0;max-height:290px;overflow-y:auto}#jarvis-palette li{display:flex;justify-content:space-between;align-items:center;padding:7px 9px;border-radius:6px;cursor:pointer;font-size:11px}#jarvis-palette li.sel,#jarvis-palette li:hover{background:rgba(0,229,255,0.18);color:#fff}#jarvis-palette li small{color:#8ab8b0;font-size:10px}';
+    document.head.appendChild(style);
+    paletteEl = document.createElement('div');
+    paletteEl.id = 'jarvis-palette';
+    paletteEl.innerHTML = '<input type="text" placeholder="JARVIS Command Palette — type a command or prompt (Enter)…"><ul></ul>';
+    paletteInput = paletteEl.querySelector('input');
+    paletteList = paletteEl.querySelector('ul');
+    const renderItems = () => {
+      const q = paletteInput.value.trim().toLowerCase();
+      paletteMatches = q ? PALETTE_ACTIONS.filter((a) => a.label.toLowerCase().includes(q) || a.hint.toLowerCase().includes(q) || a.cmd.includes(q)) : PALETTE_ACTIONS;
+      paletteIdx = Math.min(paletteIdx, Math.max(0, paletteMatches.length - 1));
+      paletteList.innerHTML = '';
+      for (let i = 0; i < paletteMatches.length; i++) {
+        const it = paletteMatches[i];
+        const li = document.createElement('li');
+        if (i === paletteIdx) li.className = 'sel';
+        li.innerHTML = `<span>${it.label}</span><small>${it.hint}</small>`;
+        li.addEventListener('mousedown', (ev) => { ev.preventDefault(); runPaletteCmd(it.cmd); });
+        paletteList.appendChild(li);
+      }
+      if (!paletteMatches.length && q) {
+        const li = document.createElement('li');
+        li.className = 'sel';
+        li.innerHTML = `<span>Ask JARVIS: “${paletteInput.value.trim().replace(/</g, '&lt;')}”</span><small>Enter</small>`;
+        li.addEventListener('mousedown', (ev) => { ev.preventDefault(); runPaletteCmd(paletteInput.value.trim()); });
+        paletteList.appendChild(li);
+      }
+    };
+    const runPaletteCmd = (cmd) => {
+      toggleCommandPalette('close');
+      if (cmd) send({ type: 'ask', text: cmd });
+    };
+    paletteInput.addEventListener('input', () => { paletteIdx = 0; renderItems(); });
+    paletteInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); toggleCommandPalette('close'); return; }
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); paletteIdx = Math.min(Math.max(0, paletteMatches.length - 1), paletteIdx + 1); renderItems(); return; }
+      if (ev.key === 'ArrowUp') { ev.preventDefault(); paletteIdx = Math.max(0, paletteIdx - 1); renderItems(); return; }
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        const pick = paletteMatches[paletteIdx];
+        runPaletteCmd(pick ? pick.cmd : paletteInput.value.trim());
+      }
+    });
+    paletteEl._render = renderItems;
+    document.body.appendChild(paletteEl);
+    return paletteEl;
+  }
+  function toggleCommandPalette(action = 'toggle') {
+    const el = ensurePalette();
+    const want = action === 'open' ? true : action === 'close' ? false : !paletteOpen;
+    paletteOpen = want;
+    el.classList.toggle('open', want);
+    if (want) {
+      setHot(true);
+      typing(true);
+      paletteInput.value = '';
+      paletteIdx = 0;
+      el._render();
+      setTimeout(() => paletteInput?.focus(), 35);
+    } else {
+      paletteInput?.blur();
+      typing(false);
+      setHot(false);
+    }
+  }
+  window.addEventListener?.('keydown', (e) => {
+    if (monActive && e.altKey && e.code === 'Space' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      toggleCommandPalette('toggle');
+    }
+  });
+
   // ---------- Esc ----------
-  // While it's on screen, Esc stops an answer (and the voice), or sends it away when it's idle. The shell holds a
-  // global Esc only meanwhile (other apps don't get Esc while it does), so this overlay says when it's up.
-  // A drawing counts while it plays and while its marks are still on the screen (frames, loops: Esc is their only
-  // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
-  // reminders card does while it shows (it goes by itself in a few seconds).
-  // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
   const up = () => !!(
-    (monActive && (getAgent()?.visible || responding || externalSpeaking || Roamie.notch?.active || ask || Roamie.panel?.isOpen || hearing || waveTurn))
+    (monActive && (paletteOpen || getAgent()?.visible || responding || externalSpeaking || Roamie.notch?.active || ask || Roamie.panel?.isOpen || hearing || waveTurn))
     || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || Roamie.voiceOut?.playing()
   );
   function onEsc() {
     dropAutoListen();
+    if (paletteOpen) { toggleCommandPalette('close'); return; }
     const a = getAgent();
     if (!monActive) {
       externalSpeaking = false;
@@ -947,6 +1052,7 @@
   let escUp = null;
   let visUp = null;
   setInterval(() => {
+    if (!monActive && !escUp) return;
     const on = up();
     if (on !== escUp) { escUp = on; invoke('esc_watch', { on }).catch(() => { escUp = null; }); }
     if (monActive) {

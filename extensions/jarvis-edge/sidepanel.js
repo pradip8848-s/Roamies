@@ -39,9 +39,11 @@
       ? `${s.currentHost}${s.currentAccess?.reason ? ` • ${s.currentAccess.reason}` : ''}`
       : (s.activeTab?.url || '—');
 
+    const effectiveRule = s.currentAccess?.mode === 'blocked' ? 'block' : (s.currentRule || 'full');
+    const hardBlocked = s.currentAccess?.mode === 'blocked' && s.currentRule !== 'block';
     document.querySelectorAll('#shield-row .seg').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.rule === (s.currentRule || 'full'));
-      btn.disabled = !s.currentHost;
+      btn.classList.toggle('active', btn.dataset.rule === effectiveRule);
+      btn.disabled = !s.currentHost || hardBlocked;
     });
 
     const replyBox = $('jarvis-reply');

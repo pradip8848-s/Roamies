@@ -483,15 +483,33 @@
         el('span', { className: 'd', 'aria-hidden': 'true', textContent: name.slice(0, 2) }),
         el('span', { className: 'sr-only', textContent: said }));
     };
+    const insp = state.tokenInspector || null;
+    const capVal = Number(state.dailyTokenCap || 0);
+    const capPct = insp?.cap?.percent ?? insp?.cap?.pct ?? 0;
+    const capNote = insp?.cap?.exceeded
+      ? ` · DAILY CAP HIT (${tokens(insp.cap.used)}/${tokens(insp.cap.cap)})`
+      : capVal > 0 ? ` · Cap ${tokens(capVal)}/day (${capPct}%)` : '';
+    const provList = Array.isArray(insp?.byProvider)
+      ? insp.byProvider
+      : insp?.byProvider && typeof insp.byProvider === 'object'
+        ? Object.entries(insp.byProvider).map(([provider, stats]) => ({ provider, tokens: Number(stats?.tokens || 0) }))
+        : [];
+    provList.sort((a, b) => (b.tokens || 0) - (a.tokens || 0));
+    const provLine = provList.length
+      ? provList.slice(0, 4).map((p) => `${p.provider}: ${tokens(p.tokens)}`).join(' · ')
+      : '';
     return el('div', { className: 'group usage-group' },
       el('div', { className: 'usage-row' },
-        el('div', { className: 'ghead' }, el('h2', { textContent: 'Tokens' }), el('p', { textContent: totals })),
+        el('div', { className: 'ghead' }, el('h2', { textContent: 'Token Inspector' }), el('p', { textContent: `${totals}${capNote}` })),
         days.some((d) => d.tokens) ? el('ul', { className: 'usage-week', 'aria-label': 'Tokens used each day, last 7 days' }, days.map(day)) : null),
       el('div', { className: 'usage-cards' },
         card('Input', tokens(u.input)),
         card('Output', tokens(u.out)),
         card('Cache hits', tokens(u.cacheRead)),
-        card('Requests', String(u.requests))));
+        card('Requests', String(u.requests))),
+      provLine ? el('p', { className: 'sub', textContent: `By provider today: ${provLine}` }) : null,
+      el('p', { className: 'sub', textContent: 'Hard daily token cap (blocks paid bursts when hit; free/local stays available)' }),
+      picks('Daily token cap', [['0', 'Off'], ['50000', '50K'], ['150000', '150K'], ['500000', '500K']], String(capVal), (x) => act(`daily_cap:${x}`), 'daily_cap'));
   }
   function recentList() {
     const { box, nav } = paged('recent', state.recent, (r) => el('li', { className: `item ${r.kind}` },
@@ -1070,12 +1088,14 @@
                 link(ui.key === sttKeyId ? 'Cancel' : sttSel.hasKey ? 'Change key' : 'Add key', () => toggleKey(sttKeyId), { k: `addkey:${sttKeyId}` }),
                 sttSel.hasKey ? link('Remove', () => act(`stt_key_clear:${sttSel.id}`), { k: `sttclear:${sttSel.id}`, danger: true }) : null)) : null,
             sttSel.id !== 'local' ? keyForm(sttKeyId, sttSel.name, (key) => send({ type: 'panel_sttkey', provider: sttSel.id, key })) : null,
-            !v.mac ? toggle('Low-RAM Cloud Voice (saves ~900 MB)', 'Unloads the local speech model when Cloud STT is active (uses Talk keys & Auto-listen; disables wake word).', !!v.lowRamVoice, () => act('low_ram_voice'), 'low_ram_voice') : null),
+            !v.mac ? toggle('Low-RAM Cloud Voice (saves ~900 MB)', 'Unloads Parakeet (~900 MB) while keeping Instant ONNX Wake Word (~25 MB) + Cloud STT active.', !!v.lowRamVoice, () => act('low_ram_voice'), 'low_ram_voice') : null),
         ]
       : group(null, 'When the mic opens without a key.', null,
         toggle('Auto-listen', needs(v.listenEvery ? 'Mic opens after every spoken reply.' : 'Mic opens when I ask you something.'), v.autoListen, () => act('autolisten'), 'autolisten'),
         toggle('Live conversation', needs(v.wake ? 'Say the wake word or “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.' : 'Say “let’s talk”, then just keep talking. Bye, Esc or a pause ends it.'), v.liveVoice, () => act('livevoice'), 'livevoice'),
         !v.mac ? toggle('Speaker Barge-In (AEC)', 'Interrupt JARVIS mid-sentence even over speakers using WASAPI loopback acoustic echo cancellation.', state.jarvisV3?.voiceBargeIn !== false, () => act('voice_barge_in'), 'voice_barge_in') : null,
+        !v.mac ? el('p', { className: 'sub', textContent: 'Interrupt mode while JARVIS is speaking (Wake Word Only ignores room noise & TV)' }) : null,
+        !v.mac ? picks('Barge-in interrupt mode', [['wake', 'Wake Word Only'], ['voice', 'Any Voice'], ['off', 'Off']], String(state.bargeInMode || 'wake'), (x) => act(`barge_in_mode:${x}`), 'barge_in_mode') : null,
         v.autoListen && v.listenChoices ? el('div', { className: 'reveal', 'data-anim': 'listen-more' },
           toggle('After every reply', needs('Not just questions, so you can keep talking.'), v.listenEvery, () => act('listenevery'), 'listenevery'),
           el('p', { className: 'sub', textContent: 'Mic waits for you' }),
@@ -1382,6 +1402,28 @@
   }
   document.querySelector('.side').addEventListener('animationend', (e) => e.target.classList.remove('ping'));
   for (const t of TABS) navi(t).addEventListener('click', () => show(t));
+
+  // Build #9 Track F: Simple (4 essential tabs) vs Pro (all 11 tabs) Control Center toggle
+  const SIMPLE_TABS = new Set(['home', 'listening', 'model', 'shortcuts']);
+  let proMode = (() => { try { return localStorage.getItem('jarvisPanelMode') === 'pro'; } catch { return false; } })();
+  function applyPanelMode() {
+    const b = $('head-mode');
+    if (b) {
+      b.textContent = proMode ? 'Pro' : 'Simple';
+      b.setAttribute('aria-pressed', String(proMode));
+    }
+    for (const t of TABS) {
+      const li = navi(t)?.closest('li');
+      if (li) li.hidden = !proMode && !SIMPLE_TABS.has(t);
+    }
+    if (!proMode && !SIMPLE_TABS.has(tab)) show('home');
+  }
+  $('head-mode')?.addEventListener('click', () => {
+    proMode = !proMode;
+    try { localStorage.setItem('jarvisPanelMode', proMode ? 'pro' : 'simple'); } catch {}
+    applyPanelMode();
+  });
+  applyPanelMode();
   // Up and down walk the sidebar (Home and End jump to its ends); Tab goes on into the page.
   document.querySelector('.side').addEventListener('keydown', (e) => {
     const i = TABS.indexOf(e.target.dataset?.page);

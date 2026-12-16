@@ -102,6 +102,55 @@ pub fn mon_from_px(mons: &[MonSpec], x: i32, y: i32) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Compute target physical-pixel rect `[x, y, w, h]` inside a monitor's work area (`rcWork`)
+/// for standard Windows 11 snap layouts across mixed-DPI monitors.
+pub fn compute_snap_px(work: [i32; 4], pos: &str) -> Option<[i32; 4]> {
+    let [wx, wy, ww, wh] = work;
+    if ww <= 0 || wh <= 0 {
+        return None;
+    }
+    let hw = ww / 2;
+    let hh = wh / 2;
+    let tw = ww / 3;
+    match pos.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+        "left" | "left_half" => Some([wx, wy, hw, wh]),
+        "right" | "right_half" => Some([wx + hw, wy, ww - hw, wh]),
+        "top" | "top_half" => Some([wx, wy, ww, hh]),
+        "bottom" | "bottom_half" => Some([wx, wy + hh, ww, wh - hh]),
+        "top_left" | "tl" => Some([wx, wy, hw, hh]),
+        "top_right" | "tr" => Some([wx + hw, wy, ww - hw, hh]),
+        "bottom_left" | "bl" => Some([wx, wy + hh, hw, wh - hh]),
+        "bottom_right" | "br" => Some([wx + hw, wy + hh, ww - hw, wh - hh]),
+        "left_third" => Some([wx, wy, tw, wh]),
+        "center_third" | "middle_third" => Some([wx + tw, wy, tw, wh]),
+        "right_third" => Some([wx + tw * 2, wy, ww - tw * 2, wh]),
+        "left_two_thirds" => Some([wx, wy, tw * 2, wh]),
+        "right_two_thirds" => Some([wx + tw, wy, ww - tw, wh]),
+        "center" | "centre" => {
+            let cw = ((ww as f64) * 0.80).round() as i32;
+            let ch = ((wh as f64) * 0.82).round() as i32;
+            Some([wx + (ww - cw) / 2, wy + (wh - ch) / 2, cw, ch])
+        }
+        "max" | "full" | "work" | "maximize" => Some([wx, wy, ww, wh]),
+        _ => None,
+    }
+}
+
+/// Compensate Windows 11 DWM invisible resize borders so the visible frame aligns pixel-perfectly
+/// with `target_visible` (`[x, y, w, h]`). `win_rect` is `GetWindowRect`, `frame_rect` is `DWMWA_EXTENDED_FRAME_BOUNDS`.
+pub fn compensate_dwm_border(target_visible: [i32; 4], win_rect: [i32; 4], frame_rect: [i32; 4]) -> [i32; 4] {
+    let left_pad = (frame_rect[0] - win_rect[0]).clamp(-32, 32);
+    let top_pad = (frame_rect[1] - win_rect[1]).clamp(-32, 32);
+    let right_pad = ((win_rect[0] + win_rect[2]) - (frame_rect[0] + frame_rect[2])).clamp(-32, 32);
+    let bottom_pad = ((win_rect[1] + win_rect[3]) - (frame_rect[1] + frame_rect[3])).clamp(-32, 32);
+    [
+        target_visible[0] - left_pad,
+        target_visible[1] - top_pad,
+        (target_visible[2] + left_pad + right_pad).max(120),
+        (target_visible[3] + top_pad + bottom_pad).max(80),
+    ]
+}
+
 /// One app window. `id` is its HWND, `exe` the program's file name without ".exe", `px` is [L, T, W, H] physical pixels.
 #[derive(Clone, Debug, Default)]
 pub struct Win {
@@ -905,5 +954,18 @@ mod tests {
             let (rx, ry) = mons[idx].css_to_px(cx, cy);
             assert!((rx - x_px as f64).abs() < 1e-6 && (ry - y_px as f64).abs() < 1e-6, "roundtrip mismatch");
         }
+    }
+
+    #[test]
+    fn snap_and_dwm_border_compensation_exact() {
+        let work_4k = [0, 0, 3840, 2080];
+        assert_eq!(compute_snap_px(work_4k, "left"), Some([0, 0, 1920, 2080]));
+        assert_eq!(compute_snap_px(work_4k, "right"), Some([1920, 0, 1920, 2080]));
+        assert_eq!(compute_snap_px(work_4k, "top-right"), Some([1920, 0, 1920, 1040]));
+        assert_eq!(compute_snap_px(work_4k, "left_two_thirds"), Some([0, 0, 2560, 2080]));
+        assert_eq!(compute_snap_px(work_4k, "unknown_zone"), None);
+        // Windows 11 typically adds 7px invisible border on left/right/bottom and 0px on top
+        let comp = compensate_dwm_border([0, 0, 1920, 2080], [93, 100, 814, 607], [100, 100, 800, 600]);
+        assert_eq!(comp, [-7, 0, 1934, 2087]);
     }
 }

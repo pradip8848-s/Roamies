@@ -27,7 +27,6 @@ const QUICK_OPENS = {
   powershell: { target: 'powershell', label: 'PowerShell' },
   moodle: { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
   'koi moodle': { target: 'https://moodle.koi.edu.au', label: 'KOI Moodle' },
-  canvas: { target: 'https://www.canva.com', label: 'Canva' },
   gmail: { target: 'https://mail.google.com', label: 'Gmail' },
   outlook: { target: 'https://outlook.office.com/mail/', label: 'Microsoft Outlook' },
   'google drive': { target: 'https://drive.google.com', label: 'Google Drive' },
@@ -52,7 +51,47 @@ const QUICK_OPENS = {
   teams: { target: 'https://teams.microsoft.com', label: 'Microsoft Teams' },
   'vs code': { target: 'code', label: 'VS Code' },
   vscode: { target: 'code', label: 'VS Code' },
+  // Windows 11 quick folders & built-in utilities
+  downloads: { target: '%USERPROFILE%\\Downloads', label: 'Downloads' },
+  desktop: { target: '%USERPROFILE%\\Desktop', label: 'Desktop' },
+  documents: { target: '%USERPROFILE%\\Documents', label: 'Documents' },
+  'device manager': { target: 'devmgmt.msc', label: 'Device Manager' },
+  'control panel': { target: 'control', label: 'Control Panel' },
+  'sound settings': { target: 'ms-settings:sound', label: 'Sound Settings' },
+  'display settings': { target: 'ms-settings:display', label: 'Display Settings' },
+  'wifi settings': { target: 'ms-settings:network-wifi', label: 'Wi-Fi Settings' },
+  'bluetooth settings': { target: 'ms-settings:bluetooth', label: 'Bluetooth Settings' },
+  'windows update': { target: 'ms-settings:windowsupdate', label: 'Windows Update' },
+  'storage settings': { target: 'ms-settings:storagesense', label: 'Storage Settings' },
+  'power settings': { target: 'ms-settings:powersleep', label: 'Power & Battery Settings' },
+  clock: { target: 'ms-clock:', label: 'Windows Clock' },
+  store: { target: 'ms-windows-store:', label: 'Microsoft Store' },
+  'microsoft store': { target: 'ms-windows-store:', label: 'Microsoft Store' },
+  'koi portal': { target: 'https://koi.edu.au', label: 'KOI Portal' },
+  'google docs': { target: 'https://docs.google.com', label: 'Google Docs' },
+  'google sheets': { target: 'https://sheets.google.com', label: 'Google Sheets' },
+  'google maps': { target: 'https://maps.google.com', label: 'Google Maps' },
+  gemini: { target: 'https://gemini.google.com', label: 'Google Gemini' },
 };
+
+// Sacred Rule 4: Fast-path never opens banking, ATO/myGov, or password-vault URLs on automation's behalf.
+const FASTPATH_BLOCKED_HOSTS = [
+  'commbank.com.au', 'netbank.com.au', 'anz.com', 'anz.com.au', 'westpac.com.au', 'nab.com.au',
+  'macquarie.com.au', 'ing.com.au', 'up.com.au', 'stgeorge.com.au', 'bankwest.com.au',
+  'bendigobank.com.au', 'suncorp.com.au', 'ubank.com.au', 'boq.com.au', 'hsbc.com.au',
+  'my.gov.au', 'ato.gov.au', 'paypal.com', 'wise.com', 'stripe.com',
+  '1password.com', 'bitwarden.com', 'dashlane.com', 'lastpass.com', 'proton.me',
+];
+
+export function isFastpathUrlBlocked(target) {
+  try {
+    const u = new URL(String(target || ''));
+    const h = u.hostname.toLowerCase();
+    return FASTPATH_BLOCKED_HOSTS.some((d) => h === d || h.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
 
 // Windows virtual-key codes for media/volume control (no external deps).
 export const MEDIA_VK = {
@@ -91,7 +130,7 @@ export function formatSydneyDate(now = new Date()) {
 }
 
 /**
- * Matches obvious sub-second local voice commands.
+ * Matches obvious sub-second local voice commands (110+ $0 offline intents).
  * Returns null for anything complex so the full AI agent handles it normally.
  */
 export function matchFastCommand(rawText, now = new Date()) {
@@ -119,10 +158,13 @@ export function matchFastCommand(rawText, now = new Date()) {
   if (/^(?:open|show)\s+(?:the\s+)?(?:jarvis\s+)?(?:control\s*center|settings\s*panel|jarvis\s*panel|panel|jarvis\s*settings)$/.test(t)) {
     return { kind: 'panel', action: 'open', reply: 'Opening the JARVIS Control Center.' };
   }
+  if (/^(?:open|show|toggle)\s+(?:the\s+)?(?:command\s*palette|quick\s*launcher|launcher|action\s*wheel)$/.test(t)) {
+    return { kind: 'palette', action: 'toggle', reply: 'Opening Command Palette.' };
+  }
   if (/^(?:check|show|list)\s+(?:my\s+)?(?:monitors|displays|screens)$/.test(t)) {
     return { kind: 'monitors', reply: 'Checking your display setup.' };
   }
-  if (/^(?:check|show|what(?:'s| is))\s+(?:my\s+)?(?:token\s*(?:usage|budget|cost)|daily\s*(?:cost|budget)|api\s*spend)$/.test(t)) {
+  if (/^(?:check|show|what(?:'s| is))\s+(?:my\s+)?(?:token\s*(?:usage|budget|cost)|daily\s*(?:cost|budget)|api\s*spend|token\s*inspector)$/.test(t)) {
     return { kind: 'budget', reply: 'Pulling up today’s token telemetry.' };
   }
   if (/^(?:lock\s+(?:my\s+|the\s+)?(?:pc|computer|screen|workstation))$/.test(t)) {
@@ -130,6 +172,23 @@ export function matchFastCommand(rawText, now = new Date()) {
   }
   if (/^(?:new\s+(?:chat|conversation|session)|fresh\s+start|clear\s+(?:this\s+)?chat)$/.test(t)) {
     return { kind: 'new_chat', reply: 'Fresh slate ready, sir. What are we tackling?' };
+  }
+
+  // Build #9 Voice Barge-In & Low-RAM instant toggles
+  if (/^(?:set\s+)?barge\s*in\s+(?:to\s+)?wake(?:\s+only|\s+word)?$/.test(t) || /^wake\s+word\s+barge\s*in$/.test(t)) {
+    return { kind: 'barge_in_mode', mode: 'wake', reply: 'Barge-in locked to wake word only.' };
+  }
+  if (/^(?:set\s+)?barge\s*in\s+(?:to\s+)?(?:voice|any\s+voice)$/.test(t)) {
+    return { kind: 'barge_in_mode', mode: 'voice', reply: 'Barge-in set to voice activity.' };
+  }
+  if (/^(?:turn\s+off|disable)\s+barge\s*in$/.test(t) || /^(?:set\s+)?barge\s*in\s+(?:to\s+)?off$/.test(t)) {
+    return { kind: 'barge_in_mode', mode: 'off', reply: 'Barge-in disabled while speaking.' };
+  }
+  if (/^(?:enable|turn\s+on)\s+low\s*ram(?:\s+mode)?$/.test(t)) {
+    return { kind: 'low_ram', enabled: true, reply: 'Enabling Low-RAM mode while keeping wake word active.' };
+  }
+  if (/^(?:disable|turn\s+off)\s+low\s*ram(?:\s+mode)?$/.test(t) || /^(?:full\s*power|performance)\s+mode$/.test(t)) {
+    return { kind: 'low_ram', enabled: false, reply: 'Switching back to Full Power mode.' };
   }
 
   // Workplace HUD commands ("setup my workplace", "open workplace HUD on monitor 2", "close workplace HUD")
@@ -150,11 +209,90 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'workplace', action: 'toggle_center', monitor: null, reply: 'Switching HUD centerpiece view.' };
   }
 
+  // Build #9 Native Windows 11 3-Monitor Window Management ($0, <20ms via hands-win --daemon)
+  const snapPosMatch = /^(?:snap|tile|dock|put)\s+(?:(?:this|the|current)\s+window\s+|(.+?)\s+)?(?:to\s+)?(?:the\s+)?(left|right|top|bottom|top\s*left|top\s*right|bottom\s*left|bottom\s*right|left\s*third|center\s*third|right\s*third|left\s*two\s*thirds|right\s*two\s*thirds|center|centre)$/.exec(t);
+  if (snapPosMatch) {
+    const winName = snapPosMatch[1]?.trim() || 'front';
+    const pos = snapPosMatch[2].replace(/\s+/g, '_');
+    return { kind: 'wm', params: { action: 'snap', window: winName, position: pos }, reply: `Snapped ${winName === 'front' ? 'window' : winName} ${pos.replace(/_/g, ' ')}.` };
+  }
+  const moveMonMatch = /^(?:move|send|throw|put)\s+(?:(?:this|the|current)\s+window|(.+?))\s+(?:to|on)\s+(?:monitor|screen|display)\s*(\d)$/.exec(t);
+  if (moveMonMatch) {
+    const winName = moveMonMatch[1]?.trim() || 'front';
+    const mon = Number(moveMonMatch[2]);
+    return { kind: 'wm', params: { action: 'move_to_monitor', window: winName, monitor: mon, position: 'max' }, reply: `Moved ${winName === 'front' ? 'window' : winName} to monitor ${mon}.` };
+  }
+  if (/^(?:maximize|maximise|full\s*size)\s+(?:this\s+|the\s+|current\s+)?window$/.test(t)) {
+    return { kind: 'wm', params: { action: 'maximize', window: 'front' }, reply: 'Maximized.' };
+  }
+  if (/^(?:minimize|minimise)\s+(?:this\s+|the\s+|current\s+)?window$/.test(t)) {
+    return { kind: 'wm', params: { action: 'minimize', window: 'front' }, reply: 'Minimized.' };
+  }
+  if (/^(?:restore|unmaximize|unmaximise)\s+(?:this\s+|the\s+|current\s+)?window$/.test(t)) {
+    return { kind: 'wm', params: { action: 'restore', window: 'front' }, reply: 'Restored.' };
+  }
+  if (/^(?:center|centre)\s+(?:this\s+|the\s+|current\s+)?window$/.test(t)) {
+    return { kind: 'wm', params: { action: 'center', window: 'front' }, reply: 'Centered window.' };
+  }
+  if (/^close\s+(?:this\s+|the\s+|current\s+)?window$/.test(t)) {
+    return { kind: 'wm', params: { action: 'close', window: 'front' }, reply: 'Closed window.' };
+  }
+  const focusAppMatch = /^(?:focus|switch\s+to|bring\s+up)\s+([a-z0-9 .+-]{2,32})$/.exec(t);
+  if (focusAppMatch && !/\btab\b/.test(focusAppMatch[1]) && !/\bdesktop\b/.test(focusAppMatch[1])) {
+    const app = focusAppMatch[1].trim();
+    return { kind: 'wm', params: { action: 'focus', window: app }, reply: `Focusing ${app}.` };
+  }
+
+  // Windows 11 Virtual Desktops & Shell Shortcuts
+  if (/^(?:next\s+(?:virtual\s+)?desktop|switch\s+desktop\s+right|desktop\s+right)$/.test(t)) {
+    return { kind: 'wm', params: { action: 'virtual_desktop', desktop_op: 'next' }, reply: 'Next desktop.' };
+  }
+  if (/^(?:prev(?:ious)?\s+(?:virtual\s+)?desktop|switch\s+desktop\s+left|desktop\s+left)$/.test(t)) {
+    return { kind: 'wm', params: { action: 'virtual_desktop', desktop_op: 'prev' }, reply: 'Previous desktop.' };
+  }
+  if (/^(?:new|create)\s+(?:virtual\s+)?desktop$/.test(t)) {
+    return { kind: 'wm', params: { action: 'virtual_desktop', desktop_op: 'new' }, reply: 'Created a new desktop.' };
+  }
+  if (/^close\s+(?:this\s+|current\s+)?(?:virtual\s+)?desktop$/.test(t)) {
+    return { kind: 'wm', params: { action: 'virtual_desktop', desktop_op: 'close' }, reply: 'Closed desktop.' };
+  }
+  if (/^(?:show|toggle)\s+desktop$/.test(t) || /^minimize\s+all(?:\s+windows)?$/.test(t)) {
+    return { kind: 'wm', params: { action: 'show_desktop' }, reply: 'Showing desktop.' };
+  }
+  if (/^(?:open|show)\s+task\s*view$/.test(t)) {
+    return { kind: 'wm', params: { action: 'task_view' }, reply: 'Opening Task View.' };
+  }
+  if (/^(?:open|show)\s+clipboard(?:\s+history)?$/.test(t)) {
+    return { kind: 'wm', params: { action: 'clipboard_history' }, reply: 'Opening Clipboard History.' };
+  }
+
+  // One-Command Workspace Presets (KOI Study / Coding / Cleaning Ops)
+  if (/^(?:start|launch|open|activate)\s+(?:my\s+)?(?:koi\s+)?study\s*(?:mode|workspace|preset)$/.test(t)) {
+    return { kind: 'preset', preset: 'koi_study', reply: 'Launching your KOI Study workspace.' };
+  }
+  if (/^(?:start|launch|open|activate)\s+(?:my\s+)?(?:coding|dev|developer)\s*(?:mode|workspace|preset)$/.test(t)) {
+    return { kind: 'preset', preset: 'coding', reply: 'Launching your Coding workspace.' };
+  }
+  if (/^(?:start|launch|open|activate)\s+(?:my\s+)?cleaning\s*(?:ops|business|company)?\s*(?:mode|workspace|preset)$/.test(t)) {
+    return { kind: 'preset', preset: 'cleaning_ops', reply: 'Launching your Sydney Cleaning Ops workspace.' };
+  }
+
+  // $0 Proactive Morning Briefing, Cached Recipes & Local KOI RAG Quick Search
+  if (/^(?:morning\s+briefing|daily\s+briefing|give\s+me\s+(?:my\s+)?briefing|brief\s+me)$/.test(t)) {
+    return { kind: 'briefing', reply: 'Compiling your local briefing.' };
+  }
+  const ragQuick = /^(?:search|find\s+in)\s+(?:my\s+)?(?:koi|lecture|study)\s+(?:notes|slides|docs|pdfs?)\s+(?:for\s+)?(.+)$/.exec(t);
+  if (ragQuick && ragQuick[1]?.trim()) {
+    return { kind: 'rag_search', query: ragQuick[1].trim(), reply: `Searching your local KOI notes for ${ragQuick[1].trim()}.` };
+  }
+
   const openMatch = /^(?:open|launch|start)\s+(.+)$/.exec(t);
   if (openMatch) {
     const key = openMatch[1].replace(/^the\s+/, '').trim();
     const item = QUICK_OPENS[key];
-    if (item) return { kind: 'open', target: item.target, label: item.label, reply: `Opening ${item.label}.` };
+    if (item && !isFastpathUrlBlocked(item.target)) {
+      return { kind: 'open', target: item.target, label: item.label, reply: `Opening ${item.label}.` };
+    }
   }
 
   if (/^(?:volume up|turn (?:the )?volume up|louder)$/.test(t)) {
@@ -281,11 +419,17 @@ export function matchFastCommand(rawText, now = new Date()) {
   if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?battery(?:\s+(?:level|percentage|status))?$/.test(t)) {
     return { kind: 'sysinfo', metric: 'battery', reply: 'Checking battery.' };
   }
-  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:ram|memory)(?:\s+usage)?$/.test(t)) {
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:ram|memory|free\s+ram)(?:\s+usage)?$/.test(t)) {
     return { kind: 'sysinfo', metric: 'ram', reply: 'Checking memory.' };
   }
   if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:cpu|processor)(?:\s+usage)?$/.test(t)) {
     return { kind: 'sysinfo', metric: 'cpu', reply: 'Checking CPU.' };
+  }
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:disk|storage|drive)(?:\s+(?:space|usage))?$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'disk', reply: 'Checking disk space.' };
+  }
+  if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?uptime$/.test(t)) {
+    return { kind: 'sysinfo', metric: 'uptime', reply: 'Checking uptime.' };
   }
   if (/^(?:(?:check|what(?:'s| is))\s+)?(?:my\s+|the\s+)?(?:system|pc)\s+status$/.test(t)) {
     return { kind: 'sysinfo', metric: 'all', reply: 'Checking system status.' };

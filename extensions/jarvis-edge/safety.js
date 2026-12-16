@@ -23,6 +23,30 @@
     /(?:^|\.)roboform\.com$/i,
   ];
 
+  // Sacred Rule 4 — Australian banks, government identity/tax portals & payment vaults are permanently off-limits.
+  const BLOCKED_BANKING_HOSTS = [
+    /(?:^|\.)commbank\.com\.au$/i,
+    /(?:^|\.)netbank\.com\.au$/i,
+    /(?:^|\.)anz\.com(?:\.au)?$/i,
+    /(?:^|\.)westpac\.com\.au$/i,
+    /(?:^|\.)nab\.com\.au$/i,
+    /(?:^|\.)macquarie\.com(?:\.au)?$/i,
+    /(?:^|\.)ing\.com\.au$/i,
+    /(?:^|\.)up\.com\.au$/i,
+    /(?:^|\.)stgeorge\.com\.au$/i,
+    /(?:^|\.)bankwest\.com\.au$/i,
+    /(?:^|\.)bendigobank\.com\.au$/i,
+    /(?:^|\.)suncorp\.com\.au$/i,
+    /(?:^|\.)ubank\.com\.au$/i,
+    /(?:^|\.)boq\.com\.au$/i,
+    /(?:^|\.)hsbc\.com\.au$/i,
+    /(?:^|\.)my\.gov\.au$/i,
+    /(?:^|\.)ato\.gov\.au$/i,
+    /(?:^|\.)paypal\.com$/i,
+    /(?:^|\.)wise\.com$/i,
+    /(?:^|\.)stripe\.com$/i,
+  ];
+
   // Password, OTP, and payment card input signals (hard-blocked from reading AND typing).
   const PROTECTED_AUTOCOMPLETE = new Set([
     'current-password',
@@ -56,7 +80,12 @@
     const host = parsed.hostname.toLowerCase();
     for (const re of BLOCKED_HOST_PATTERNS) {
       if (re.test(host)) {
-        return { allowed: false, mode: 'blocked', reason: `Password vault (${host}) is permanently blocked.` };
+        return { allowed: false, mode: 'blocked', reason: 'Password vault is permanently blocked (Sacred Rule 4).' };
+      }
+    }
+    for (const re of BLOCKED_BANKING_HOSTS) {
+      if (re.test(host)) {
+        return { allowed: false, mode: 'blocked', reason: 'Banking/government portal is permanently blocked (Sacred Rule 4).' };
       }
     }
     if (host === 'account.proton.me' || (host.endsWith('.proton.me') && parsed.pathname.toLowerCase().startsWith('/pass'))) {
