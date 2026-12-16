@@ -296,7 +296,7 @@
   Roamie.monActive = monActive;
 
   // ---------- agent events -> body language ----------
-  let speech = null, thought = null, nextMood = null, listen = null, heard = null, responding = false;
+  let speech = null, thought = null, nextMood = null, listen = null, heard = null, responding = false, cancelled = false;
   // waveTurn: a spoken question whose "thinking" shows as dots beside the cursor (macOS), so the Sidekick
   // shows no thought cloud of its own. research: this turn's answer broke down into points, so it goes on the card.
   let hearing = false; // a voice take is open (the mic is on), so Esc can cancel it
@@ -382,7 +382,7 @@
       current = null;
     }
     // Every queued tool has finished but the turn is still going: keep a quiet thinking tag up until the next thing.
-    if (responding && !notchOn() && !speech && !thought && !listen?.open && !research && !agentish && !Roamie.ink?.playing) {
+    if (responding && !cancelled && !notchOn() && !speech && !thought && !listen?.open && !research && !agentish && !Roamie.ink?.playing) {
       thought = getAgent()?.think('', { stream: true, quiet: true }) ?? null;
     }
   }
@@ -416,6 +416,7 @@
     if (!a) return;
     switch (e.type) {
       case 'start':
+        cancelled = false;
         dropAutoListen();
         // A new request: no tool of an earlier one is still running, whatever was missed (a cut-off call). Its tag
         // ends instead of staying up, with this request's tags queued behind it.
@@ -438,13 +439,14 @@
         else if (!listen?.open && !waveTurn) thought = a.think('', { stream: true });
         break;
       case 'thinking':
+        if (cancelled) break;
         if (notchOn()) { if (!research && !agentish) N().think(e.text); break; }
         if (speech || listen?.open || research || agentish || (waveTurn && !a.visible)) break;
         if (!thought) thought = a.think('', { stream: true, quiet: true });
         thought.append(e.text);
         break;
       case 'text': {
-        if (listen?.open) break;
+        if (cancelled || listen?.open) break;
         if (monActive) {
           captionBar.setState('JARVIS speaking…', 'speaking');
           captionBar.appendBot(e.text);
@@ -491,7 +493,7 @@
         break;
       }
       case 'tool':
-        if (listen?.open) break;
+        if (cancelled || listen?.open) break;
         // Tools with nothing to show (listing commitments) don't interrupt the bubble.
         if (!e.anim) break;
         if (monActive) captionBar.setState(toolWords(e.anim), 'thinking');
@@ -553,10 +555,19 @@
       // The parts of a "do this, then that" request, ticking off.
       case 'trail': a.cards?.trail(e); break;
       case 'emote':
+        if (cancelled) break;
         nextMood = MOODS[e.action] ?? null;
         if (!capR()) a.act(e.action);
         break;
       case 'done':
+        if (cancelled) {
+          cancelled = false; responding = false; research = waveTurn = false;
+          a.working?.(false);
+          if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
+          endTalk();
+          reportSaid(e.speech);
+          break;
+        }
         responding = false;
         a.working?.(false);
         if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
@@ -574,6 +585,14 @@
         reportSaid(e.speech);
         break;
       case 'error':
+        if (cancelled) {
+          cancelled = false; responding = false; externalSpeaking = false; research = waveTurn = false;
+          a.working?.(false);
+          if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
+          endTalk();
+          reportSaid(e.speech);
+          break;
+        }
         dropAutoListen();
         responding = false;
         externalSpeaking = false;
@@ -605,6 +624,7 @@
       return;
     }
     if (m.type === 'barge_in') {
+      if (responding) cancelled = true;
       Roamie.voiceOut?.stop();
       externalSpeaking = false;
       dropAutoListen();
@@ -807,6 +827,7 @@
     if (m.kind === 'notch') { if (Roamie.notch) { Roamie.notch.enabled = !!m.on; if (m.style) Roamie.notch.style = m.style; if (!m.on) Roamie.notch.close(); else sendRoamieAway(); } return; }
     if (m.kind === 'sound') { if (Roamie.sfx) Roamie.sfx.enabled = m.on; return; }
     if (m.kind === 'keep_replies') { Roamie.keepReplies = !!m.on; return; }
+    if (m.kind === 'classic_dither') { Roamie.classicDither = !!m.on; return; }
     if (m.kind === 'size') { for (const t of Roamie.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
       for (const t of Roamie.tiles ?? []) t.creature.setLook?.(m.look);
@@ -822,8 +843,8 @@
       Roamie.agentHome?.event(m.e, { from: a.visible ? [a.pos.x, a.pos.y] : cursor });
       return;
     }
-    if (m.kind === 'command_palette') {
-      if (monActive) toggleCommandPalette(m.action);
+    if (m.kind === 'command_palette' || m.kind === 'palette_toggle') {
+      if (monActive) toggleCommandPalette(m.action || 'toggle');
       return;
     }
     if (m.kind === 'hands') {
@@ -866,7 +887,7 @@
         sendRoamieAway();
         if (!N().active) N().hello();
         else if (!m.show) {
-          if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
+          if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { if (responding) cancelled = true; send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
           N().close();
         }
         return;
@@ -875,7 +896,7 @@
       if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); Roamie.agentHome?.show?.(); }
       else {
         // Sent away mid-answer: it stops talking too, like Esc (#108).
-        if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
+        if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { if (responding) cancelled = true; send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
         a.hide();
         // The agents' corner is part of the same summon: it leaves too, and comes back with the next one.
         Roamie.agentHome?.hide?.();
@@ -921,7 +942,7 @@
     else if (m.kind === 'front_window') Roamie.sidebar?.front(m);
   };
 
-  // ---------- Build #9 Track F: Zero-RAM Command Palette (inside active overlay, 0 extra WebView2 processes) ----------
+  // ---------- Build #10: Global Command Palette (Ctrl+Shift+Space, 0 extra WebView2 processes) ----------
   let paletteOpen = false;
   const PALETTE_ACTIONS = [
     { label: 'KOI Study Workspace', hint: 'Moodle + Word split', cmd: 'start koi study workspace' },
@@ -930,11 +951,12 @@
     { label: 'Morning Briefing ($0 Local)', hint: 'Time, PC, deadlines, bills', cmd: 'morning briefing' },
     { label: 'Snap Window Left', hint: 'Mixed-DPI DWM exact', cmd: 'snap left' },
     { label: 'Snap Window Right', hint: 'Mixed-DPI DWM exact', cmd: 'snap right' },
+    { label: 'Pin Active Window Always-On-Top', hint: 'Toggle Win32 topmost', cmd: 'pin active window on top' },
     { label: 'Move Window to Monitor 1', hint: 'Left display', cmd: 'move window to monitor 1' },
     { label: 'Move Window to Monitor 2', hint: 'Center 4K display', cmd: 'move window to monitor 2' },
     { label: 'Move Window to Monitor 3', hint: 'Right display', cmd: 'move window to monitor 3' },
     { label: 'Open Workplace HUD', hint: 'Full-screen Stark HUD', cmd: 'open workplace hud' },
-    { label: 'Open Control Center', hint: 'Simple / Pro settings', cmd: 'open control center' },
+    { label: 'Open Control Center', hint: 'All 14 JARVIS sections', cmd: 'open control center' },
     { label: 'Barge-In: Wake Word Only', hint: 'No false noise interrupts', cmd: 'set barge in to wake only' },
     { label: 'Enable Low-RAM Mode', hint: 'Unload Parakeet, keep OWW wake', cmd: 'enable low ram mode' },
     { label: 'Clear Screen Drawings', hint: 'Wipe ink annotations', cmd: 'clear drawings' },
@@ -1016,9 +1038,9 @@
     }
   });
 
-  // ---------- Esc ----------
+  // ---------- Esc (never hijacks global Esc while passive orb sits idle!) ----------
   const up = () => !!(
-    (monActive && (paletteOpen || getAgent()?.visible || responding || externalSpeaking || Roamie.notch?.active || ask || Roamie.panel?.isOpen || hearing || waveTurn))
+    (monActive && (paletteOpen || responding || externalSpeaking || Roamie.notch?.active || ask || Roamie.panel?.isOpen || hearing || waveTurn))
     || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || Roamie.voiceOut?.playing()
   );
   function onEsc() {
@@ -1026,6 +1048,7 @@
     if (paletteOpen) { toggleCommandPalette('close'); return; }
     const a = getAgent();
     if (!monActive) {
+      if (responding) cancelled = true;
       externalSpeaking = false;
       Roamie.voiceOut?.stop();
       if (Roamie.ink?.busy) Roamie.ink.clear({ all: true });
@@ -1035,6 +1058,7 @@
     if (ask) { finishAsk(null); return; }
     if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
     if (responding || externalSpeaking || Roamie.voiceOut?.playing()) {
+      if (responding) cancelled = true;
       externalSpeaking = false;
       send({ type: 'menu', id: 'stop', via: 'esc' });
       Roamie.voiceOut?.stop();
@@ -1047,7 +1071,6 @@
     endTalk(); listen?.close(); listen = null;
     Roamie.notch?.close();
     captionBar.hide();
-    if (a.visible) a.hide();
   }
   let escUp = null;
   let visUp = null;

@@ -1,6 +1,6 @@
 // Focus mode: what counts as a distraction, and when a nudge comes. Run: npm test
 import assert from 'node:assert/strict';
-import { DEFAULT_DISTRACTIONS, check, distraction, parseDistractions, startBlock, NUDGE_GAP_MS } from '../focus.mjs';
+import { DEFAULT_DISTRACTIONS, check, distraction, nudgeNow, parseDistractions, startBlock, NUDGE_GAP_MS } from '../focus.mjs';
 
 const L = DEFAULT_DISTRACTIONS;
 assert.equal(distraction({ app: 'Google Chrome', title: 'Lo-fi beats - YouTube', url: 'https://www.youtube.com/watch?v=1' }, L), 'youtube.com');
@@ -38,4 +38,11 @@ assert.deepEqual(check(b, yt, L, t0 + 81000), {}, 'not again right away');
 assert.deepEqual(check(b, yt, L, t0 + 61000 + NUDGE_GAP_MS), { nudge: 'youtube.com' }, 'again after the gap');
 assert.equal(b.drifts, 2, 'two separate drifts counted');
 assert.deepEqual(check(b, work, L, t0 + 45 * 60_000), { end: true }, 'time up');
+// #236: a nudge cut the Roamie off mid-explanation, because the turn had ended but the reply was still being spoken.
+const calm = { busy: false, queued: 0, saidPending: false, voice: false, onboarding: false, loggingIn: false };
+assert.equal(nudgeNow(calm), true, 'all quiet: nudge');
+assert.equal(nudgeNow({ ...calm, saidPending: true }), false, 'the last reply is still being said');
+assert.equal(nudgeNow({ ...calm, busy: true }), false, 'a turn is running');
+assert.equal(nudgeNow({ ...calm, queued: 1 }), false, 'one is waiting');
+assert.equal(nudgeNow({ ...calm, voice: true }), false, 'they are talking');
 console.log('focus tests: passed');

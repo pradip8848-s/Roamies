@@ -302,6 +302,20 @@ export function createJarvisRag({ dbPath }) {
       .slice(0, limit);
   }
 
+  function listDocs(limit = 30) {
+    const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+    return db.prepare('SELECT id, file_path AS filePath, title, subject, kind, pages, chunks, indexed_at AS indexedAt FROM rag_docs ORDER BY indexed_at DESC LIMIT ?').all(cap);
+  }
+
+  function deleteDoc(id) {
+    const docId = String(id || '').trim();
+    if (!docId) return false;
+    db.prepare('DELETE FROM rag_chunks_fts WHERE doc_id = ?').run(docId);
+    db.prepare('DELETE FROM rag_chunks WHERE doc_id = ?').run(docId);
+    const info = db.prepare('DELETE FROM rag_docs WHERE id = ?').run(docId);
+    return (info?.changes || 0) > 0;
+  }
+
   function stats() {
     const docs = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(chunks), 0) AS chunks FROM rag_docs').get();
     const bySubject = db.prepare('SELECT subject, COUNT(*) AS docs FROM rag_docs GROUP BY subject ORDER BY docs DESC').all();
@@ -312,5 +326,5 @@ export function createJarvisRag({ dbPath }) {
     db.close();
   }
 
-  return { indexFile, indexDirectory, search, stats, close };
+  return { indexFile, indexDirectory, search, listDocs, deleteDoc, stats, close };
 }

@@ -196,9 +196,32 @@ unsafe extern "system" fn win_event_cb(
     }
 }
 
+static HOOK_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+pub(crate) fn stop() {
+    const WM_QUIT: u32 = 0x0012;
+    let tid = HOOK_TID.swap(0, Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
+
 pub(crate) fn watch(app: AppHandle) {
     let _ = APP.set(app);
     thread::spawn(|| unsafe {
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
         let h_fg = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -225,6 +248,7 @@ pub(crate) fn watch(app: AppHandle) {
                 break;
             }
         }
+        HOOK_TID.store(0, Ordering::SeqCst);
         if h_fg != 0 {
             UnhookWinEvent(h_fg);
         }

@@ -4,6 +4,7 @@
 (() => {
   const R = window.Roamie;
   const { clamp, lerp } = R;
+  const CW = 6, CH = 10;
 
   const EMOJI = /\p{Extended_Pictographic}/u;
   // At index j of s: the emoji that starts there and how many units it covers, or null.
@@ -967,6 +968,8 @@
       // A request is in progress: the Sidekick stays up for the whole turn, between its thoughts, tools and replies.
       working: (on) => { presence.working = !!on; presence.lastActive = now; },
       get visible() { return visible(); },
+      // Hidden bubbles and tools still need ticks to resolve their closing promises.
+      get idle() { return !b && !dying.length && !tool && !pen.held && !presence.working && !nat.on && !nat.ask && !m.drive; },
       // The speech bubble is still typing its words out.
       typing: () => !!b && b.kind === 'speech' && b.shown < b.text.length,
       get station() { return { ...station }; },

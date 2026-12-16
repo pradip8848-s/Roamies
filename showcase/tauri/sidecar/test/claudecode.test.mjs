@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { CLAUDE_CODE_UPDATING, ClaudeCodeAgent, claudeCodeInstaller, closeSpare, fingerprint, resumeId } from '../claudecode.mjs';
 import { agentEvents } from '../agentstream.mjs';
+import { chatHistory } from '../chat.mjs';
 import { CLAUDE_CODE_MANIFEST } from '@kenkaiiii/gg-core';
 import { readFileSync } from 'node:fs';
 
@@ -37,6 +38,8 @@ async function* toolRun(ctx) {
   yield { type: 'system', subtype: 'init', session_id: SESSION };
   const listed = await ctx.rpc('tools/list', {});
   assert.deepEqual(listed.result.tools.map((t) => t.name), ['read_file'], 'our tools are listed over MCP');
+  assert.equal(listed.result.tools[0]._meta['anthropic/alwaysLoad'], true);
+  assert.equal(listed.result.tools[0].annotations?.readOnlyHint, true, 'read-only tools are marked, so Claude Code runs them side by side');
   yield ev({ type: 'message_start', message: { id: MSG1, usage: { input_tokens: 10, cache_read_input_tokens: 4 } } });
   yield ev({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Checking. ' } });
   yield { type: 'assistant', parent_tool_use_id: null, message: { id: MSG1, model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Checking. ' }, { type: 'tool_use', id: TOOL_ID, name: 'mcp__gg__read_file', input: { path: '~/a.txt' } }] } };
@@ -97,6 +100,48 @@ assert.equal(resumeId(saved, [...fromDisk, { role: 'user', content: 'and b?' }])
 assert.equal(resumeId(saved, [...msgs, { role: 'assistant', content: 'other route' }, { role: 'user', content: 'x' }]), undefined, 'turns from another provider start fresh');
 assert.equal(resumeId(saved, msgs.slice(0, 3)), undefined, 'trimmed history starts fresh');
 assert.equal(fingerprint({ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'x' }] }), fingerprint({ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image', data: '' }] }), 'old images dropped on save keep the fingerprint');
+
+// A matching tail must not override what the context filter removed in the middle.
+{
+  const { fitContext } = await import('../store.mjs');
+  const { conversation } = await import('./efficiency.mjs');
+  const live = conversation(() => 'Keep current memory');
+  const raw = 'header ' + 'large payload '.repeat(2000) + ' footer';
+  const stub = fakeQuery(toolRun);
+  const chat = new ClaudeCodeAgent({
+    model: 'm', executable: '/bin/claude', cwd: '/', env: {}, query: stub.query, onRateLimit: () => {},
+    tools: [{ ...readFile, execute: async () => raw }],
+    transformContext: (history) => fitContext(chatHistory(history), { budgetTokens: 120000 }),
+    prepareTurn: live.withLive,
+  });
+  // The model sees the whole result in the active request.
+  const large = fakeQuery(async function* (ctx) {
+    await ctx.nextInput();
+    yield { type: 'system', subtype: 'init', session_id: SESSION };
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: MSG1, content: [{ type: 'tool_use', id: TOOL_ID, name: 'mcp__gg__read_file', input: { path: 'report' } }] } };
+    const result = await ctx.rpc('tools/call', { name: 'read_file', arguments: { path: 'report' }, _meta: { 'claudecode/toolUseId': TOOL_ID } });
+    assert.equal(result.result.content[0].text, raw);
+    yield { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: TOOL_ID, content: raw }] } };
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: MSG2, content: [{ type: 'text', text: 'The answer was 42.' }] } };
+    yield { type: 'result', subtype: 'success', session_id: SESSION };
+  });
+  chat.options.query = large.query;
+  for await (const _ of agentEvents(chat.prompt('Read my report'))) {}
+  live.front('Front: Calendar');
+  chat.options.query = stub.query;
+  chat.options.tools = [readFile];
+  for await (const _ of agentEvents(chat.prompt('What was the answer?'))) {}
+  assert.equal(stub.calls.options.resume, undefined);
+  const seed = stub.calls.inputs[0].message.content.map(p => p.text).join('\n');
+  assert.match(seed, /Read my report[^]*header [^]*\[excerpt\][^]* footer[^]*The answer was 42/);
+  assert.ok(seed.length < 4000);
+  assert.doesNotMatch(seed, /Front: Notes/);
+  assert.match(seed, /Front: Calendar[^]*Shortcuts:[^]*Keep current memory/);
+  assert.equal(chat.getMessages()[2].content[0].content, raw);
+  for await (const _ of agentEvents(chat.prompt('Again?'))) {}
+  assert.equal(stub.calls.options.resume, SESSION, 'reuse the lean session until the fitted view changes');
+  assert.doesNotMatch(stub.calls.inputs[1].message.content[0].text, /conversation_so_far|Memory #/);
+}
 
 // A failed run reaches the caller as an error, with Claude Code's own message.
 async function* failing(ctx) {
@@ -179,12 +224,72 @@ assert.equal(stopped.getMessages().at(-1).content[0].isError, true, 'the open to
 // Regression: Claude Code cut draw's description at 4,096 characters, so Claude never learned about maps, tables, maths or
 // deep explanations. Every tool's description fits in the length Roamies gives Claude Code.
 {
-  const { createTools } = await import('../tools.mjs');
+  const { tools, fixture } = await import('./prefix-fixture.mjs');
   const { MAX_TOOL_DESCRIPTION } = await import('../claudecode.mjs');
-  const n = async () => {};
-  const made = createTools({ allowActions: () => false, ui: () => {}, ask: n, openUrl: n, onCommitments: n, showList: n, fmtWhen: String, commitmentsText: () => '', userName: 'T' });
-  for (const t of made.tools) assert.ok(t.description.length <= MAX_TOOL_DESCRIPTION, `${t.name}'s description fits (${t.description.length})`);
-  assert.ok(made.tools.find((t) => t.name === 'draw').description.length > 4096, 'draw needs more than Claude Code\'s default');
+  const { system, definitions } = fixture('text');
+  let listed;
+  const bridge = fakeQuery(async function* (ctx) {
+    await ctx.nextInput();
+    listed = (await ctx.rpc('tools/list', {})).result.tools;
+    yield { type: 'result', subtype: 'success', is_error: false, result: '', session_id: SESSION };
+  });
+  const chat = new ClaudeCodeAgent({ model: 'm', system, tools, executable: '/bin/claude', cwd: '/', env: {}, query: bridge.query, onRateLimit: () => {} });
+  for await (const _ of agentEvents(chat.prompt('hello')));
+  assert.equal(bridge.calls.options.env.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH, String(MAX_TOOL_DESCRIPTION));
+  assert.deepEqual(listed.map(t => t.name), definitions.map(t => t.name));
+  for (const [i, t] of listed.entries()) {
+    assert.equal(t._meta['anthropic/alwaysLoad'], true, `${t.name} available on turn one`);
+    assert.ok(t.description.length <= MAX_TOOL_DESCRIPTION, `${t.name}'s description fits (${t.description.length})`);
+    assert.equal(t.description, definitions[i].description);
+    assert.deepEqual(t.inputSchema, definitions[i].parameters, t.name);
+  }
+  assert.match(listed.find(t => t.name === 'draw').description, /table \([^]*map \([^]*math \([^]*deep: true[^]*edit \[/);
+
+  const eager = listed;
+  const search = new ClaudeCodeAgent({ ...chat.options, toolSearch: true });
+  for await (const _ of agentEvents(search.prompt('hello')));
+  const options = bridge.calls.options;
+  assert.deepEqual(options.tools, ['ToolSearch']);
+  assert.equal(options.env.ENABLE_TOOL_SEARCH, 'true');
+  assert.equal((await options.canUseTool('ToolSearch', {})).behavior, 'allow');
+  for (const name of ['Read', 'Write', 'Bash', 'WebSearch', 'mcp__other__draw', 'mcp__gg__unknown']) {
+    assert.equal((await options.canUseTool(name, {})).behavior, 'deny');
+  }
+  assert.deepEqual(options.allowedTools, ['ToolSearch', ...tools.map(t => `mcp__gg__${t.name}`)]);
+  const schema = ({ _meta, ...tool }) => tool;
+  assert.deepEqual(listed.map(schema), eager.map(schema));
+  const core = listed.filter(t => t._meta['anthropic/alwaysLoad']).map(t => t.name);
+  assert.ok(core.includes('read_file') && core.includes('web_search'));
+  assert.ok(core.length <= 8);
+  for (const name of ['list_jobs', 'draw', 'add_connection', 'send_agent']) assert.ok(!core.includes(name));
+}
+
+// A lookup can share a message with text. Keep the text and actual actions, not SDK bookkeeping.
+{
+  const bridge = fakeQuery(async function* (ctx) {
+    await ctx.nextInput();
+    yield { type: 'assistant', message: { id: 'search', content: [
+      { type: 'text', text: 'Checking.' }, { type: 'tool_use', name: 'ToolSearch', id: 'lookup', input: { query: 'select:mcp__gg__list_jobs' } },
+    ] } };
+    yield ev({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 123 } });
+    yield ev({ type: 'message_stop' });
+    yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'lookup', content: [{ type: 'tool_reference', tool_name: 'mcp__gg__list_jobs' }] }] } };
+    yield { type: 'assistant', message: { id: MSG1, content: [{ type: 'tool_use', name: 'mcp__gg__list_jobs', id: TOOL_ID, input: {} }] } };
+    const result = await ctx.rpc('tools/call', { name: 'list_jobs', arguments: {}, _meta: { 'claudecode/toolUseId': TOOL_ID } });
+    assert.equal(result.result.content[0].text, 'No jobs');
+    yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: TOOL_ID, content: 'No jobs' }] } };
+    yield { type: 'assistant', message: { id: MSG2, content: [{ type: 'text', text: 'None.' }] } };
+    yield { type: 'result', subtype: 'success', session_id: SESSION };
+  });
+  const jobs = { name: 'list_jobs', description: 'List jobs', parameters: z.object({}), execute: async () => 'No jobs' };
+  const chat = new ClaudeCodeAgent({ model: 'm', tools: [jobs], toolSearch: true, query: bridge.query, onRateLimit: () => {} });
+  const events = [];
+  for await (const e of agentEvents(chat.prompt('jobs?'))) events.push(e);
+  assert.deepEqual(events.filter(e => e.type === 'tool_call_start').map(e => e.name), ['list_jobs']);
+  assert.equal(events.find(e => e.type === 'agent_done').totalUsage.inputTokens, 123);
+  assert.doesNotMatch(JSON.stringify(chat.getMessages()), /lookup|ToolSearch|tool_reference/);
+  assert.equal(chat.getMessages()[1].content[0].text, 'Checking.');
+  assert.equal(chat.getMessages().at(-2).content[0].content, 'No jobs');
 }
 console.log('claudecode ok');
 

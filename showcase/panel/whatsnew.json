@@ -1,6 +1,17 @@
 {
   "updates": [
     {
+      "version": "3.3.0",
+      "date": "2026-12-16",
+      "items": [
+        { "kind": "new", "title": "14-section Control Center", "text": "Every tool has its own sidebar page with quick model switching and Ask from Home." },
+        { "kind": "improved", "title": "Ultra-low idle CPU and RAM", "text": "Voice loop sleeps when quiet and cuts idle CPU from 13% down to under 1.5%." },
+        { "kind": "fixed", "title": "Global Esc and mixed DPI", "text": "Esc stays free for your apps, and clicks land cleanly across 4K and 1080p screens." },
+        { "kind": "new", "title": "Global Command Palette", "text": "Press Ctrl+Shift+Space anywhere to launch presets, study search, or quotes." },
+        { "kind": "improved", "title": "Background Edge workflows", "text": "Moodle downloads and page checks run in background tabs without stealing focus." }
+      ]
+    },
+    {
       "version": "0.1.54",
       "date": "2026-12-01",
       "items": [

@@ -762,15 +762,33 @@
           if (pres.state === 'hidden' || m.native) return null;
           const holoOnly = look === 'jarvis' && !!window.Roamie.jarvisHolo;
           if (holoOnly) {
+            clear = !!env.transparent;
             const bx = m.x + ox, by = m.y + oy;
-            const pad = Math.ceil(R * 2.1);
-            const gx0 = clamp(Math.floor((bx - pad) / P), 0, gw);
-            const gy0 = clamp(Math.floor((by - pad) / P), 0, gh);
-            const gx1 = clamp(Math.ceil((bx + pad) / P), 0, gw);
-            const gy1 = clamp(Math.ceil((by + pad) / P), 0, gh);
-            rect = [gx0, gy0, gx1, gy1];
+            const A = act?.name;
+            Object.assign(jst, {
+              t, mode: pose?.mode ?? null, heard: pose?.heard, voice: window.Roamie.voiceOut?.playing() ? window.Roamie.voiceOut.level() : null, act: A ?? null, actA: act?.a ?? 0,
+              open: face.open, look: [face.lookX, face.lookY], speed: m.speed, vx: m.vx, sq: sq.x,
+              wide: face.wide, dizzy: face.dizzy, happy: face.happy, sleepy: Math.max(env.sleepy ?? 0, face.sleepy ?? 0),
+              mouth: pose?.mouth ?? (act && { wave: null, hype: 'shout', remind: 'o', upset: 'frown', motivate: 'grin' }[A]),
+              brow: pose ? pose.brow : A === 'upset' ? 'angry' : A === 'motivate' ? 'determined' : A === 'remind' ? 'raised' : null,
+              rest: pose?.rest ?? null, feel: pose?.feel ?? null,
+            });
+            const [hx0, hy0, hx1, hy1] = window.Roamie.jarvisHolo.bounds(bx, by, R, form);
+            if (!clear || plug?.wide?.()) {
+              rect = [0, 0, gw, gh];
+            } else {
+              const a = 4 + (crtXform() || mo ? Math.ceil((R * 1.6 + P * 8) / P) : 0);
+              rect = [clamp(Math.floor(hx0 / P) - a, 0, gw), clamp(Math.floor(hy0 / P) - a, 0, gh),
+                clamp(Math.ceil(hx1 / P) + a, 0, gw), clamp(Math.ceil(hy1 / P) + a, 0, gh)];
+            }
+            const ext = clear && rect ? plug?.extent?.() : null;
+            if (ext) {
+              const a = Math.ceil(20 / P);
+              rect = [Math.max(0, Math.min(rect[0], Math.floor(ext[0] / P) - a)), Math.max(0, Math.min(rect[1], Math.floor(ext[1] / P) - a)),
+                Math.min(gw, Math.max(rect[2], Math.ceil(ext[2] / P) + a)), Math.min(gh, Math.max(rect[3], Math.ceil(ext[3] / P) + a))];
+            }
             ready = true;
-            return { x: gx0 * P, y: gy0 * P, w: (gx1 - gx0) * P, h: (gy1 - gy0) * P };
+            return { x0: rect[0] * P - P, y0: rect[1] * P - P, x1: rect[2] * P + P, y1: rect[3] * P + P, sig: NaN };
           }
           if (!img) return null;
           d = img.data; clear = !!env.transparent;

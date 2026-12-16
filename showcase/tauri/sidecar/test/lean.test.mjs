@@ -1,4 +1,5 @@
 // The model-facing tool schemas (lean.mjs): short, but every call is still checked against the full schema.
+import { z } from 'zod';
 import assert from 'node:assert/strict';
 import { resolveToolSchema } from '@kenkaiiii/gg-ai';
 import { createTools } from '../tools.mjs';
@@ -49,7 +50,14 @@ assert.throws(() => draw.parameters.parse({ beats: [{ say: 'x'.repeat(300), mark
 // Models that send null for a field they leave out still get through, as with every other tool.
 assert.deepEqual(stripNulls({ a: null, b: [1, { c: null, d: 2 }] }), { b: [1, { d: 2 }] });
 assert.equal(draw.parameters.parse({ ...card, keep: null, edit: null }).keep, undefined);
-// The short schema keeps the fields and choices, without the limits.
+// Drop only the automatic integer bounds, not the tool's actual ranges or checks.
+const [integerTool] = leanTools([{ parameters: z.object({ id: z.number().int(), count: z.number().int().min(1).max(40) }) }]);
+const ints = resolveToolSchema(integerTool).properties;
+assert.deepEqual(ints.id, { type: 'integer' });
+assert.deepEqual(ints.count, { type: 'integer', minimum: 1, maximum: 40 });
+for (const id of [1.5, Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1])
+  assert.throws(() => integerTool.parameters.parse({ id, count: 2 }));
+assert.throws(() => integerTool.parameters.parse({ id: 1, count: 41 }));
 const s = leanSchema(DrawArgs);
 assert.ok(!/"(minLength|maxLength)"/.test(JSON.stringify(s)), 'no length limits'); assert.ok(JSON.stringify(s).includes('"maxItems"'), 'item counts stay');
 assert.ok(JSON.stringify(s).includes('"enum"'), 'choices stay');

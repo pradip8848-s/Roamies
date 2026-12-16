@@ -32,13 +32,13 @@
     }
   }
 
-  // ---------- High-DPI Canvas Resize Cache (Zero per-frame layout reflows, crisp 4K DPR up to 2.0) ----------
+  // ---------- High-DPI Canvas Resize Cache (Zero per-frame layout reflows, crisp DPR capped at 1.5 to save 44% 4K VRAM/RAM) ----------
   const canvasCache = new WeakMap();
   const canvasObserver = typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver((entries) => {
         for (const entry of entries) {
           const canvas = entry.target;
-          const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
           const cw = Math.max(10, entry.contentRect.width || canvas.clientWidth || 10);
           const ch = Math.max(10, entry.contentRect.height || canvas.clientHeight || 10);
           const pw = Math.round(cw * dpr);
@@ -57,7 +57,7 @@
   function fitCanvas(canvas) {
     const cached = canvasCache.get(canvas);
     if (cached) return cached;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const r = canvas.getBoundingClientRect();
     const cw = Math.max(10, r.width || canvas.width || 10);
     const ch = Math.max(10, r.height || canvas.height || 10);
@@ -611,13 +611,36 @@
           `Sidecar RAM: ${h.sidecarRssMb || 0} MB${h.lowRamVoice ? ' • Low-RAM Voice ON' : ''}`,
         ].join('\n');
       }
+    } else if (msg.kind === 'proactive_alert' && msg.data) {
+      showProactiveAlert(msg.data);
     }
   };
 
-  // ---------- Visibility-Aware Animation Loop (pauses automatically when hidden) ----------
+  let alertTimer = 0;
+  function showProactiveAlert(alert) {
+    if (!document.body) return;
+    let bar = $('jarvis-proactive-alert');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'jarvis-proactive-alert';
+      bar.style.cssText = 'position:fixed;top:56px;left:50%;transform:translateX(-50%);z-index:9999;max-width:min(560px,88vw);padding:10px 16px;border-radius:10px;background:rgba(7,17,26,0.94);border:1px solid rgba(0,229,255,0.55);color:#e8fbff;font:600 12px/1.4 "Martian Mono",monospace;box-shadow:0 12px 30px rgba(0,0,0,0.55);display:flex;align-items:center;gap:10px;cursor:pointer;';
+      bar.addEventListener('click', () => { bar.style.display = 'none'; });
+      document.body.appendChild(bar);
+    }
+    const sev = String(alert.severity || 'info').toLowerCase();
+    bar.style.borderColor = sev === 'warn' || sev === 'high' ? 'rgba(255,152,0,0.8)' : 'rgba(0,229,255,0.55)';
+    const title = alert.title ? `[${esc(alert.title)}] ` : '';
+    bar.innerHTML = `<span style="color:${sev === 'warn' || sev === 'high' ? '#ff9800' : '#00e5ff'}">▸</span><span>${title}${esc(alert.message || alert.text || 'Proactive update')}</span>`;
+    bar.style.display = 'flex';
+    clearTimeout(alertTimer);
+    alertTimer = setTimeout(() => { if (bar) bar.style.display = 'none'; }, 12_000);
+  }
+
+  // ---------- Visibility-Aware Animation & Clock Loops (0% idle CPU when hidden) ----------
   let t0 = performance.now();
   let lastDraw = 0;
   let rafId = 0;
+  let clockId = 0;
   function frame(now) {
     rafId = 0;
     if (document.hidden) return;
@@ -644,18 +667,20 @@
   }
   function startLoop() {
     if (!rafId && !document.hidden) rafId = requestAnimationFrame(frame);
+    if (!clockId && !document.hidden) {
+      updateClock();
+      clockId = setInterval(() => { if (!document.hidden) updateClock(); }, 1000);
+    }
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    } else if (!document.hidden) {
+    if (document.hidden) {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (clockId) { clearInterval(clockId); clockId = 0; }
+    } else {
       startLoop();
     }
   });
 
-  updateClock();
-  setInterval(updateClock, 1000);
   renderDrawer();
   startLoop();
 

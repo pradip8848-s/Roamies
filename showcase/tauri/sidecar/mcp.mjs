@@ -70,7 +70,7 @@ export function createMcp({ file = path.join(DIR, 'mcp.json'), secrets, manager 
   /** Connects every enabled server once (the first time a connection is needed); later calls wait for that. */
   function ready() {
     started ??= (async () => {
-      const servers = Object.entries(read().mcpServers);
+      const servers = Object.entries(read().mcpServers).filter(([, e]) => e && e.enabled !== false);
       await Promise.all(servers.map(([n, e]) => connect(n, e).catch((err) => live.set(n, { ok: false, tools: [], error: String(err?.message ?? err) }))));
     })();
     return started;

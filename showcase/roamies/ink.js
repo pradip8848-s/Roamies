@@ -323,7 +323,10 @@
 
   // ---------------------------------------------------------------- the cursor: the real Sidekick in cursor form
   const agent = () => R.tiles?.find((t) => t.creature?.agent)?.creature?.agent ?? null;
-  const penApi = () => agent()?.pen ?? null;
+  // With the capsule on, the capsule is all that shows (#246, as #165 did for the summon keys): drawings draw
+  // themselves instead of bringing the Sidekick out as their pen.
+  const sidekick = () => (R.notch?.enabled ? null : agent());
+  const penApi = () => sidekick()?.pen ?? null;
   const tipNow = () => penApi()?.held ? penApi().tip : [W * 0.8, H * 0.8];
   const take = async () => { try { await penApi()?.take(); } catch (e) { console.error('ink pen', e); } };
   const fly = (x, y) => penApi()?.move(x, y) ?? Promise.resolve();
@@ -579,7 +582,7 @@
         hits() { return [{ rect: [r[0], r[1], w, h], kind: 'button', part: m.part }]; } });
     },
     async emote(m) {
-      const [x, y] = tipNow(); agent()?.act?.(m.name);
+      const [x, y] = tipNow(); sidekick()?.act?.(m.name);
       for (let k = 0; k < 9; k++) { const a = (k / 9) * Math.PI * 2 + rnd(-0.2, 0.2), r0 = rnd(30, 40), ln = rnd(10, 16), col = k % 3 ? ACC : tone('amber'); add({ z: 9, p: 1, box: [x - 90, y - 90, 180, 180], live: () => true, draw(b, l, t) { const u = (t - this.born) / 0.8; if (u > 1) { this.alive = false; return; } const r = r0 + u * 22; l.save(); l.globalAlpha *= 1 - u; l.strokeStyle = col; l.lineWidth = 3; l.lineCap = 'round'; l.beginPath(); l.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r); l.lineTo(x + Math.cos(a) * (r + ln), y + Math.sin(a) * (r + ln)); l.stroke(); l.restore(); } }); }
       sfx(m.name === 'hype' ? 'hype' : 'pop'); await sleep(900);
     },
@@ -2352,7 +2355,9 @@
       draw: remDraw,
       hits() {
         const { x: cx, y: cy } = this;
+        // "+N more": opens the full commitments list in the Control Center (#236).
         return [...this.rows.filter((r) => r.i).map((r) => ({ rect: [cx, cy + r.y, REM_W, r.h], kind: 'tick', id: r.i.id, done: r.i.done, part: REM_PART })),
+          ...this.rows.filter((r) => r.more).map((r) => ({ rect: [cx, cy + r.y, REM_W, r.h], kind: 'more', part: REM_PART })),
           { rect: [cx + REM_W - 28, cy + 2, 26, 22], kind: 'close', part: REM_PART }, { rect: [cx + REM_W - 56, cy + 2, 24, 22], kind: 'pin', part: REM_PART }, { rect: [cx, cy, REM_W - 58, 26], kind: 'drag', part: REM_PART }, { rect: [cx, cy, REM_W, this.h], kind: 'card', part: REM_PART }];
       },
     });
@@ -2449,10 +2454,10 @@
   const setHover = (h) => {
     const m = h?.m ?? null;
     if (hovered && hovered !== m) { hovered.hover = false; hovered.hoverClose = false; hovered.hoverFull = false; hovered.hoverSave = false; hovered.hoverPin = false; hovered.hoverGrip = false; hovered.hoverId = null; hovered.setHover?.(false); }
-    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : null; m.setHover?.(h.kind === 'button'); }
+    if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : h.kind === 'more' ? '+more' : null; m.setHover?.(h.kind === 'button'); }
     if (hovered !== m || m) touch(0.2);
     hovered = m;
-    document.documentElement.style.cursor = h && (h.kind === 'button' || h.kind === 'close' || h.kind === 'full' || h.kind === 'save' || h.kind === 'pin' || h.kind === 'link' || h.kind === 'clearall' || h.kind === 'tick' || h.kind === 'pick') ? 'pointer' : h?.kind === 'drag' ? 'grab' : h?.kind === 'resize' ? 'nwse-resize' : 'default';
+    document.documentElement.style.cursor = h && (h.kind === 'button' || h.kind === 'close' || h.kind === 'full' || h.kind === 'save' || h.kind === 'pin' || h.kind === 'link' || h.kind === 'clearall' || h.kind === 'tick' || h.kind === 'pick' || h.kind === 'more') ? 'pointer' : h?.kind === 'drag' ? 'grab' : h?.kind === 'resize' ? 'nwse-resize' : 'default';
   };
   const ours = (e) => !!hitAt(e.clientX, e.clientY) || !!drag || !!sizing;
   addEventListener('pointerdown', (e) => {
@@ -2461,6 +2466,7 @@
     e.stopPropagation(); e.preventDefault();
     if (h.kind === 'pin') { pinPart(h.part, !h.m.pinned); return; }
     if (h.kind === 'close') { sfx('tick'); if (!h.m.local) R.ink.send?.({ type: 'ink_closed', part: h.part }); fadeOut(partMarks(h.part)); }
+    else if (h.kind === 'more') { sfx('pip'); remClose(); R.ink.send?.({ type: 'list_all' }); }
     else if (h.kind === 'tick') { sfx(h.done ? 'tick' : 'pip'); REM.until = Math.max(REM.until, now() + 4); R.ink.send?.({ type: 'list_toggle', id: h.id }); }
     else if (h.kind === 'button') { h.m.down = now(); h.m.press?.(); sfx('pip'); touch(0.3); R.ink.send?.({ type: 'ink_action', part: h.part }); }
     else if (h.kind === 'link') { sfx('pip'); R.ink.send?.({ type: 'open_link', url: h.url }); }

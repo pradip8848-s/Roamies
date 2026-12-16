@@ -3,6 +3,8 @@
 export const CHECK_MS = 20_000;       // how often it looks
 export const DRIFT_CHECKS = 2;        // in a row on a distraction before a nudge: a quick glance is fine
 export const NUDGE_GAP_MS = 3 * 60_000; // at most one nudge this often
+// A nudge may come now: not over a turn, one queued, a reply still being typed out or spoken, or them talking (#236).
+export const nudgeNow = (g) => !g.busy && !g.queued && !g.saidPending && !g.voice && !g.onboarding && !g.loggingIn;
 export const MIN_MINUTES = 5, MAX_MINUTES = 240;
 
 // Sites by address; apps and pages by name (in the app's name or the window title).

@@ -231,6 +231,30 @@ export function createJarvisFinance({ dbPath }) {
     };
   }
 
+  function listTransactions({ limit = 15 } = {}) {
+    const cap = Math.max(1, Math.min(100, Number(limit) || 15));
+    return db.prepare('SELECT id, kind, amount_cents AS amountCents, currency, category, description, occurred_at AS occurredAt FROM transactions ORDER BY occurred_at DESC LIMIT ?').all(cap)
+      .map((t) => ({ ...t, formatted: formatAud(t.amountCents) }));
+  }
+
+  function upcomingBills(days = 14) {
+    const all = listBills({ status: 'pending' });
+    const horizon = Date.now() + Math.max(1, Number(days) || 14) * 86_400_000;
+    return all.filter((b) => {
+      if (!b.due_date) return true;
+      const ts = Date.parse(b.due_date);
+      return !Number.isFinite(ts) || ts <= horizon;
+    }).map((b) => ({
+      id: b.id,
+      title: b.title,
+      amountCents: b.amount_cents,
+      amount: (b.amount_cents / 100).toFixed(2),
+      formatted: formatAud(b.amount_cents),
+      dueDate: b.due_date,
+      status: b.status,
+    }));
+  }
+
   function close() {
     db.close();
   }
@@ -239,10 +263,12 @@ export function createJarvisFinance({ dbPath }) {
     recordTransaction,
     recordSharedExpense,
     deleteTransaction,
+    listTransactions,
     balances,
     addBillReminder,
     markBillPaid,
     listBills,
+    upcomingBills,
     upsertSavingsGoal,
     summary,
     close,

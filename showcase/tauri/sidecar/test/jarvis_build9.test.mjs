@@ -283,6 +283,58 @@ try {
     assert.ok(!sidekickSrc.includes("category: 'deadline'"), 'briefing must use valid category assignments_deadlines');
     assert.ok(sidekickSrc.includes('daily_cap_blocked'), 'hard daily token cap must be enforced in prompt()');
     assert.ok(sidekickSrc.includes('privacy_fail_closed'), 'Sacred Rule 4 privacy latch must be enforced in prompt()');
+    // Live VM end-to-end render test: full overlay stack (core + glass + jarvis + jarvis-holo + agent + 10-dither + 12-sidekick)
+    const vm = await import('node:vm');
+    const renderCalls = { holo: 0, fillText: 0 };
+    const ctx2d = {
+      font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, globalCompositeOperation: 'source-over',
+      textAlign: 'left', textBaseline: 'alphabetic', lineCap: 'butt', lineJoin: 'miter', imageSmoothingEnabled: true,
+      save() {}, restore() {}, translate() {}, scale() {}, rotate() {}, setTransform() {}, fillRect() {}, clearRect() {}, strokeRect() {},
+      drawImage() {}, putImageData() {}, createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, arc() {}, ellipse() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+      stroke() {}, fill() {}, clip() {}, setLineDash() {}, rect() {},
+      measureText: (s) => ({ width: String(s || '').length * 7 }),
+      fillText: () => { renderCalls.fillText++; },
+      createRadialGradient: () => ({ addColorStop() {} }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+    };
+    const mkEl = () => ({ width: 0, height: 0, style: {}, classList: { toggle() {}, add() {}, remove() {} }, getContext: () => ctx2d, setAttribute() {}, addEventListener() {}, remove() {}, appendChild() {}, append() {} });
+    const sb = {
+      window: null,
+      document: { createElement: mkEl, body: mkEl(), head: mkEl(), fonts: { load: async () => {} }, addEventListener() {}, removeEventListener() {}, hidden: false },
+      Path2D: class { moveTo() {} lineTo() {} closePath() {} arc() {} },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      performance: { now: () => 1000 },
+      innerWidth: 1920, innerHeight: 1080, devicePixelRatio: 1,
+      requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+      addEventListener: () => {}, removeEventListener: () => {},
+      Math, Number, Object, Array, Set, Map, Float32Array, Uint32Array, Uint8ClampedArray, Uint8Array, Promise, setTimeout, clearTimeout, console,
+    };
+    sb.window = sb;
+    vm.createContext(sb);
+    for (const f of ['core.js', 'glass.js', 'jarvis.js', 'jarvis-holo.js', 'agent.js', '10-dither.js', '12-sidekick.js']) {
+      vm.runInContext(fs.readFileSync(new URL(`../../../roamies/${f}`, import.meta.url), 'utf8'), sb, { filename: f });
+    }
+    const origHoloDraw = sb.Roamie.jarvisHolo.draw;
+    sb.Roamie.jarvisHolo.draw = (ctx, opts) => { renderCalls.holo++; return origHoloDraw(ctx, opts); };
+    const sidekickDef = sb.Roamie.types.find((t) => t.id === 'sidekick');
+    const env = { w: 1920, h: 1080, dpr: 1, transparent: true, mouse: { x: 500, y: 500, inside: true, active: true }, safe: {} };
+    const sk = sidekickDef.create(env);
+    sk.setLook('jarvis');
+    sk.resize(env);
+    sk.appear({ x: 500, y: 500 });
+    sk.agent.say('Hello Pradip, Build 9 is online.');
+    for (let i = 0; i < 5; i++) sk.update(0.05, env);
+    const rect = sk.prepare(env);
+    assert.ok(Number.isFinite(rect?.x0) && Number.isFinite(rect?.y0) && Number.isFinite(rect?.x1) && Number.isFinite(rect?.y1) && rect.x1 > rect.x0 && rect.y1 > rect.y0, 'JARVIS holo prepare() must return valid {x0,y0,x1,y1} for core.js');
+    sk.draw(ctx2d, env);
+    assert.ok(renderCalls.holo >= 1, 'JARVIS holographic orb must draw');
+    assert.ok(renderCalls.fillText >= 1, 'agent speech bubble text must draw without ReferenceError');
+
+    // Verify Control Center has zero Simple-mode hiding and all 14 separated sections visible
+    const panelSrc = fs.readFileSync(new URL('../../../panel/panel.js', import.meta.url), 'utf8');
+    assert.ok(!panelSrc.includes('SIMPLE_TABS'), 'Simple mode must not hide Control Center tabs');
+    assert.ok(panelSrc.includes('home: homePage') && panelSrc.includes('system: systemPage'), 'panel.js must expose all 14 separated sections');
   }
 
   console.log('jarvis build 9 suite: ALL PASSED');

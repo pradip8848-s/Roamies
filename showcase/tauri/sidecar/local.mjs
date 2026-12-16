@@ -2,7 +2,7 @@
 // add (llama.cpp, vLLM, oMLX…). gg-core finds the models and talks to them; this picks the ones Roamies can use and
 // keeps their context window honest.
 import {
-  DEFAULT_LOCAL_ENDPOINTS, LOCAL_API_KEY_PLACEHOLDER, clearRuntimeModels, localAuthStorageKey, parseLocalModelId, probeEndpoint,
+  DEFAULT_LOCAL_ENDPOINTS, LOCAL_API_KEY_PLACEHOLDER, clearRuntimeModels, getModel, localAuthStorageKey, parseLocalModelId, probeEndpoint,
   registerRuntimeModels, toModelInfo,
 } from '@kenkaiiii/gg-core';
 
@@ -18,12 +18,17 @@ export const MIN_CONTEXT = 32_768;
 export const withWindow = (info, contextWindow) => ({ ...info, contextWindow, maxOutputTokens: Math.max(512, Math.min(4096, Math.floor(contextWindow / 4))) });
 
 // A server the user added that doesn't say a model's window (hosted APIs like NVIDIA NIM list only ids) gets Roamies'
-// minimum, not gg-core's 4k guess: fitted to half of 4k, every earlier turn was dropped (#150).
+// minimum, not gg-core's 4k guess: fitted to half of 4k, every earlier turn was dropped (#150). Its models think when the
+// user said they do: servers don't say, so gg-core marks them as not thinking and Effort was stuck at Off (#248).
 /** Models that use tools, seeing images or not: those that don't can still be subagents. `windows`: measured contexts by id. */
 export const toolModels = (probes, windows = new Map()) => probes.filter((p) => p.reachable).flatMap((p) => p.models
   .filter((m) => m.supportsTools)
   .map((m) => {
     const info = toModelInfo(m, p.endpoint);
+    if (m.manual) info.manual = true;
+    if (!info.supportsThinking && p.endpoint.custom && p.endpoint.thinkingModels?.includes(info.id)) {
+      info.supportsThinking = info.thinkingOverride = true;
+    }
     if (m.contextWindowKnown) return info;
     if (windows.has(info.id)) return withWindow(info, windows.get(info.id));
     return p.endpoint.custom ? withWindow(info, MIN_CONTEXT) : info;
@@ -35,11 +40,30 @@ export const localModels = (probes, windows = new Map()) => toolModels(probes, w
 const okServer = (s) => s && typeof s === 'object' && typeof s.id === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(s.id)
   && !BUILT_IN.some((b) => b.id === s.id) && typeof s.label === 'string' && typeof s.baseUrl === 'string';
 
+const validId = (id) => typeof id === 'string' && id.length <= 200 && !/^local\//i.test(id)
+  && /^[a-z0-9_][\w.+@-]*(?:[/:][\w.+@-]+)*$/i.test(id) && !id.split('/').some(part => part === '.' || part === '..');
+const validModels = (models) => Array.isArray(models) && models.length <= 20 && models.every(validId);
+
+// Validate the entire replacement before changing a saved list. Only an empty field clears it.
+export function setAddedModels(saved, id, text) {
+  const server = Array.isArray(saved) && saved.find(x => okServer(x) && x.id === id);
+  if (!server) return { error: 'That server is no longer connected.' };
+  if (typeof text !== 'string' || text.length > 5000) return { error: 'Enter up to 20 model IDs, separated by commas.' };
+  const models = text.trim() ? [...new Set(text.split(',').map(x => x.trim()))] : [];
+  if (!validModels(models)) return { error: 'Check the model IDs. Use up to 20, separated by commas, without spaces in an ID.' };
+  // Keep discovered models, even if the next probe fails or the user also typed their IDs.
+  clearRuntimeModels(m => m.manual && onServer(id)(m) && !models.includes(parseLocalModelId(m.id).rawId));
+  if (models.length) server.models = models; else delete server.models;
+  return { models };
+}
+
 /** Ollama, LM Studio, then the servers the user added (`config.localServers`: { id, label, baseUrl, images }). */
 export const serverList = (saved) => [...BUILT_IN, ...(Array.isArray(saved) ? saved : []).filter(okServer).slice(0, MAX_SERVERS).map((s) => ({
   id: s.id, label: s.label, baseUrl: s.baseUrl, kind: 'custom', custom: true,
   // Off means "let the server say" (llama.cpp reports it), not "never".
   ...(s.images === true ? { supportsImages: true } : {}),
+  ...(validModels(s.models) ? { models: [...new Set(s.models)] } : {}),
+  ...(Array.isArray(s.thinkingModels) ? { thinkingModels: s.thinkingModels.filter((id) => typeof id === 'string') } : {}),
 }))];
 
 /** The server a local model id runs on, from the list. */
@@ -79,6 +103,17 @@ export async function storedKey(auth, id) {
 const onServer = (id) => (m) => m.provider === 'local' && parseLocalModelId(m.id)?.endpointId === id;
 
 /** Takes a server's models out of the Model menu (after it's removed). */
+// Keep the runtime model and saved choice in sync even when the server is offline.
+export function toggleLocalThinking(saved, id) {
+  const endpoint = serverFor(serverList(saved), id), m = getModel(id);
+  if (!endpoint?.custom || !m || !onServer(endpoint.id)(m) || (m.supportsThinking && !m.thinkingOverride)) return false;
+  const server = saved.find((x) => okServer(x) && x.id === endpoint.id);
+  const ids = new Set(endpoint.thinkingModels);
+  if (m.thinkingOverride) ids.delete(id); else ids.add(id);
+  server.thinkingModels = [...ids];
+  registerRuntimeModels([{ ...m, supportsThinking: ids.has(id), thinkingOverride: ids.has(id) }]);
+  return true;
+}
 export const forgetLocal = (id) => clearRuntimeModels(onServer(id));
 
 /**
@@ -91,11 +126,18 @@ export async function connectLocal(auth, server, { save = false, apiKey, windows
   const key = apiKey || await storedKey(auth, server.id);
   const p = await probe(key ? { ...server, apiKey: key } : server, { timeoutMs: 1500 });
   if (!p.reachable) return { ok: false, reason: p.reason ?? 'not running', models: [], all: 0 };
-  const usable = toolModels([p], windows), models = usable.filter((m) => m.supportsImages);
+  // A listed model wins even if it lacks tools or vision; a manual ID cannot override those limits.
+  const listed = new Set(p.models.map(m => m.rawId));
+  const added = server.custom && validModels(server.models) ? [...new Set(server.models)].filter(id => !listed.has(id)).map(rawId => ({
+    rawId, endpointId: server.id, manual: true, supportsTools: true, supportsImages: server.supportsImages === true,
+    supportsThinking: false, contextWindow: MIN_CONTEXT, contextWindowKnown: false,
+  })) : [];
+  const merged = [...p.models, ...added];
+  const usable = toolModels([{ ...p, models: merged }], windows), models = usable.filter((m) => m.supportsImages);
   clearRuntimeModels(onServer(server.id));
   registerRuntimeModels(usable);
   if (save) await auth.setLocalEndpoint(server.id, server.baseUrl, key);
-  return { ok: true, models, text: usable.length - models.length, all: p.models.length };
+  return { ok: true, models, text: usable.length - models.length, all: merged.length };
 }
 
 /** Refreshes every connected server at once; the models of servers not connected leave the menu. → Map id → result. */

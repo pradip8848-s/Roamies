@@ -36,7 +36,7 @@ pub fn uia() -> &'static Uia {
     })
 }
 
-const PROPS: [UIA_PROPERTY_ID; 16] = [
+const PROPS: [UIA_PROPERTY_ID; 18] = [
     UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
     UIA_BoundingRectanglePropertyId,
@@ -53,6 +53,8 @@ const PROPS: [UIA_PROPERTY_ID; 16] = [
     UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsExpandCollapsePatternAvailablePropertyId,
     UIA_IsTextPatternAvailablePropertyId,
+    UIA_AutomationIdPropertyId,
+    UIA_ClassNamePropertyId,
 ];
 
 fn var_bool(v: &VARIANT) -> bool {
@@ -109,6 +111,8 @@ pub struct Node {
     pub name: String,
     pub help: String,
     pub value: String,
+    pub auto_id: String,
+    pub class_name: String,
     pub r: Option<Rect>,
     pub enabled: bool,
     pub focused: bool,
@@ -142,6 +146,8 @@ impl Node {
             name: s(UIA_NamePropertyId),
             help: s(UIA_HelpTextPropertyId),
             value: s(UIA_ValueValuePropertyId),
+            auto_id: s(UIA_AutomationIdPropertyId),
+            class_name: s(UIA_ClassNamePropertyId),
             r,
             enabled: b(UIA_IsEnabledPropertyId),
             focused: b(UIA_HasKeyboardFocusPropertyId),
@@ -296,6 +302,11 @@ impl Tree {
                 }
             }
             let mut item = json!({ "role": role, "label": label.chars().take(80).collect::<String>(), "bounds": f.ints() });
+            if !n.auto_id.is_empty() && n.auto_id != label {
+                item["autoId"] = n.auto_id.chars().take(60).collect::<String>().into();
+            } else if label.is_empty() && !n.class_name.is_empty() {
+                item["className"] = n.class_name.chars().take(48).collect::<String>().into();
+            }
             if !n.password && !n.value.is_empty() {
                 item["value"] = n.value.chars().take(80).collect::<String>().into();
             }

@@ -99,15 +99,23 @@ pub fn grab_window(h: HWND) -> Option<(Shot, RECT)> {
     grab_screen(fr).map(|s| (s, fr))
 }
 
-/// A window's pixels and the area they cover in screen points, or the main display's when `win` is None.
-pub fn pixels_of(win: Option<&Win>) -> Option<(Shot, Rect)> {
+/// A window's pixels and the area they cover in screen points, or a monitor spec ("screen:1".."screen:3"/"screen:cursor"/"screen:front") when `win` is None.
+pub fn pixels_of_spec(win: Option<&Win>, screen_spec: Option<&str>) -> Option<(Shot, Rect)> {
     match win {
         Some(w) => grab_window(hwnd(w.id)).map(|(s, r)| (s, px_to_pt(r))),
         None => {
-            let m = primary();
+            let m = screen_spec
+                .and_then(crate::win::monitor_by_spec)
+                .map(|(_, m)| m)
+                .unwrap_or_else(primary);
             grab_screen(m.px).map(|s| (s, m.pt()))
         }
     }
+}
+
+/// A window's pixels and the area they cover in screen points, or the main display's when `win` is None.
+pub fn pixels_of(win: Option<&Win>) -> Option<(Shot, Rect)> {
+    pixels_of_spec(win, None)
 }
 
 /// Saves the picture shrunk to at most `max` px on its long side (never enlarged): JPEG, or PNG for a .png file.

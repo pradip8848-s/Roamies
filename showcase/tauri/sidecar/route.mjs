@@ -105,7 +105,15 @@ function resolve(word, text, cands, defaults, byWord) {
   let set = provs.length ? cands.filter((c) => provs.includes(c.provider)) : (byWord.get(word) ?? []);
   if (!set.length) return null;
   const low = text.toLowerCase();
-  const exact = set.find((c) => low.includes(String(c.name ?? '').toLowerCase()) || low.includes(String(c.id).toLowerCase()));
+  // The base name is a prefix of its Fast variant. Prefer the most specific match at the same position.
+  let exact, start = Infinity, length = 0;
+  for (const c of set) for (const label of [c.name, c.id]) {
+    if (!label) continue;
+    const at = low.search(new RegExp(`(?<![\\p{L}\\p{N}_])${esc(label.toLowerCase())}(?![\\p{L}\\p{N}_])`, 'u'));
+    if (at >= 0 && (at < start || (at === start && label.length > length))) {
+      exact = c; start = at; length = label.length;
+    }
+  }
   if (exact) return exact;
   if (set.length === 1) return set[0];
   return set.find((c) => c.id === defaults?.[c.provider]) ?? [...set].sort((a, b) => a.id.length - b.id.length)[0];
@@ -129,7 +137,7 @@ export function findModelMention(text, candidates, defaults = {}) {
   for (const m of t.matchAll(re)) {
     const before = t.slice(Math.max(0, m.index - 36), m.index), after = t.slice(m.index + m[0].length, m.index + m[0].length + 24);
     if (!HANDOVER.test(before) || NOT_THE_MODEL.test(after)) continue;
-    const c = resolve(m[0].toLowerCase(), t, candidates, defaults, byWord);
+    const c = resolve(m[0].toLowerCase(), t.slice(m.index), candidates, defaults, byWord);
     if (c) return { provider: c.provider, model: c.id, spec: `${c.provider}:${c.id}`, name: c.name ?? c.id };
   }
   return null;

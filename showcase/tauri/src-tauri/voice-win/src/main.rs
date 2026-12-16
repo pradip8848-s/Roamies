@@ -36,6 +36,7 @@ use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -343,6 +344,10 @@ struct Voice {
     take: u64,
     buf: Arc<Mutex<Vec<f32>>>,
     aec: Arc<Mutex<EchoCanceller>>,
+    /// Speech-gated AEC flag: true ONLY in Phase::Speaking so idle Wake/HandsFree never runs 125 Hz FFTs.
+    aec_active: Arc<AtomicBool>,
+    /// Hangover timestamp for the -52 dBFS RMS pre-gate before Silero/OWW ONNX inferences during quiet Wake.
+    neural_gate_until: f64,
     silero: Option<SileroVad>,
     oww: Option<OpenWakeWord>,
     source: Option<Source>,
@@ -368,6 +373,7 @@ struct Voice {
     wake_cooldown_until: f64,
     wake_retry_at: f64,
     wake_started_at: f64,
+    wake_check_at: Option<f64>,
     wake_drops: usize,
     zombie_retries: usize,
     mic_muted_logged: bool,
@@ -419,6 +425,8 @@ impl Voice {
             take: 0,
             buf: Arc::new(Mutex::new(Vec::new())),
             aec: Arc::new(Mutex::new(EchoCanceller::new())),
+            aec_active: Arc::new(AtomicBool::new(false)),
+            neural_gate_until: 0.0,
             silero: None,
             oww: None,
             source: None,
@@ -441,6 +449,7 @@ impl Voice {
             wake_cooldown_until: 0.0,
             wake_retry_at: 0.0,
             wake_started_at: 0.0,
+            wake_check_at: None,
             wake_drops: 0,
             zombie_retries: 0,
             mic_muted_logged: false,
@@ -712,7 +721,7 @@ impl Voice {
         }
         let health = Arc::new(AudioHealth::new());
         let aec_opt = if self.test_audio.is_none() { Some(self.aec.clone()) } else { None };
-        let sink = Sink::new(self.buf.clone(), self.tx.clone(), aec_opt, health);
+        let sink = Sink::new(self.buf.clone(), self.tx.clone(), aec_opt, self.aec_active.clone(), health);
         let started = match &self.test_audio {
             Some(p) => audio::play_file(p, sink).map_err(|e| MicError::new("failed", e)),
             None => audio::open_mic(sink),
@@ -732,6 +741,7 @@ impl Voice {
     }
 
     fn stop_audio(&mut self) {
+        self.aec_active.store(false, Ordering::Relaxed);
         self.source = None;
         self.mic_muted_logged = false;
     }
@@ -826,8 +836,23 @@ impl Voice {
 
     fn on_audio_chunk(&mut self, v: f64, samples: &[f32]) {
         let now = self.now();
-        let silero_prob = self.silero.as_mut().and_then(|vad| vad.process(samples));
-        if matches!(self.phase, Phase::Wake | Phase::Speaking) {
+        // -52 dBFS RMS pre-gate with 500 ms hangover: skips ~69 ONNX inferences/sec in dead silence
+        // while keeping instant wake/speech onset sensitivity when someone begins speaking.
+        let chunk_rms = if samples.is_empty() {
+            0.0f32
+        } else {
+            (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        if chunk_rms >= 0.0025 {
+            self.neural_gate_until = now + 0.50;
+        }
+        let run_neural = self.phase != Phase::Wake || now <= self.neural_gate_until || self.utter.is_some();
+        let silero_prob = if run_neural {
+            self.silero.as_mut().and_then(|vad| vad.process(samples))
+        } else {
+            self.silero.as_ref().map(|_| 0.0)
+        };
+        if run_neural && matches!(self.phase, Phase::Wake | Phase::Speaking) {
             let allow_oww = self.phase == Phase::Wake
                 || (self.barge_in_mode != BargeInMode::Off && now - self.speaking_started_at >= 0.35);
             if allow_oww {
@@ -859,6 +884,9 @@ impl Voice {
     fn level_reading_with_vad(&mut self, v: f64, now: f64, silero_prob: Option<f32>) {
         let dt = (now - self.last_level).clamp(0.0, 0.1);
         self.last_level = now;
+        if self.phase == Phase::Wake && self.floor.at.is_none() {
+            log("wake: receiving audio");
+        }
         let energy_voice = self.floor.is_voice(v, now);
         // When Silero VAD v5 is loaded, fuse neural speech probability with energy gating to reject clicks/fans/music.
         let voice = match silero_prob {
@@ -964,6 +992,10 @@ impl Voice {
             o.reset();
         }
         self.phase = Phase::Speaking;
+        if let Ok(mut aec) = self.aec.lock() {
+            aec.reset();
+        }
+        self.aec_active.store(true, Ordering::Relaxed);
         self.take += 1;
         self.speaking_started_at = now;
         self.barge_run = 0.0;
@@ -973,6 +1005,7 @@ impl Voice {
         if !had_source && keys::mic_allowed() {
             if let Err(e) = self.open_audio() {
                 log(&format!("speaking barge-in mic unavailable: {} ({})", e.detail, e.reason));
+                self.aec_active.store(false, Ordering::Relaxed);
                 self.phase = Phase::Idle;
                 return;
             }
@@ -983,6 +1016,10 @@ impl Voice {
     fn stop_speaking(&mut self, keep_wake_warm: bool) {
         if self.phase != Phase::Speaking {
             return;
+        }
+        self.aec_active.store(false, Ordering::Relaxed);
+        if let Ok(mut aec) = self.aec.lock() {
+            aec.reset();
         }
         let now = self.now();
         self.barge_run = 0.0;
@@ -1037,6 +1074,7 @@ impl Voice {
     }
 
     fn trigger_barge_in(&mut self, trigger: &str, now: f64) {
+        self.aec_active.store(false, Ordering::Relaxed);
         emit(json!({ "type": "barge_in", "trigger": trigger }));
         // Retain last 400ms pre-roll for voice barge-in, or 200ms after wake word so trailing command starts cleanly.
         let keep_secs = if trigger == "wake" { 0.20 } else { BARGE_PREROLL };
@@ -1173,6 +1211,7 @@ impl Voice {
         self.wake_cooldown_until = 0.0;
         if matches!(self.phase, Phase::Wake | Phase::Speaking) && self.source.is_some() {
             let from_speaking = self.phase == Phase::Speaking;
+            self.aec_active.store(false, Ordering::Relaxed);
             self.buf.lock().unwrap().clear();
             if let Some(s) = self.silero.as_mut() {
                 s.reset();
@@ -1300,6 +1339,7 @@ impl Voice {
 
     fn start_wake(&mut self, now: f64) {
         self.wake_started_at = now;
+        self.wake_check_at = Some(now + 10.0);
         self.phase = Phase::Wake;
         self.take += 1;
         self.best.clear();
@@ -1354,6 +1394,12 @@ impl Voice {
     // Reads each thing said quickly (early 0.65s + mid 1.45s streaming probes for continuous speech),
     // and keeps only the last moment of sound while nobody talks.
     fn tick_wake(&mut self, now: f64) {
+        if self.wake_check_at.is_some_and(|at| now >= at) {
+            self.wake_check_at = None;
+            if self.utter.is_none() {
+                log(if self.floor.at.is_none() { "wake: no audio frames after 10 s" } else { "wake: audio arriving, no speech detected in 10 s" });
+            }
+        }
         let quiet = now - self.voice_at >= WAKE_PAUSE;
         if let Some(start) = self.utter {
             let elapsed = now - self.utter_at;
@@ -1362,6 +1408,7 @@ impl Voice {
                 let early_due = !self.early_wake_read && elapsed >= 0.65;
                 let mid_due = self.early_wake_read && !self.mid_wake_read && elapsed >= 1.45;
                 if final_due || early_due || mid_due {
+                    self.wake_check_at = None;
                     if final_due {
                         self.utter_read = true;
                     } else if early_due {
@@ -1369,13 +1416,18 @@ impl Voice {
                     } else {
                         self.mid_wake_read = true;
                     }
-                    if let Some(engine) = &self.engine {
-                        let audio = {
-                            let buf = self.buf.lock().unwrap();
-                            buf[start.min(buf.len())..].to_vec()
-                        };
-                        self.wake_reading = engine.send(Job { take: self.take, audio, last: false, wake: true }).is_ok();
-                        return;
+                    if self.oww.is_none() {
+                        if let Some(engine) = &self.engine {
+                            let audio = {
+                                let buf = self.buf.lock().unwrap();
+                                let start_idx = start.min(buf.len());
+                                buf[start_idx..].to_vec()
+                            };
+                            self.wake_reading = engine.send(Job { take: self.take, audio, last: false, wake: true }).is_ok();
+                            return;
+                        }
+                    } else {
+                        self.utter_read = true;
                     }
                 }
             }
@@ -1433,7 +1485,14 @@ impl Voice {
         self.wake_reading = false;
         let scan = self.wake.scan(&text);
         let Some(rest) = scan.rest else {
-            if !text.is_empty() {
+            if text.is_empty() {
+                // Repeated background peaks can prevent a full pause forever after an empty read (upstream v0.1.64).
+                self.utter = None;
+                self.utter_read = false;
+                self.early_wake_read = false;
+                self.mid_wake_read = false;
+                log("wake: no words in audio, listening again");
+            } else {
                 log(&format!("wake: heard {} words, not the phrase", wake::tokens(&text).len()));
             }
             return;
@@ -1477,9 +1536,13 @@ impl Voice {
                 Some("mic") => {
                     let id = msg.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
                     log(&format!("mic: {}", id.as_deref().unwrap_or("default")));
-                    *audio::CHOSEN.lock().unwrap() = id;
-                    self.stop_wake(); // wake listening starts again on the new mic
-                    self.stop_speaking(false);
+                    let mut chosen = audio::CHOSEN.lock().unwrap();
+                    if *chosen != id {
+                        *chosen = id;
+                        drop(chosen);
+                        self.stop_wake(); // wake listening starts again on the new mic
+                        self.stop_speaking(false);
+                    }
                 }
                 Some("wake") => self.set_wake(msg.get("on").and_then(Value::as_bool) == Some(true)),
                 Some("wake_name") => {
@@ -1673,7 +1736,8 @@ fn main() {
         "open_wake_word": voice.oww.is_some()
     }));
     loop {
-        let quit = match rx.recv_timeout(Duration::from_millis(16)) {
+        let wait_ms = if matches!(voice.phase, Phase::Idle | Phase::Wake) { 32 } else { 16 };
+        let quit = match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(ev) => {
                 let mut quit = voice.handle(ev);
                 while let Ok(ev) = rx.try_recv() {
@@ -2297,6 +2361,26 @@ mod tests {
         v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.25, Some(0.90));
         v.level_reading_with_vad(0.80, now + REVERB_SETTLE + 0.35, Some(0.90));
         assert!(v.spoke, "sustained speech after reverb settle must mark spoke=true");
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn a_noisy_empty_read_cannot_block_the_next_wake_phrase() {
+        let (mut v, jobs, wav) = voice();
+        wake_cmd(&mut v, "wake", true);
+        v.tick();
+        let take = v.take;
+        v.handle(Ev::Cmd(json!({ "cmd": "mic", "id": "" })));
+        assert_eq!(v.phase, Phase::Wake, "restoring the same mic must not restart the stream");
+        assert_eq!(v.take, take);
+        let job = heard_something(&mut v, &jobs);
+        v.on_wake_text(job.take, String::new());
+        v.level_reading(0.52, 1.0);
+        v.level_reading(0.91, 1.25);
+        v.tick_wake(2.0);
+        let next = jobs.try_recv().expect("a new voice gets a read without a prior quiet gap");
+        v.on_wake_text(next.take, "Hey Roamies, what time is it".into());
+        assert_eq!(v.phase, Phase::HandsFree);
         let _ = std::fs::remove_file(wav);
     }
 }

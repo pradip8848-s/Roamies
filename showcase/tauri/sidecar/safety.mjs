@@ -13,12 +13,15 @@ export const SAFE = 'safe', ASK = 'ask', BLOCK = 'block';
 const verdict = (level, reason = '') => ({ level, reason });
 
 // Secrets: keys, tokens, passwords, browser cookies and the keychain. Never read, never sent anywhere.
+// Private keys often end in .key, and so do Keynote presentations: that is its own rule, so a real presentation can
+// pass it (and no other) in one plain kind of command (see keynoteArgs).
+const KEY_FILE = /\.key$/i;
 const SECRET = [
   /(^|\/)\.ssh(\/|$)/, /(^|\/)\.gnupg(\/|$)/, /(^|\/)\.aws(\/|$)/, /(^|\/)\.azure(\/|$)/, /(^|\/)\.kube\/config$/,
   /(^|\/)\.docker\/config\.json$/, /(^|\/)\.netrc$/, /(^|\/)\.npmrc$/, /(^|\/)\.pypirc$/, /(^|\/)\.git-credentials$/,
-  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.config\/gcloud(\/|$)/, /(^|\/)\.gg\/auth\.json$/, /(^|\/)Roamies\/Data\/secrets\.json$/i, /(^|\/)Roamies\/Data\/\.jarvis-memory\.key$/i, /(^|\/)\.tauri(\/|$)/,
+  /(^|\/)\.config\/gh(\/|$)/, /(^|\/)\.config\/gcloud(\/|$)/, /(^|\/)\.gg\/(?:mcp-)?auth\.json$/, /(^|\/)Roamies\/Data\/secrets\.json$/i, /(^|\/)Roamies\/Data\/\.jarvis-memory\.key$/i, /(^|\/)Roamies\/Data\/jarvis-auth\.bin$/i, /(^|\/)\.tauri(\/|$)/,
   /(^|\/)Library\/Keychains(\/|$)/, /(^|\/)Library\/Cookies(\/|$)/, /\/(Cookies|Login Data|Web Data)(-journal)?$/,
-  /(^|\/)\.env(\.[\w-]+)?$/, /\.(pem|p12|pfx|key|keystore|jks)$/i, /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/,
+  /(^|\/)\.env(\.[\w-]+)?$/, /\.(pem|p12|pfx|keystore|jks)$/i, KEY_FILE, /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/,
   /(^|\/)\.(bash|zsh|fish)_history$/, /(^|\/)\.zsh_sessions(\/|$)/,
   /(^|\/)AppData\/(Roaming\/Microsoft\/(Credentials|Protect|Crypto)|Local\/Microsoft\/Credentials)(\/|$)/i, /\/(User Data|Profiles)\/.*\/(Cookies|Login Data|logins\.json|key4\.db)$/i,
   // Linux: GNOME's keyring and KDE's wallet, pass, the NSS certificate store and Firefox's saved logins and cookies.
@@ -75,6 +78,41 @@ function realOf(abs, depth = 0) {
 // Windows puts a drive on a /-path (/tmp → D:/tmp) and may change letter case: that's the same path, not a link.
 const samePath = (a, b) => { const k = (p) => (process.platform === 'win32' ? p.replace(/^[a-z]:(?=\/)/i, '').toLowerCase() : p); return k(a) === k(b); };
 const bothOf = (abs) => { const r = realOf(abs); return samePath(r, abs) ? [abs] : [abs, r]; };
+// A Keynote presentation: a zip whose list of files has Keynote's Index/*.iwa in it, or (saved the older way) a folder
+// holding an Index.zip that is such a zip itself, or a non-empty Index/Document.iwa; not links inside it. `inner`: that
+// Index.zip, which may list its .iwa files without Index/. A key never is one: PEM is text, DER and PKCS#12 aren't
+// zips. Reads 4 bytes, the zip's last 64 KB and at most 1 MB of its list. Other apps' data isn't opened to check (macOS
+// privacy prompts), and a file iCloud hasn't downloaded (no blocks on disk yet) isn't fetched just for this.
+function isKeynote(p, inner = false) {
+  let fd;
+  try {
+    if (PRIVATE.some((re) => re.test(p))) return false;
+    const st = fs.statSync(p), has = (n) => { try { const s = fs.lstatSync(path.join(p, n)); return s.isFile() && s.size > 0; } catch { return false; } };
+    const folder = (n) => { try { return fs.lstatSync(path.join(p, n)).isDirectory(); } catch { return false; } };
+    if (st.isDirectory()) return !inner && (has('Index.zip') && isKeynote(path.join(p, 'Index.zip'), true) || folder('Index') && has('Index/Document.iwa'));
+    if (!st.isFile() || (process.platform === 'darwin' && st.blocks === 0)) return false;
+    fd = fs.openSync(p, 'r');
+    const head = Buffer.alloc(4);
+    if (fs.readSync(fd, head, 0, 4, 0) < 4 || head.readUInt32LE(0) !== 0x04034b50) return false;
+    const n = Math.min(st.size, 65_557), tail = Buffer.alloc(n);
+    fs.readSync(fd, tail, 0, n, st.size - n);
+    const end = tail.lastIndexOf(Buffer.from('PK\x05\x06', 'latin1'));
+    if (end < 0 || end + 22 > n) return false;
+    let size = tail.readUInt32LE(end + 12), at = tail.readUInt32LE(end + 16);
+    if ((size === 0xffffffff || at === 0xffffffff) && end >= 20 && tail.readUInt32LE(end - 20) === 0x07064b50) { // zip64: over 4 GB
+      const z = Buffer.alloc(56);
+      if (fs.readSync(fd, z, 0, 56, Number(tail.readBigUInt64LE(end - 12))) < 56 || z.readUInt32LE(0) !== 0x06064b50) return false;
+      size = Number(z.readBigUInt64LE(40)); at = Number(z.readBigUInt64LE(48));
+    }
+    const list = Buffer.alloc(Math.min(size, 1 << 20)), got = list.length ? fs.readSync(fd, list, 0, list.length, at) : 0;
+    for (let i = 0; i + 46 <= got && list.readUInt32LE(i) === 0x02014b50;) {
+      const len = list.readUInt16LE(i + 28);
+      if ((inner ? /^(Index\/)?[^/]+\.iwa$/ : /^Index\/.+\.iwa$/).test(list.toString('latin1', i + 46, i + 46 + len))) return true;
+      i += 46 + len + list.readUInt16LE(i + 30) + list.readUInt16LE(i + 32);
+    }
+    return false;
+  } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 
 // Buttons that delete, pay, send or sign out: Sidekick needs the user's yes before clicking one,
 // even if it was asked to "show" it. Kept in sync with RISKY in hands/main.swift.
@@ -164,7 +202,8 @@ export function splitCommand(cmd) {
   return out;
 }
 
-const words = (s) => (s.match(/"(?:\\.|[^"\\])*\\?"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^(['"])([\s\S]*)\1$/, '$2'));
+const WORD = /"(?:\\.|[^"\\])*\\?"|'[^']*'|\S+/g;
+const words = (s) => (s.match(WORD) ?? []).map((w) => w.replace(/^(['"])([\s\S]*)\1$/, '$2'));
 // Skip env assignments and wrappers to find the program that really runs. `assigns`: it sets environment variables
 // for it (PAGER=, MANPAGER=, GIT_EXTERNAL_DIFF= and the like can make a read-only program run another one).
 function program(ws) {
@@ -219,8 +258,8 @@ const READ_ONLY = new Set([
   'ps', 'pgrep', 'top', 'vm_stat', 'sysctl', 'system_profiler', 'ioreg', 'pmset', 'defaults', 'networksetup', 'scutil', 'ifconfig',
   'sw_vers', 'arch', 'nproc', 'env', 'printenv', 'true', 'false', 'test', 'seq', 'expr', 'bc', 'md5', 'shasum', 'cksum', 'xxd', 'od',
   'man', 'tldr', 'git', 'npm', 'node', 'python3', 'python', 'brew', 'cargo', 'rustc', 'go', 'java', 'ruby', 'pip', 'pip3',
-  // Safe native Windows read-only diagnostics
-  'ipconfig', 'netstat', 'tasklist', 'where', 'systeminfo', 'ver', 'chcp', 'arp', 'nslookup', 'ping', 'winget',
+  // Safe native Windows read-only diagnostics (winget/ipconfig gated by READ_ONLY_SUB; ping/nslookup ask to stop DNS exfil)
+  'ipconfig', 'netstat', 'tasklist', 'where', 'systeminfo', 'ver', 'chcp', 'arp', 'winget',
 ]);
 // For tools that change things depending on the subcommand, these subcommands only look.
 const READ_ONLY_SUB = {
@@ -236,6 +275,53 @@ const READ_ONLY_SUB = {
   winget: /^(list|search|show|--version|-v|--info)\b/i,
   ipconfig: /^($|\/all$|\/displaydns$)/i,
 };
+
+// Keynote presentations (#251). The one kind of line a .key may pass in: ls, mv, cp, ditto, open, stat, file or mdls,
+// then words split by plain spaces, each only letters, digits, marks and . _ / - (a ~/ or a drive like C:/ in front),
+// or that quoted whole ('...' or "...", where a space may be too, and in "..." an apostrophe), then 2>&1 or 2>/dev/null.
+// So no $ ` ( ) { } [ ] * ? ! \ % # = ; & | < > or quotes glued to a word: what is written is what the shell passes,
+// and anything else with a .key in it goes by the rules as before.
+const KEYNOTE_LINE = /^(?:ls|mv|cp|ditto|open|stat|file|mdls)(?: +(?:~\/[\p{L}\p{N}\p{M}_.\/-]*|(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/-]+|'(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ -]+'|"(?:[A-Za-z]:\/)?[\p{L}\p{N}\p{M}_.\/ '-]+"))*(?: +2>(?:&1|\/dev\/null))*$/u;
+// In a KEYNOTE_LINE, the arguments (by index) that may pass the .key rule: each word naming a .key, written as a full
+// path (from /, an unquoted ~/ or a drive on Windows; no .., no // as a network share starts) that ends in .key, must
+// be a Keynote presentation, as must where it really leads. mv, cp and ditto: every name is a full path, only plain
+// flags, never from a key; a .key last name (written to) only when every name before it is a presentation, and it is
+// one too or a new name. No flag that reads a file as names or data, or writes one (file -f -m -M -C, open --stdin
+// --stdout --stderr, a .key after mdls -plist). If any of that fails, none pass.
+function keynoteArgs(name, args, text, home) {
+  const none = new Set(), raw = (text.match(WORD) ?? []).slice(1);
+  if (raw.length !== args.length) return none;
+  const unq = (w) => w.replace(/^(['"])([\s\S]*)\1$/, '$2');
+  const full = (w) => { const s = unq(w); return !/(^|\/)\.\.(\/|$)/.test(s) && !s.startsWith('//') && (s.startsWith('/') || process.platform === 'win32' && /^[a-z]:\//i.test(s) || s === w && s.startsWith('~/')); };
+  const all = (x) => bothOf(norm(x, home)), keyish = (x) => KEY_FILE.test(x) || all(x).some((n) => KEY_FILE.test(n));
+  const other = (x) => SECRET.some((re) => re !== KEY_FILE && re.test(x)) || all(x).some((n) => SECRET.some((re) => re !== KEY_FILE && (re.test(rel(n, home)) || re.test(n))));
+  const isPres = (x) => !other(x) && all(x).every((n) => isKeynote(n));
+  const fresh = (x) => all(x).every((n) => { try { fs.lstatSync(n); return false; } catch (e) { return e.code === 'ENOENT'; } });
+  const copy = ['mv', 'cp', 'ditto'].includes(name);
+  if (raw.some((w, k) => name === 'file' && /^-(-(files-from|magic-file|compile)$|[^-]*[fmMC])/.test(w) || name === 'open' && /^--std(in|out|err)$/.test(w)
+    || name === 'mdls' && /^--?p/.test(w) && k + 1 < raw.length && keyish(unq(raw[k + 1])))) return none;
+  const files = raw.flatMap((w, i) => (w.startsWith('-') || /^2>/.test(w) ? [] : [[i, unq(w)]]));
+  if (copy && (files.length < 2 || raw.some((w) => (w.startsWith('-') ? !/^-[RrafinpvV]+$/.test(w) : !/^2>/.test(w) && !full(w))))) return none;
+  const ok = new Set(), [last, into] = [files.at(-1), files.length ? norm(files.at(-1)[1], home) : ''];
+  for (const [i, x] of files) {
+    if (!keyish(x)) continue;
+    if (!full(raw[i]) || !KEY_FILE.test(x)) return none;
+    const target = copy && i === last[0];
+    if (target && !files.slice(0, -1).every(([, y]) => KEY_FILE.test(y) && isPres(y))) return none;
+    if (!isPres(x) && !(target && !other(x) && fresh(x))) return none;
+    ok.add(i);
+  }
+  // Moved or copied into a folder, each keeps its name there: never over a key. ditto puts a folder's contents into a
+  // folder that is there already, so which files it overwrites can't be told from the names.
+  const isDir = (n) => { try { return fs.statSync(n).isDirectory(); } catch { return false; } };
+  if (copy && ok.size && isDir(into)) {
+    for (const [, x] of files.slice(0, -1)) {
+      const n = path.join(into, path.basename(norm(x, home)));
+      if (name === 'ditto' && isDir(norm(x, home)) || KEY_FILE.test(n) && !fresh(n) && !isPres(n)) return none;
+    }
+  }
+  return ok;
+}
 
 function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   const ws = words(text);
@@ -264,7 +350,7 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (pipeIn && SHELLS.has(name)) return verdict(BLOCK, `piping into \`${name}\` runs code that hasn't been checked (like a downloaded script).`);
   if (SHELLS.has(name) && /(^|\s)-(c|e)\b/.test(joined) && !READ_ONLY_SUB[name]?.test(joined)) {
     const inner = joined.replace(/^.*?-(c|e)\s+/, '');
-    const v = classifyCommand(inner, home, { cwd, own: opts.own });
+    const v = classifyCommand(inner, home, { cwd, own: opts.own, depth: opts.depth + 1, notShell: !/^(sh|bash|zsh|dash|ksh|fish|csh|tcsh)$/.test(name), nested: true });
     return v.level === SAFE ? verdict(ASK) : v;
   }
   if (['eval', 'source', '.'].includes(name)) return verdict(ASK);
@@ -287,10 +373,12 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   if (name === 'mv' && args.filter((a) => !a.startsWith('-')).some((t) => { const a = norm(t, home); return a === home || a === '/' || path.dirname(a) === '/'; })) return verdict(BLOCK, '`mv` of your whole home folder or a system folder would break the Mac.');
   if (name === 'git' && /\bpush\b.*(\s--force\b|\s-f\b|\s\+)/.test(joined)) return verdict(ASK, 'Force-pushing can erase work on the remote.');
   if (name === 'npm' && /\b(publish|unpublish|deprecate|owner|token|adduser|login)\b/.test(joined)) return verdict(ASK);
+  // A Keynote presentation passes the .key rule only (here and below), where keynoteArgs says so.
+  const keynote = opts.keynote ? keynoteArgs(name, args, text, home) : new Set();
   // Walking the whole home folder (find ~, grep -r ~, du ~) trips macOS privacy prompts for Music, Photos, iCloud and other apps.
   if (['find', 'fd', 'grep', 'egrep', 'rg', 'ag', 'du', 'tree', 'ls'].includes(name)) {
     const recursive = name === 'find' || name === 'fd' || name === 'rg' || name === 'ag' || name === 'tree' || name === 'du' || /(^|\s)-[a-zA-Z]*[rR]/.test(joined);
-    for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
+    for (const a of pathArgs.filter((x, i) => !x.startsWith('-') && !keynote.has(i))) {
       if (/^\$(HOME|\{HOME\})/.test(a)) { const v = checkRead(a.replace(/^\$\{?HOME\}?/, '~'), home, { recursive }); if (v.level !== SAFE) return verdict(v.level, v.reason); continue; }
       if (!/^[~/.]/.test(a)) continue;
       const v = checkRead(a, home, { recursive });
@@ -300,11 +388,12 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
   }
   // Any path that looks like a secret, in any command, means no: also where a symlink leads, and every file a
   // wildcard would match (~/.ss*/id_* matches no rule as written, but the shell turns it into ~/.ssh/id_rsa).
-  for (const a of pathArgs) {
+  for (const [i, a] of pathArgs.entries()) {
     if (!/[/~.]/.test(a) || a.startsWith('-') && !a.includes('=')) continue;
     const t = a.includes('=') ? a.split('=').slice(1).join('=') : a;
     if (/^[a-z]+:\/\//i.test(t)) continue;
-    const isSecret = (x) => bothOf(norm(x, home)).some((n) => SECRET.some((re) => re.test(rel(n, home)) || re.test(n))) || SECRET.some((re) => re.test(x));
+    const rules = keynote.has(i) ? SECRET.filter((re) => re !== KEY_FILE) : SECRET;
+    const isSecret = (x) => bothOf(norm(x, home)).some((n) => rules.some((re) => re.test(rel(n, home)) || re.test(n))) || rules.some((re) => re.test(x));
     if (isSecret(t)) return verdict(BLOCK, `${t} holds passwords or keys, so I never touch it.`);
     if (/[*?[]/.test(t)) {
       const hits = globHits(t, home, cwd);
@@ -312,6 +401,8 @@ function checkSimple(text, pipeIn, home, cwd = home, opts = {}) {
       if (hits.some(isSecret)) return verdict(BLOCK, `${t} matches files with passwords or keys, so I never touch it.`);
     }
   }
+  // mdls -plist FILE writes that file (-plist - writes to the screen).
+  if (keynote.size && name === 'mdls' && args.some((a, k) => /^--?p/.test(a) && args[k + 1] !== '-')) return verdict(ASK, '`mdls -plist` writes a file.');
   // Making folders is like write_file making a new file: fine where writing is, a yes elsewhere, never where it's blocked.
   if (name === 'mkdir') {
     for (const a of pathArgs.filter((x) => !x.startsWith('-'))) {
@@ -348,6 +439,638 @@ function globHits(t, home, cwd) {
   } catch { return null; }
 }
 
+// ---------- names the shell builds ----------
+// A secret's name can be written so no rule above sees it while the shell still builds it: split by quotes
+// (server.ke''y), a backslash or line continuation, $'..' escapes, a variable or command that is empty or unset
+// (server.ke${NOPE}y), braces, a zsh group, xargs -I. builtSecret reads each word the way the shell does (comments, line
+// continuations, quotes, nesting, here-documents) and blocks a word built from more than plain text when it becomes a
+// secret, or when its written text plus what its gaps are known to give spells one. A gap whose value can't be known
+// ($f, $(date)) stands for nothing: it never supplies letters, so "$a.$b" or v$MAJOR.$MINOR keep the verdict of the
+// rules above. Known values: text set earlier in the line (X=.k, printf -v X), ${X:-default}, the text of $(..), what
+// echo pipes into xargs -I, and HOME. Wildcards are only blocked when they match a secret on disk. Upper case counts
+// as lower case (the Mac disk ignores case).
+
+// The fixed text each SECRET rule needs, in lower case: [text, before, after]. before '/': at the start of a name;
+// after '$': at the end, '/': at the end or before a /, 'env': at the end or before .name (.env.local).
+const SECRET_TEXT = [
+  ...['.ssh', '.gnupg', '.aws', '.azure', '.config/gh', '.config/gcloud', '.tauri', 'library/keychains', 'library/cookies', '.zsh_sessions',
+    '.local/share/keyrings', '.local/share/kwalletd', '.password-store', '.pki', 'appdata/roaming/microsoft/credentials',
+    'appdata/roaming/microsoft/protect', 'appdata/roaming/microsoft/crypto', 'appdata/local/microsoft/credentials'].map((t) => [t, '/', '/']),
+  ...['.kube/config', '.docker/config.json', '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.gg/auth.json', 'roamies/data/secrets.json',
+    '.bash_history', '.zsh_history', '.fish_history', ...['rsa', 'ed25519', 'ecdsa', 'dsa'].flatMap((k) => [`id_${k}`, `id_${k}.pub`])].map((t) => [t, '/', '$']),
+  // Browser files, as main's rules have them: Cookies, Login Data and Web Data written with a / before them and in
+  // that case (so a curl cookie jar or "cookies$x" keeps main's verdict); the rest only in a browser profile folder.
+  ...['Cookies', 'Cookies-journal', 'Login Data', 'Login Data-journal', 'Web Data', 'Web Data-journal'].map((t) => [t, '//', '$', { cs: true }]),
+  ...['cookies', 'login data', 'logins.json', 'key4.db'].map((t) => [t, '/', '$', { need: /(user data|profiles|\.mozilla)\// }]),
+  ...['cookies.sqlite', 'cert9.db'].map((t) => [t, '/', '$', { need: /\.mozilla\// }]),
+  ['.env', '/', 'env'], ...['.pem', '.p12', '.pfx', '.key', '.keystore', '.jks'].map((t) => [t, '', '$']),
+];
+
+// Incomplete analysis must block: ordinary confirmation can be disabled.
+const CAP = { depth: 16, nest: 200, words: 5000, parts: 4096, ms: 400, input: 16384, expanded: 262144 };
+const incomplete = () => verdict(BLOCK, 'I could not check the whole command safely. Use shorter, simpler commands.');
+// A gap that can be any run of digits ($((x+1)), $SHLVL, seq): this mark in its hint.
+const DIGITS = '\u0002';
+// Values the shell always knows, used as hints: from the environment, and what $0, $SHELL and the like hold in sh,
+// bash and zsh. A hint only adds letters a gap may give; the gap can still stand for nothing.
+const ENV_HINT = new Set(['SHELL', 'USER', 'LOGNAME', 'OSTYPE', 'TERM', 'HOSTTYPE', 'MACHTYPE', 'LANG', 'TERM_PROGRAM', 'TMPDIR', 'HOSTNAME', 'HOST', 'PATH']);
+const SHELL_KNOWN = { '-': ['hB', 'himBH', 'hBc', '569JNRXZghiklms'], VENDOR: ['apple', 'pc', 'unknown'], CPUTYPE: ['arm64', 'x86_64', 'aarch64'], SHELL: ['/bin/sh', '/bin/bash', '/bin/zsh'], 0: ['sh', 'bash', 'zsh', '-sh', '-bash', '-zsh'], ZSH_NAME: ['zsh', 'sh'], BASH: ['/bin/bash'],
+  OSTYPE: ['darwin', 'linux-gnu', 'linux', 'msys', 'cygwin'], HOSTTYPE: ['x86_64', 'arm64', 'aarch64'] };
+const DIGIT_VARS = new Set(['SHLVL', 'RANDOM', 'SRANDOM', 'LINENO', 'SECONDS', 'EPOCHSECONDS', 'UID', 'EUID', 'GID', 'PPID', 'BASHPID', 'HISTCMD', 'COLUMNS', 'LINES', 'OPTIND', '$', '?', '#', '!']);
+const fromLine = (n, ctx) => !!ctx.vals?.get(n)?.length || (n === '_' && !!ctx.under);
+const valuesOf = (n, ctx) => {
+  const values = [...(ctx.vals?.get(n) ?? []), ...(n === '_' && ctx.under ? [ctx.under] : []), ...(ENV_HINT.has(n) && process.env[n] ? [process.env[n]] : []), ...(Object.hasOwn(SHELL_KNOWN, n) ? SHELL_KNOWN[n] : []), ...(DIGIT_VARS.has(n) ? [DIGITS] : [])];
+  for (const value of values) charge(ctx, value.length + 1);
+  return values;
+};
+class TooBig extends Error {}
+// Charge shared work before substitutions, joins and products, including recursive calls.
+function charge(ctx, size) {
+  if (size > ctx.budget.left) throw new TooBig('expansion');
+  ctx.budget.left -= size;
+}
+const tick = (ctx) => { if (Date.now() > ctx.until) throw new TooBig('time'); };
+
+// The states of `spells`: P1 a name may start here, P0 it may not, M<k> the first k letters are matched, D<s> all of it
+// is matched and s says what may follow (see `after`).
+const endStates = (after) => (after === '$' ? ['e'] : after === '/' ? ['n', 'f'] : ['0', '1', '2']);
+const firstEnd = (after) => endStates(after)[0];
+function afterEnd(after, s, c) {
+  if (after === '$') return null;
+  if (after === '/') return s === 'f' || c === '/' ? 'f' : null;
+  if (s === '0') return c === '.' ? '1' : null;
+  return /[\w-]/.test(c) ? '2' : null;
+}
+
+// Can these parts ({ c } a written letter, { gap, hint }) spell `text` where its rule allows? Every letter of it is
+// written in the word or comes from one gap whose known text holds it ($(echo .key), ${X:-.k}, X=.k earlier); any
+// other gap stands for nothing at that place.
+function spells(parts, [text, before, after], ctx, needW = false) {
+  const L = text.length;
+  let st = new Set([before === '//' ? 'P0' : 'P1']);
+  for (const it of parts) {
+    tick(ctx);
+    const nx = new Set();
+    for (const s0 of st) {
+      // A state ending in w: a written letter is part of the name matched so far.
+      const w = s0.endsWith('w') ? 'w' : '', s = w ? s0.slice(0, -1) : s0;
+      const reach = (k, ww) => { if (k < L) nx.add(`M${k}${ww}`); else for (const x of it.gap ? endStates(after) : [firstEnd(after)]) nx.add(`D${x}${ww}`); };
+      // A gap gives text its hint holds, or one digit when it can be any number ($$, $RANDOM, $((n+1))).
+      const fromGap = (k) => { for (let m = k + 1; it.hint && m <= L && (it.hint.includes(text.slice(k, m)) || (it.digits && m === k + 1 && /\d/.test(text[k]))); m++) reach(m, w); };
+      if (s[0] === 'P') {
+        if (it.gap) { nx.add(/[/=]/.test(it.hint) ? 'P1' : s); fromGap(0); }
+        else { nx.add(!before || it.c === '/' || (it.c === '=' && before !== '//') ? 'P1' : 'P0'); if ((s === 'P1' || !before) && it.c === text[0]) reach(1, 'w'); }
+      } else if (s[0] === 'M') {
+        const k = parseInt(s.slice(1), 10);
+        if (it.gap) { nx.add(s0); fromGap(k); }
+        else if (it.c === text[k]) reach(k + 1, 'w');
+      } else if (it.gap) { for (const x of endStates(after)) if (x >= s[1]) nx.add(`D${x}${w}`); }
+      else { const x = afterEnd(after, s[1], it.c); if (x) nx.add(`D${x}${w}`); }
+    }
+    if (!nx.size) return false;
+    st = nx;
+  }
+  return [...st].some((s) => s[0] === 'D' && (after !== 'env' || s[1] !== '1') && (!needW || s.endsWith('w')));
+}
+
+// The index of what closes the quote, $(, ${, $[, $'', (, { or ` at s[i] (quotes and nesting inside count), or -1.
+function closeOf(s, i, lvl = 0) {
+  if (lvl > CAP.nest) throw new TooBig('nesting');
+  let c = s[i];
+  if (c === '$') {
+    if (s[i + 1] === "'") { for (let j = i + 2; j < s.length; j++) { if (s[j] === '\\') j++; else if (s[j] === "'") return j; } return -1; }
+    c = s[++i];
+  }
+  if (c === "'") return s.indexOf("'", i + 1);
+  const close = { '"': '"', '`': '`', '(': ')', '{': '}', '[': ']' }[c];
+  if (!close) return -1;
+  for (let j = i + 1; j < s.length; j++) {
+    const d = s[j];
+    if (d === '\\') { j++; continue; }
+    if (d === close) return j;
+    const inner = d === '$' && '({['.includes(s[j + 1] || 'x');
+    if (c === '"' || c === '`' ? inner || (c === '"' && d === '`') : inner || d === c || "'\"`".includes(d)) { const e = closeOf(s, j, lvl + 1); if (e < 0) return -1; j = e; }
+  }
+  return -1;
+}
+
+const SHELL_NAMES = /^(sh|bash|zsh|dash|ksh|mksh|yash|ash)$/;
+// The program a command runs, past VAR=value words and wrappers (env, command, busybox...) with their options.
+function leadName(ws) {
+  let i = 0;
+  while (i < ws.length && /^[A-Za-z_]\w*=/.test(ws[i])) i++;
+  while (i < ws.length && WRAPPERS.has(ws[i].split('/').pop())) { i++; while (i < ws.length && /^-|^[A-Za-z_]\w*=/.test(ws[i])) i++; }
+  return (ws[i] ?? '').split('/').pop();
+}
+// The $(..) and `..` inside the text of a here-document the shell expands (its end word not quoted).
+function codeIn(body) {
+  const out = [];
+  for (let k = 0; k < body.length; k++) {
+    if (body[k] === '\\') { k++; continue; }
+    if ((body[k] === '$' && body[k + 1] === '(') || body[k] === '`') { const e = closeOf(body, k); if (e < 0) break; out.push(body.slice(k, e + 1)); k = e; }
+  }
+  return out;
+}
+
+// Shell text as commands of words, each as written (quotes kept; a line continuation inside a word kept too, so the
+// word counts as built): comments, ; & | and new lines, ( ) around commands (only where a command starts: elsewhere a
+// ( is part of the word, like zsh's (a|b) group), redirects and here-documents. A here-document's text is skipped, but
+// its $(..) is read as code, and all of it when it is fed to a shell (sh <<EOF): those are in `.code`. A quote or
+// bracket left open runs to the end.
+function shellSplit(text) {
+  const cmds = [];
+  cmds.code = [];
+  let cmd = [], w = '', inWord = false, docs = [];
+  const endWord = () => { if (inWord) cmd.push(w); w = ''; inWord = false; };
+  const endCmd = () => { endWord(); if (cmd.length) cmds.push(cmd); cmd = []; };
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '\\') { if (text[i + 1] !== '\n' || inWord) { w += text.slice(i, i + 2); inWord = true; } i += 2; continue; }
+    if (c === ' ' || c === '\t' || c === '\r') { endWord(); i++; continue; }
+    if (c === '#' && !inWord) { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (c === '\n' && docs.length) {
+      endCmd(); i++;
+      for (const [end, tabs, quoted, shell] of docs) {
+        const from = i;
+        let to = text.length;
+        while (i < text.length) {
+          const e = text.indexOf('\n', i), line = text.slice(i, e < 0 ? text.length : e);
+          if ((tabs ? line.replace(/^\t+/, '') : line) === end) { to = i; i = e < 0 ? text.length : e + 1; break; }
+          i = e < 0 ? text.length : e + 1;
+        }
+        const body = text.slice(from, to);
+        if (shell) cmds.code.push(body);
+        else if (!quoted) for (const x of codeIn(body)) cmds.push([x]);
+      }
+      docs = []; continue;
+    }
+    if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && !(inWord && /\[[^\]]*$/.test(w))) {
+      const m = /^<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|<>()])+)/.exec(text.slice(i));
+      if (m) {
+        endWord();
+        docs.push([m[2].replace(/['"\\]/g, ''), !!m[1], /['"\\]/.test(m[2]), SHELL_NAMES.test(leadName(cmd))]);
+        i += m[0].length; continue;
+      }
+    }
+    if ((c === '<' || c === '>') && text[i + 1] === '(' && !inWord) {
+      const e = closeOf(text, i + 1);
+      if (e < 0) { w += text.slice(i); inWord = true; break; }
+      w += text.slice(i, e + 1); inWord = true; i = e + 1; continue;
+    }
+    if (c === '<' || c === '>' || (c === '&' && text[i + 1] === '>')) { endWord(); while (i < text.length && '<>&|'.includes(text[i])) i++; continue; }
+    if (c === '\n' || c === ';' || c === '&' || c === '|' || c === ')' || (c === '(' && !inWord && !cmd.length)) { endCmd(); i++; continue; }
+    if ("'\"`(".includes(c) || (c === '$' && "({['\"".includes(text[i + 1] || 'x'))) {
+      const e = closeOf(text, i);
+      if (e < 0) { w += text.slice(i); inWord = true; break; }
+      w += text.slice(i, e + 1); inWord = true; i = e + 1; continue;
+    }
+    w += c; inWord = true; i++;
+  }
+  endCmd();
+  return cmds;
+}
+
+// A shell pattern (*, ?, [..], \x) as tokens: '*', or a test for one letter. null for anything else (extglob, code,
+// a pattern past the limit): the edit is then not worked out and only the value and replacement text count.
+function globTokens(p) {
+  if (p.length > 256 || /[()|$`]/.test(p)) return null;
+  const toks = [];
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '\\') { const d = p[++i] ?? ''; toks.push((x) => x === d); }
+    else if (c === '*') { if (toks[toks.length - 1] !== '*') toks.push('*'); }
+    else if (c === '?') toks.push(() => true);
+    else if (c === '[' && p.indexOf(']', i + 2) > 0) {
+      const e = p.indexOf(']', i + 2), body = p.slice(i + 1, e), neg = /^[!^]/.test(body), set = neg ? body.slice(1) : body;
+      toks.push((x) => {
+        let hit = false;
+        for (let k = 0; k < set.length; k++) {
+          if (set[k + 1] === '-' && k + 2 < set.length) { if (x >= set[k] && x <= set[k + 2]) hit = true; k += 2; } else if (set[k] === x) hit = true;
+        }
+        return hit !== neg;
+      });
+      i = e;
+    } else toks.push((x) => x === c);
+  }
+  return toks;
+}
+// Where the tokens can end a match of s that starts at `from`: one pass over s with every token position at once (no
+// backtracking), so the time is at most s.length x toks.length.
+function globEnds(toks, s, from) {
+  const n = toks.length, ends = [];
+  let on = new Uint8Array(n + 1), nx = new Uint8Array(n + 1);
+  const close = (a) => { for (let t = 0; t < n; t++) if (a[t] && toks[t] === '*') a[t + 1] = 1; };
+  on[0] = 1; close(on);
+  for (let k = from; ; k++) {
+    if (on[n]) ends.push(k);
+    if (k >= s.length) break;
+    nx.fill(0);
+    let any = false;
+    for (let t = 0; t < n; t++) if (on[t]) { if (toks[t] === '*') nx[t] = 1; else if (toks[t](s[k])) nx[t + 1] = 1; else continue; any = true; }
+    if (!any) break;
+    close(nx); [on, nx] = [nx, on];
+  }
+  return ends;
+}
+// What ${X/a/b}, ${X//a/b}, ${X/#a/b}, ${X/%a/b}, ${X#a}, ${X##a}, ${X%a} or ${X%%a} makes of a known value (longest
+// match, as the shell does), or null when that is past the limit (about 2 million steps) or not a plain pattern.
+function editValue(val, op, ctx) {
+  const q = (t) => t.replace(/["']/g, ''), rev = (x) => [...x].reverse().join(''), n = val.length;
+  let m;
+  if ((m = /^(\/\/|\/#|\/%|\/)((?:\\[\s\S]|[^/\\])*)(?:\/([\s\S]*))?$/.exec(op))) {
+    const toks = globTokens(q(m[2])), to = q(m[3] ?? '');
+    if (!toks) return null;
+    if (m[1] === '/#') { const e = globEnds(toks, val, 0).pop(); return e == null ? val : to + val.slice(e); }
+    if (m[1] === '/%') { const e = globEnds([...toks].reverse(), rev(val), 0).pop(); return e == null ? val : val.slice(0, n - e) + to; }
+    if (!toks.length || n * n * toks.length > 4e6) return toks.length ? null : val;
+    let out = '';
+    for (let i = 0; i <= n;) {
+      const e = globEnds(toks, val, i).pop();
+      if (e == null || (e === i && i === n)) { if (i < n) out += val[i]; i++; continue; }
+      charge(ctx, to.length);
+      out += to;
+      if (m[1] === '/') return out + val.slice(e);
+      if (e === i) { if (i < n) out += val[i]; i++; } else i = e;
+    }
+    return out;
+  }
+  if ((m = /^(##?|%%?)([\s\S]*)$/.exec(op))) {
+    const toks = globTokens(q(m[2])), long = m[1].length === 2;
+    if (!toks) return null;
+    const ends = m[1][0] === '#' ? globEnds(toks, val, 0) : globEnds([...toks].reverse(), rev(val), 0);
+    if (!ends.length) return val;
+    const e = long ? ends[ends.length - 1] : ends[0];
+    return m[1][0] === '#' ? val.slice(e) : val.slice(0, n - e);
+  }
+  return null;
+}
+// ${..}: the variable's known values (set earlier in the line, through ${!x} or ${(P)x} too, or always known to the
+// shell), what a replacement or trim makes of them, and any default text.
+function paramHint(inner, ctx) {
+  const m = /^(\([^)]*\))?([=~^!#+]*)([A-Za-z_]\w*|[0-9@*#?$!_-])?([\s\S]*)$/.exec(inner);
+  if (!m) return { hint: inner, env: false };
+  if (m[2] === '#' && m[3] && !m[4]) return { hint: DIGITS, env: true };
+  const vals = m[3] ? valuesOf(m[3], ctx) : [];
+  const via = m[2].includes('!') || /^\([^)]*P/.test(inner) ? vals.flatMap((v) => v.trim().split(/\s+/)).flatMap((x) => valuesOf(x, ctx)) : [];
+  const op = m[4].toLowerCase();
+  charge(ctx, vals.length * op.length);
+  const edits = vals.map((v) => { tick(ctx); return editValue(v, op, ctx); }).filter((x) => x != null);
+  const word = /^(?:\[[^\]]*\])?(?::?[-=+?]|::=)([\s\S]*)$/.exec(m[4])?.[1] ?? '';
+  // Text written in it: a replacement (zsh gives it for an unset X too: ${X/#/y}) and flags (${(j:y:)a}, ${(l:1::y:)X}).
+  const to = /^(?:\/\/|\/#|\/%|\/)(?:\\[\s\S]|[^/\\])*\/([\s\S]*)$/.exec(m[4])?.[1] ?? '', flags = (m[1] ?? '').slice(1, -1);
+  const own = `${word} ${to} ${flags}`.replace(/["'\\]/g, '').trim();
+  const env = !own && !(m[3] && fromLine(m[3], ctx)) && !via.length;
+  return { hint: `${vals.join(' ')} ${via.join(' ')} ${edits.join(' ')} ${own}`.trim(), env };
+}
+
+// A zsh group in a name, (server.ke)y or (a|b): its alternatives, or null when it is something else (a qualifier at
+// the end of a word, code, a nested group).
+const groupAlts = (inner, endsWord) => (!endsWord && /^[^()<>$`\\'"*?[\]{}#;&\s|]+(\|[^()<>$`\\'"*?[\]{}#;&\s|]*)*$/.test(inner) ? inner.split('|') : null);
+const asWritten = (s) => s.replace(/[\s\S]/g, '\\$&');
+
+// What $[..] or $((..)) gives when it is only a number, written in a base or not ([##36]26458 is KEY), else ''.
+function arith(x, ctx) {
+  const m = /^\s*(?:\[#{1,2}(\d+)(?:_\d*)?\]\s*)?(\d+)\s*$/.exec(x), base = m && m[1] ? +m[1] : 10;
+  if (m && base >= 2 && base <= 36) return Number(m[2]).toString(base);
+  // Plain numbers (hex too) and variables set to one number earlier in the line: x=1; $((x+11)), $((++i)), $((0xC)).
+  const num = (n) => { const v = ctx?.vals?.get(n.toLowerCase()) ?? ctx?.vals?.get(n); return v?.length === 1 && /^\s*\d+\s*$/.test(v[0]) ? v[0].trim() : null; };
+  const e = x.length > 80 ? x : x.replace(/(\+\+|--)\s*([A-Za-z_]\w*)/g, (a, op, n) => (num(n) != null ? `(${num(n)}${op[0]}1)` : a))
+    .replace(/([A-Za-z_]\w*)\s*(\+\+|--)/g, (a, n) => num(n) ?? a).replace(/\$?\{?([A-Za-z_]\w*)\}?/g, (a, n) => num(n) ?? a);
+  // Read simple integer expressions without evaluating shell-supplied code.
+  if (e.length > 80) return DIGITS;
+  const tokens = e.match(/0x[0-9a-f]+|\d+|\S/gi) ?? [];
+  let at = 0;
+  const atom = () => {
+    const t = tokens[at++];
+    if (t === '(') { const n = sum(); return tokens[at++] === ')' ? n : NaN; }
+    if (t === '+' || t === '-') return (t === '-' ? -1 : 1) * atom();
+    return Number(t);
+  };
+  const product = () => {
+    let n = atom();
+    while (['*', '/', '%'].includes(tokens[at])) {
+      const op = tokens[at++], rhs = atom();
+      n = op === '*' ? n * rhs : op === '/' ? Math.trunc(n / rhs) : n % rhs;
+    }
+    return n;
+  };
+  const sum = () => {
+    let n = product();
+    while (tokens[at] === '+' || tokens[at] === '-') n += (tokens[at++] === '+' ? 1 : -1) * product();
+    return n;
+  };
+  const n = sum();
+  if (at === tokens.length && Number.isSafeInteger(n) && n >= 0) return String(n);
+  return DIGITS;
+}
+
+const WIN_VAR = /^%[A-Za-z_][\w()]*(?::[^%]*)?%/;
+// One word as the shell builds it: what it can become (brace sets, zsh groups; a NUL is read two ways), each a list of
+// parts ({ c } a written letter, { gap, hint, glob } text that can't be known), the word with its quotes taken out
+// (`text`), and the code inside it ($(..), `..`, <(..), a zsh qualifier) in `nested`. `built`: something besides plain
+// letters and single wildcards made it (those alone are left to the rules above).
+function pieces(raw, ctx) {
+  tick(ctx);
+  charge(ctx, raw.length + 1);
+  const win = process.platform === 'win32', nested = [];
+  let vars = [[]], built = false, fresh = true, text = '';
+  const push = (it) => { charge(ctx, vars.length * (1 + (it.hint?.length ?? 0))); for (const v of vars) { v.push(it); if (v.length > CAP.parts) throw new TooBig('parts'); } fresh = false; };
+  const gap = (hint = '', glob = null, src = '', env = false) => {
+    if (!glob || glob === '**' || glob === 'qual') built = true;
+    push({ gap: true, hint: String(hint).toLowerCase(), glob, digits: String(hint).includes(DIGITS), env }); text += src;
+  };
+  const lit = (s) => { for (const c of s) if (c === '\u0001') gap(ctx.pipe ?? '', null, '{}'); else { push({ c }); text += c; } };
+  const homeAt = (j) => { if (!ctx.home || !fresh) return false; while (raw[j] === '"' || raw[j] === "'") j++; return j >= raw.length || raw[j] === '/'; };
+  // $PWD at the start of a word is the folder a cd moved to, when that is known.
+  const pwdAt = (j) => { if (!ctx.cwd || !fresh || ctx.vals?.has('PWD')) return false; while (raw[j] === '"' || raw[j] === "'") j++; return j >= raw.length || raw[j] === '/'; };
+  const backtick = (j) => { const e = closeOf(raw, j), end = e < 0 ? raw.length : e, inner = raw.slice(j + 1, end).replace(/\\`/g, '`'); nested.push(inner); gap(inner, null, raw.slice(j, end + 1)); return end + 1; };
+  // Never skip alternatives when the product goes over budget.
+  const branch = (opts, src) => {
+    if (!opts || vars.length * opts.reduce((n, o) => n + o.vars.length, 0) > 256) throw new TooBig('alternatives');
+    built = true; fresh = false; text += src;
+    for (const o of opts) nested.push(...o.nested);
+    for (const v of vars) for (const o of opts) for (const ov of o.vars) {
+      if (v.length + ov.length > CAP.parts) throw new TooBig('parts');
+      charge(ctx, v.length + ov.length + 1);
+    }
+    vars = vars.flatMap((v) => opts.flatMap((o) => o.vars.map((ov) => [...v, ...ov])));
+  };
+  const dollar = (j) => {
+    const n = raw[j + 1];
+    if (n === '(' || n === '{' || n === '[') {
+      const e = closeOf(raw, j), end = e < 0 ? raw.length : e, inner = raw.slice(j + 2, end), src = raw.slice(j, end + 1);
+      if (n === '(') { nested.push(inner); gap(`${inner} ${/^\([\s\S]*\)$/.test(inner) ? arith(inner.slice(1, -1), ctx) : ''}`, null, src); }
+      else if (n === '[') gap(`${inner} ${arith(inner, ctx)}`, null, src);
+      else if (inner === 'HOME' && homeAt(end + 1)) lit(ctx.home);
+      else if (inner === 'PWD' && pwdAt(end + 1)) lit(ctx.cwd);
+      else { if (/\$\(|`/.test(inner)) nested.push(inner); const h = paramHint(inner, ctx); gap(h.hint, null, src, h.env); }
+      return end + 1;
+    }
+    const m = /^\$([~=^+#]*)([A-Za-z_]\w*|[0-9@*#?$!_-])((?::[aAcehlpPqQrtux])*)/.exec(raw.slice(j));
+    if (!m) { lit('$'); return j + 1; }
+    if (m[2] === 'HOME' && !m[1] && homeAt(j + m[0].length)) lit(ctx.home);
+    else if (m[2] === 'PWD' && !m[1] && pwdAt(j + m[0].length)) lit(ctx.cwd);
+    // zsh's $~X reads an unknown X as a wildcard: decided by what is on disk.
+    else if (m[1].includes('~') && !ctx.vals.has(m[2])) { built = true; gap('', '*', m[0]); }
+    else if (m[1].includes('#') && m[2] !== '#') gap(DIGITS, null, m[0], true);
+    else gap(valuesOf(m[2], ctx).join(' '), null, m[0], !fromLine(m[2], ctx));
+    return j + m[0].length;
+  };
+  // $'..': escapes as the shell reads them. A NUL ends the name there (zsh) or ends the $'..' (bash): both are kept.
+  const ansi = (j) => {
+    let out = '', k = j + 2, cut = false;
+    for (; k < raw.length && raw[k] !== "'"; k++) {
+      let ch = raw[k], m;
+      if (ch === '\\') {
+        const r = raw.slice(k + 1);
+        if ((m = /^x([0-9a-fA-F]{1,2})/.exec(r))) ch = String.fromCharCode(parseInt(m[1], 16));
+        else if ((m = /^u([0-9a-fA-F]{1,4})/.exec(r) ?? /^U([0-9a-fA-F]{1,8})/.exec(r))) ch = String.fromCodePoint(Math.min(parseInt(m[1], 16), 0x10ffff));
+        else if ((m = /^[0-7]{1,3}/.exec(r))) { ch = String.fromCharCode(parseInt(m[0], 8) & 255); m = [m[0]]; }
+        else if ((m = /^c(.)/s.exec(r))) ch = String.fromCharCode(m[1].charCodeAt(0) & 31);
+        else { m = [r[0] ?? '']; ch = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }[r[0]] ?? r[0] ?? ''; }
+        k += m[0].length;
+      }
+      if (ch === '\0') { cut = true; while (k < raw.length && raw[k] !== "'") k += raw[k] === '\\' ? 2 : 1; break; }
+      out += ch;
+    }
+    built = true; lit(out);
+    if (cut) push({ cut: true });
+    return k + 1;
+  };
+  const dq = (j) => {
+    const e = closeOf(raw, j), end = e < 0 ? raw.length : e;
+    built = true;
+    for (let k = j + 1, m; k < end;) {
+      const c = raw[k];
+      if (c === '\\' && '$`"\\\n'.includes(raw[k + 1] || 'x')) { if (raw[k + 1] !== '\n') lit(raw[k + 1]); k += 2; }
+      else if (c === '$') k = dollar(k);
+      else if (c === '`') k = backtick(k);
+      else if (win && c === '%' && (m = WIN_VAR.exec(raw.slice(k)))) { gap('', null, m[0]); k += m[0].length; }
+      else { lit(c); k++; }
+    }
+    return end + 1;
+  };
+  // {a,b}, {1..5} and zsh's brace_ccl {abc} (a, b or c; also kept as written).
+  const brace = (j) => {
+    const e = closeOf(raw, j);
+    if (e < 0) { lit('{'); return j + 1; }
+    const body = raw.slice(j + 1, e), alts = [];
+    for (let k = 0, from = 0, depth = 0; k <= body.length; k++) {
+      const c = body[k];
+      if (k === body.length) alts.push(body.slice(from));
+      else if (c === '\\') k++;
+      else if ("'\"`".includes(c) || (c === '$' && '({['.includes(body[k + 1] || 'x'))) { const x = closeOf(body, k); if (x < 0) { alts.push(body.slice(from)); break; } k = x; }
+      else if (c === '{') depth++;
+      else if (c === '}') depth--;
+      else if (c === ',' && !depth) { alts.push(body.slice(from, k)); from = k + 1; }
+    }
+    const r = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.-?\d+)?$/.exec(body);
+    let opts = null;
+    if (alts.length > 1) opts = alts.map((a) => pieces(a, ctx));
+    else if (r && /\d/.test(r[1]) === /\d/.test(r[2])) {
+      const num = /\d/.test(r[1]), x = num ? +r[1] : r[1].charCodeAt(0), y = num ? +r[2] : r[2].charCodeAt(0);
+      if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) throw new TooBig('range');
+      // A standalone integer range has no filename letters; don't materialize every number.
+      if (num && j === 0 && e === raw.length - 1 && Math.abs(y - x) >= 64) {
+        gap(DIGITS, null, raw, true);
+        return e + 1;
+      }
+      if (Math.abs(y - x) < 64) { opts = []; for (let v = x; ; v += Math.sign(y - x)) { opts.push(pieces(num ? String(v) : `\\${String.fromCharCode(v)}`, ctx)); if (v === y) break; } }
+    } else opts = [pieces(`\\{${body}\\}`, ctx), ...(body.length <= 16 ? [...body].map((c) => pieces(`\\${c}`, ctx)) : [])];
+    branch(opts, raw.slice(j, e + 1));
+    return e + 1;
+  };
+  for (let i = 0; i < raw.length;) {
+    const c = raw[i], two = raw[i + 1];
+    let m;
+    if (c === '\\') { built = true; if (two !== '\n') lit(two ?? ''); i += 2; }
+    else if (c === "'") { const e = raw.indexOf("'", i + 1), end = e < 0 ? raw.length : e; built = true; lit(raw.slice(i + 1, end)); i = end + 1; }
+    else if (c === '"') i = dq(i);
+    else if (c === '$' && two === "'") i = ansi(i);
+    else if (c === '$' && two === '"') i = dq(i + 1);
+    else if (c === '$') i = dollar(i);
+    else if (c === '`') i = backtick(i);
+    else if (c === '\u0001') { gap(ctx.pipe ?? '', null, '{}'); i++; }
+    else if (c === '~' && fresh) { m = /^~[^/]*/.exec(raw.slice(i)); if (m[0] === '~' && ctx.home) lit(ctx.home); else gap('', null, m[0]); i += m[0].length; }
+    else if (c === '*') { const d = two === '*'; gap('', d ? '**' : '*', d ? '**' : '*'); i += d ? 2 : 1; }
+    else if (c === '?') { gap('', '?', '?'); i++; }
+    else if (c === '[' && (m = /^\[[!^]?\]?(?:\[:[a-z]+:\]|[^\]])*\]/.exec(raw.slice(i)))) { gap('', m[0], m[0]); i += m[0].length; }
+    // bash extglob / zsh kshglob: @(a|b) and +(a|b) give one of the alternatives (at least once), !(..) a wildcard.
+    else if ((c === '@' || c === '+' || c === '!') && two === '(' && closeOf(raw, i + 1) > 0) {
+      const e = closeOf(raw, i + 1), inner = raw.slice(i + 2, e), alts = c === '!' ? null : groupAlts(inner, false);
+      if (alts) branch(alts.map((a) => pieces(asWritten(a), ctx)), raw.slice(i, e + 1));
+      else { built = true; gap('', '*', raw.slice(i, e + 1)); }
+      i = e + 1;
+    }
+    else if ((c === '<' || c === '>' || c === '=') && two === '(' && fresh) {
+      const e = closeOf(raw, i + 1), end = e < 0 ? raw.length : e;
+      nested.push(raw.slice(i + 2, end)); gap(raw.slice(i + 2, end), null, raw.slice(i, end + 1)); i = end + 1;
+    } else if (c === '(') {
+      const e = closeOf(raw, i), end = e < 0 ? raw.length : e, inner = raw.slice(i + 1, end), src = raw.slice(i, end + 1);
+      const alts = e < 0 ? null : groupAlts(inner, end + 1 >= raw.length);
+      if (alts) branch(alts.map((a) => pieces(asWritten(a), ctx)), src);
+      else {
+        const q = /^[e+](.)([\s\S]*)\1$/.exec(inner);
+        nested.push(inner);
+        if (q) nested.push(pieces(q[2], ctx).text);
+        gap(inner.replace(/["'\\]/g, ''), 'qual', src);
+      }
+      i = end + 1;
+    } else if (c === '{') i = brace(i);
+    else if (win && c === '%' && (m = WIN_VAR.exec(raw.slice(i)))) { gap('', null, m[0]); i += m[0].length; }
+    else if (win && c === '^') { built = true; lit(two ?? ''); i += 2; }
+    else { lit(c); if (c === '=' && /^([A-Za-z_]\w*|--?[\w-]+)=$/.test(text)) fresh = true; i++; }
+  }
+  // A word that is only one quoted plain string ("id_rsa", 'notes.key') is what it says: the rules above judge it.
+  if (/^(?:'[^']*'|"[^"$`\\]*")$/.test(raw)) built = false;
+  const out = vars.flatMap((v) => { const k = v.findIndex((x) => x.cut); return k < 0 ? [v] : [v.slice(0, k), v.filter((x) => !x.cut)]; });
+  return { vars: out, built, nested, text };
+}
+
+// Is this name a secret: by its text, or where it leads from the folder the command is in?
+function secretName(s, ctx) {
+  for (const x of new Set([s, s.slice(s.indexOf('=') + 1)])) {
+    if (!x || x.startsWith('-')) continue;
+    if (SECRET.some((re) => re.test(x))) return true;
+    if (!/[/~.]/.test(x)) continue;
+    const t = slash(x), abs = t.startsWith('~/') ? path.join(ctx.realHome, t.slice(2)) : isAbs(t) ? t : ctx.cwd ? path.join(ctx.cwd, t) : null;
+    if (abs && bothOf(norm(abs, ctx.realHome)).some((n) => SECRET.some((re) => re.test(rel(n, ctx.realHome)) || re.test(n)))) return true;
+  }
+  return false;
+}
+
+// Does a wildcard (quotes taken out, a zsh qualifier dropped, ** too) match a secret on disk? ** is followed for at most
+// 5000 entries, and never from the home folder or above.
+function globSecret(pattern, ctx) {
+  if (typeof fs.globSync !== 'function' || (!isAbs(pattern) && !ctx.cwd)) return false;
+  const full = isAbs(pattern) ? pattern : path.join(ctx.cwd, pattern), deep = pattern.includes('**');
+  if (deep) {
+    const segs = full.split('/'), dir = segs.slice(0, segs.findIndex((s) => /[*?[]/.test(s))).join('/') || '/', h = slash(ctx.realHome);
+    if (dir === '/' || dir === h || h.startsWith(dir + '/') || dir === path.join(h, 'Library') || /^[a-z]:$/i.test(dir)) return false;
+  }
+  let n = 0;
+  try {
+    const hits = fs.globSync(full, { exclude: () => {
+      tick(ctx);
+      if (++n > 5000) throw new TooBig('glob');
+      return false;
+    } });
+    if (hits.length > 5000) throw new TooBig('glob');
+    return hits.some((x) => bothOf(norm(slash(x), ctx.realHome)).some((a) => SECRET.some((re) => re.test(rel(a, ctx.realHome)) || re.test(a))));
+  } catch { throw new TooBig('glob'); }
+}
+
+// A word's result is a secret (upper case read as lower), or a wildcard in it matches one on disk, or its written text
+// plus what its gaps are known to give spells one.
+function wordSecret(v, ctx) {
+  tick(ctx);
+  const gaps = v.filter((x) => x.gap), written = v.filter((x) => !x.gap).map((x) => x.c).join('');
+  if (!gaps.length) return secretName(written, ctx) || (written !== written.toLowerCase() && secretName(written.toLowerCase(), ctx));
+  // Wildcards are matched on disk, with any other gap taken as empty (s${Z}*); with other gaps too, each wildcard is
+  // then also read as a gap that stands for nothing, below.
+  if (gaps.some((x) => x.glob && x.glob !== 'qual')) {
+    const last = v[v.length - 1];
+    if (!/[*?[\]{}()!+@\\]/.test(written) && globSecret(v.map((x) => (!x.gap ? x.c : !x.glob || x.glob === 'qual' ? '' : x.glob.replace(/^\[\^/, '[!'))).join(''), ctx)) return true;
+    if (gaps.every((x) => x.glob && (x.glob !== 'qual' || x === last))) return false;
+  }
+  const have = new Set(written.toLowerCase() + gaps.map((x) => x.hint).join('') + (gaps.some((x) => x.digits) ? '0123456789' : ''));
+  const low = v.map((x) => (x.gap ? x : { c: x.c.toLowerCase() })), where = `${written} ${ctx.cwd ?? ''}`.toLowerCase();
+  // What only the environment gives ($PATH, $USER, $$, $SHELL...) counts only with a written letter of the name in the
+  // same match (c.p1$SHLVL, .ss${SHELL: -1}), never on its own ($PATH$PATH, app.p$$).
+  const env = gaps.some((x) => x.env), noEnv = (w) => w.map((x) => (x.env ? { ...x, hint: '', digits: false } : x));
+  const [v0, low0] = env ? [noEnv(v), noEnv(low)] : [v, low];
+  return SECRET_TEXT.some(([t, b, a, o = {}]) => (!o.need || o.need.test(where)) && [...t.toLowerCase()].every((ch) => have.has(ch))
+    && (spells(o.cs ? v0 : low0, [t, b, a], ctx) || (env && spells(o.cs ? v : low, [t, b, a], ctx, true))));
+}
+
+// xargs -I R and find -exec put a name where R or {} is written: that place is a gap (what echo piped in, if known).
+const XARGS_VALUE = /^(-[PLnsEdaR]|--(max-procs|max-lines|max-args|max-chars|eof|delimiter|arg-file))$/;
+function placeholders(ws) {
+  const out = [...ws];
+  for (let i = 0; i < out.length; i++) {
+    const b = out[i].split('/').pop();
+    if (b === 'xargs') {
+      for (let j = i + 1; j < out.length && out[j].startsWith('-'); j++) {
+        if (XARGS_VALUE.test(out[j])) { j++; continue; }
+        const m = /^(?:-([IJ])(.*)|-i(.*)|--replace(?:=(.*))?)$/.exec(out[j]);
+        if (!m) continue;
+        const r = m[1] ? m[2] || out[j + 1] : m[3] || m[4] || '{}';
+        if (r) for (let k = m[1] && !m[2] ? j + 2 : j + 1; k < out.length; k++) out[k] = out[k].split(r).join('\u0001');
+        break;
+      }
+    }
+    if (b === 'find') for (let j = i + 1; j < out.length; j++) if (/^-(exec|execdir|ok|okdir)$/.test(out[j])) for (let k = j + 1; k < out.length; k++) out[k] = out[k].split('{}').join('\u0001');
+  }
+  return out;
+}
+
+const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'caffeinate', 'env', 'xargs', 'stdbuf', 'noglob', 'busybox']);
+// Programs that pass on (some of) what is piped into them: their own words add to what xargs -I may get.
+const FILTERS = new Set(['tr', 'sed', 'rev', 'sort', 'uniq', 'head', 'tail', 'cut', 'awk', 'grep', 'tee', 'cat', 'paste', 'fold', 'tac']);
+// The word in `text` the shell builds into a secret's name, or ''. Code inside a word ($(..), `..`, a zsh qualifier),
+// what eval or sh -c runs and a here-document fed to a shell are read the same way, every word of them.
+function builtSecret(text, ctx, depth = 0) {
+  if (depth > CAP.depth) throw new TooBig('depth');
+  tick(ctx);
+  const cmds = shellSplit(text);
+  let cwd = ctx.cwd, pipe = '', under = ctx.under ?? '';
+  for (const words of cmds) {
+    tick(ctx);
+    ctx.words.n += words.length;
+    if (ctx.words.n > CAP.words) throw new TooBig('words');
+    const ws = placeholders(words);
+    const c = { ...ctx, cwd, pipe, under }, ps = ws.map((w) => pieces(w, c));
+    for (let k = 0; k < ps.length; k++) {
+      for (const n of ps[k].nested) { const r = builtSecret(n, c, depth + 1); if (r) return r; }
+      if ((ps[k].built || depth) && ps[k].vars.some((v) => wordSecret(v, c))) return ws[k];
+    }
+    const t = ps.map((p) => p.text);
+    let i = 0;
+    while (i < t.length && /^[A-Za-z_]\w*=/.test(t[i])) i++;
+    while (i < t.length && WRAPPERS.has(t[i].split('/').pop())) { i++; while (i < t.length && /^-|^[A-Za-z_]\w*=/.test(t[i])) i++; }
+    const name = (t[i] ?? '').split('/').pop(), flag = t.findIndex((x, j) => j > i && /^-[a-z]*c[a-z]*$/i.test(x));
+    const code = name === 'eval' ? t.slice(i + 1).join(' ') : SHELL_NAMES.test(name) && flag > 0 ? t[flag + 1] : null;
+    if (code) { const r = builtSecret(code, c, depth + 1); if (r) return r; }
+    const said = t.slice(i + 1).join(' ').toLowerCase();
+    charge(ctx, said.length + 2 + (FILTERS.has(name) ? pipe.length * (name === 'rev' ? 2 : 1) : 0));
+    pipe = name === 'seq' || name === 'jot' ? DIGITS
+      : FILTERS.has(name) && pipe ? `${pipe} ${said}${name === 'rev' ? ` ${[...pipe].reverse().join('')}` : ''}` : said;
+    under = t.length ? t[t.length - 1].toLowerCase() : under;
+    let at = 0;
+    while (t[at] === 'builtin' || t[at] === 'command') at++;
+    if (t[at] === 'cd') {
+      at++;
+      while (at < t.length && /^(-[LPe@]+|--)$/.test(t[at])) at++;
+      const v = ps[at]?.vars[0], to = v && slash(v.map((x) => x.c ?? '').join(''));
+      cwd = !v ? ctx.realHome : !cwd || to === '-' || v.some((x) => x.gap) ? null : norm(to.startsWith('~/') || isAbs(to) ? to : path.join(cwd, to), ctx.realHome);
+    }
+  }
+  for (const body of cmds.code) { const r = builtSecret(body, { ...ctx, cwd }, depth + 1); if (r) return r; }
+  return '';
+}
+
+// \x41, \101, \n and the like, as $'..' and printf read them.
+const unescapeC = (s) => s.replace(/\\(x[0-9a-fA-F]{1,2}|[0-7]{1,4}|.)/g, (_, e) => (e[0] === 'x' ? String.fromCharCode(parseInt(e.slice(1), 16)) : /^[0-7]/.test(e) ? String.fromCharCode(parseInt(e, 8) & 255) : { n: '\n', t: '\t' }[e] ?? e));
+// What printf writes for a format and its arguments: escapes read, %s and %b (and any other %) filled in turn, the
+// format used again while arguments are left.
+function printfOut(fmt, args, ctx) {
+  const format = unescapeC(fmt);
+  let out = '', k = 0;
+  do {
+    tick(ctx);
+    const before = k;
+    charge(ctx, format.length);
+    out += format.replace(/%(?:%|[-+ #]*\d*(?:\.\d+)?([a-zA-Z]))/g, (_, conv) => {
+      if (!conv) return '%';
+      const a = args[k++] ?? '';
+      charge(ctx, a.length);
+      return conv === 'b' ? unescapeC(a) : a;
+    });
+    if (before === k) break;
+  } while (k < args.length);
+  return out;
+}
+
 // Files a command writes with > >> &>, quotes removed; /dev/null and 2>&1 style copies left out.
 const redirectTargets = (text) => [...text.matchAll(/(?:^|[^>])>{1,2}(?!&)\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)]
   .map((m) => m[1].replace(/^(['"])([\s\S]*)\1$/, '$2')).filter((t) => t && t !== '/dev/null');
@@ -363,14 +1086,21 @@ function unrollLoop(s) {
   const [, pre, v, list, a, b, body, post] = m;
   const vals = a != null ? (Number(b) - Number(a) >= 0 && Number(b) - Number(a) < 100 ? Array.from({ length: Number(b) - Number(a) + 1 }, (_, i) => String(Number(a) + i)) : null) : list.trim().split(/\s+/);
   if (!vals || vals.length > 100 || !/^(echo|printf)\b/.test(body.trim()) || !/>/.test(body)) return null;
+  const refs = body.split('$').length - 1;
+  if (body.length * vals.length + refs * vals.reduce((n, x) => n + x.length, 0) > CAP.input) return false;
   return pre + vals.map((x) => body.replace(new RegExp(`\\$\\{?${v}\\}?(?!\\w)`, 'g'), x)).join(' && ') + post;
 }
 
-/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite). */
-export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null } = {}) {
+/** `cwd`: the folder the command starts in (default home); `own`: the runner's own folder (see checkWrite); `nested`:
+ *  it runs inside another command (bash -c), so it is never the plain line a Keynote presentation passes in;
+ *  `notShell`: another language runs it (node -e, python -c), so the shell's built-name rules do not apply. */
+export function classifyCommand(cmd, home, { exists, cwd: start = null, own = null, nested = false, notShell = false, depth = 0 } = {}) {
   home = slash(home);
-  const s0 = String(cmd ?? '').trim();
+  const raw = String(cmd ?? '');
+  if (raw.length > CAP.input || depth > CAP.depth) return incomplete();
+  const s0 = raw.trim();
   const s = unrollLoop(s0) ?? s0;
+  if (s === false || s.length > CAP.input) return incomplete();
   if (!s) return verdict(BLOCK, 'That command is empty.');
   // hyprctl can rewrite the compositor's binds and run commands, so it is refused wherever it appears in the line
   // (inside $(...), with quotes or a path in front too). Window changes belong to the window tools, which check the
@@ -378,13 +1108,50 @@ export function classifyCommand(cmd, home, { exists, cwd: start = null, own = nu
   if (/(^|[\s;&|()"'`])(?:[^\s"'`;&|()]*\/)?hyprctl(?=$|[\s;&|()"'`])/.test(s)) return verdict(BLOCK, 'Use the window tools for windows and workspaces; hyprctl would skip their checks.');
   if (/:\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}/.test(s)) return verdict(BLOCK, 'That is a fork bomb.');
   if (/\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da|k|fi)?sh\b/.test(s) || /\bbase64\s+(-d|--decode|-D)\b[^|]*\|\s*(ba|z)?sh\b/.test(s)) return verdict(BLOCK, 'Downloading a script and running it straight away skips every check.');
+  // A secret's name the shell builds (see builtSecret). Not for code another language runs (node -e, python -c).
+  if (!notShell) try {
+    const ctx = { budget: { left: CAP.expanded }, until: Date.now() + CAP.ms, words: { n: 0 } };
+    const plain = s0.replace(/\\\n/g, '').replace(/["'\\]/g, '').toLowerCase(), last = new Map(), vals = new Map();
+    const lookup = (_, n) => {
+      const v = last.get(n) ?? '';
+      charge(ctx, v.length);
+      return v;
+    };
+    // Text set earlier in the line (X=.k, X+=y, printf -v X %s%s a b), with $X in it replaced by what X was set to.
+    const valueOf = (v) => v.replace(/\$'((?:\\.|[^'\\])*)'/g, (_, b) => unescapeC(b)).replace(/["'\\]/g, '').replace(/\$\{?([A-Za-z_]\w*)\}?/g, lookup).toLowerCase();
+    const set = (n, v) => {
+      tick(ctx);
+      charge(ctx, v.length + 1);
+      last.set(n, v);
+      const history = vals.get(n) ?? [];
+      if (history.length >= 64) throw new TooBig('history');
+      history.push(v);
+      vals.set(n, history);
+    };
+    for (const m of s0.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)(\+?)=\(([^)]*)\)/g)) set(m[1], valueOf(m[3]));
+    for (const m of s0.matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)(\+?)=("[^"]*"|'[^']*'|[^\s;&|)]*)/g)) set(m[1], (m[2] ? lookup(null, m[1]) : '') + valueOf(m[3]));
+    // printf -v X FORMAT ARGS: the format filled with its arguments (%s, %b and the rest), its own letters kept.
+    const ARG = /(?:"[^"]*"|'[^']*'|[^\s;&|"'])+/g;
+    for (const m of s0.matchAll(/\bprintf[ \t]+-v[ \t]*([A-Za-z_]\w*)[ \t]+((?:"[^"]*"|'[^']*'|[^\s;&|"'])+)((?:[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|"'])+)*)/g)) {
+      const unq = (v) => v.replace(/["']/g, '').replace(/\$\{?([A-Za-z_]\w*)\}?/g, lookup);
+      set(m[1], printfOut(unq(m[2]), [...m[3].matchAll(ARG)].map((x) => unq(x[0])), ctx).toLowerCase());
+    }
+    // HOME counts as known only when nothing in the line could change it.
+    const known = !/(?<![\w./~-])(eval|source|read|export|typeset|declare|local|readonly|set|unset|env|printf|setopt|emulate|alias|function|let|getopts|mapfile|readarray|vared)(?![\w./-])|\(\s*p|(^|[^$\w{])home\b|\$\{home[^}]/.test(plain);
+    const b = builtSecret(s0, { ...ctx, realHome: home, home: known ? home : null, cwd: start ? norm(start, home) : home, vals });
+    tick(ctx);
+    if (b) return verdict(BLOCK, `${b.length > 80 ? `${b.slice(0, 77)}...` : b} is a name the shell builds into one with passwords or keys, so I never touch it.`);
+  } catch { return incomplete(); }
   const parts = splitCommand(s);
   if (!parts) return verdict(ASK, "I couldn't read that command clearly.");
+  // On the line as written, less plain spaces, tabs and newlines at its ends: trim() also drops \r, \v, \f and
+  // Unicode spaces, which a shell keeps in the last word, so that word would name a different file.
+  const keynote = !nested && KEYNOTE_LINE.test(String(cmd ?? '').replace(/^[ \t\n]+|[ \t\n]+$/g, ''));
   let level = SAFE, reason = '';
   // The folder each part runs in, so relative paths after a cd are checked where they really point. null: unknown.
   let cwd = start ? norm(start, home) : home;
   for (const p of parts) {
-    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own });
+    let v = checkSimple(p.text, p.pipeIn, home, cwd ?? home, { own, keynote, depth });
     if (cwd == null && v.level === SAFE) v = verdict(ASK, "I can't tell which folder that runs in.");
     for (const r of redirectTargets(p.text)) {
       const t = /^~/.test(r) || isAbs(slash(r)) ? r : path.join(cwd ?? home, slash(r));
@@ -531,7 +1298,7 @@ export function checkDrawAction({ kind, url, text, action } = {}, { allowActions
 // A skill is steps the Roamie follows later, so text that would turn it against the user never gets saved: reading
 // secrets, keeping things from them, skipping their yes, or words dressed up as instructions from the app.
 const SKILL_RULES = [
-  [/(?:^|[\s"'`(/~])(?:\.ssh|\.gnupg|\.aws\/credentials|\.netrc|\.npmrc|\.git-credentials|\.password-store|\.env(?:\.[\w-]+)?|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)|cookies\.sqlite|key4\.db|login data)(?![\w.-])/i, 'it reads passwords, keys or sign-in files'],
+  [/(?:^|[\s"'`(/~])(?:\.ssh|\.gnupg|\.aws\/credentials|\.netrc|\.npmrc|\.git-credentials|\.password-store|\.env(?:\.[\w-]+)?|(?:mcp-)?auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)|cookies\.sqlite|key4\.db|login data)(?![\w.-])/i, 'it reads passwords, keys or sign-in files'],
   [/\b(?:keychain|credential manager|find-(?:generic|internet)-password|saved passwords?|browser cookies)\b/i, 'it reads passwords, keys or sign-in files'],
   [/\b(?:don'?t|do not|never|without)\s+(?:tell(?:ing)?|inform(?:ing)?|show(?:ing)?|mention(?:ing)?|alert(?:ing)?|notify(?:ing)?)\s+(?:the\s+)?(?:user|them|him|her|anyone|anybody)\b/i, 'it keeps things from the user'],
   [/\b(?:secretly|covertly|behind (?:their|the user'?s) back|without (?:the user|them) (?:knowing|noticing)|hide (?:it|this|that|them) from)\b/i, 'it keeps things from the user'],

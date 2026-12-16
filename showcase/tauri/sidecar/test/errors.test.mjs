@@ -23,18 +23,20 @@ assert.deepEqual([MAX_LINE, GUIDE_LINE, GUIDE_LINKED], [60, 55, 41]);
 assert.deepEqual(AREA_NAMES, ['sign-in', 'reply', 'key', 'update', 'hearing', 'screen', 'diagnostics']);
 const lines = everyLine({ who: 'ChatGPT' });
 assert.equal(new Set(lines.map((l) => l.code)).size, lines.length, 'each cause has its own code');
-for (const l of lines) assert.match(l.code, /^E[1-7][0-9A-F]$/);
+for (const l of lines) assert.match(l.code, /^E[1-7][0-9A-Z]$/);
 
-// ---- a cause Roamies doesn't know: the area's code in the line, and Copy details offered
+// ---- Unknown errors keep their codes in diagnostics, not in the UI.
 for (const area of AREA_NAMES) {
   const p = explain(area, new Error('zxqv never seen before'), { who: 'ChatGPT' });
   assert.equal(p.known, false);
   assert.equal(p.copy, true);
   assert.match(p.code, /^E[1-7]0$/);
-  assert.ok(p.text.includes(`(${p.code})`), `${area}: "${p.text}" carries its code`);
+  assert.ok(!p.text.includes(p.code));
+  assert.ok(detailsText({ ...p, area }).startsWith(`Roamies error ${p.code} (${area})`));
   assert.match(p.raw, /zxqv never seen before/, 'the raw error is kept for the log');
 }
-assert.equal(explain('sign-in', 'zxqv').text, "Sign-in didn't work (E10). Try again.");
+assert.equal(explain('sign-in', 'zxqv').text, "Sign-in didn't work. Try again.");
+assert.equal(explain('reply', 'zxqv').text, "I couldn't get a reply. Try again.");
 assert.equal(explain('no such area', 'zxqv').code, 'E20', 'an unknown area is worded as a reply');
 
 // ---- nasty input never reaches the line
@@ -76,6 +78,8 @@ assert.match(typed.raw, /reason=invalid_grant status=400 detail=Invalid authoriz
 const fetchFailed = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND auth.openai.com'), { code: 'ENOTFOUND' }) });
 const planOff = Object.assign(new Error("ChatGPT plan use isn't enabled for GG Coder. Allow Use your ChatGPT plan, or add an OpenAI API key."), { name: 'ChatGPTPlanNotEnabledError' });
 const CASES = [
+  ['sign-in', new Error('Incomplete Claude sign-in link'), 'Claude', 'Claude sign-in link incomplete. Retry.'],
+  ['reply', new Error('Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again.'), 'Anthropic', 'Claude login expired. Sign in again.'],
   ['sign-in', planOff, 'ChatGPT', 'Allow Use your ChatGPT plan, or use an API key.'],
   ['sign-in', fetchFailed, 'ChatGPT', "Can't reach ChatGPT. Check your internet."],
   ['sign-in', new Error("ChatGPT sign-in didn't come back from the browser. Try again."), 'ChatGPT', "ChatGPT didn't come back from the browser. Try again."],
@@ -131,6 +135,9 @@ for (const [area, err, who, text, store] of CASES) {
 // Where to fix it, for the lines whose fix is on the Model page.
 assert.equal(explain('reply', new Error('Not logged in')).where, 'model');
 assert.equal(explain('reply', fetchFailed).where, null);
+const expired = explain('reply', new Error('401: session expired'), { who: 'Anthropic' });
+assert.equal(expired.where, null, 'no extra directions appended to the spoken line');
+assert.ok(expired.text.length <= 38);
 // Words in a stack's file paths don't pick a cause.
 const pathy = new Error('zxqv');
 pathy.stack = 'Error: zxqv\n    at f (/Users/jane/network/quota/401/keychain.mjs:1:1)';
@@ -142,7 +149,7 @@ const who = { home: '/Users/jane', user: 'jane' };
 const leaky = new Error('POST https://api.example.com/v1?api_key=SECRETVALUE failed for jane.doe@example.com with Authorization: Bearer abcdefghijklmnop123456 and sk-ant-REDACTME1234567890abcdef and eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlLXZhbHVl in /Users/jane/.gg/auth.json {"refresh_token":"rt-0123456789"}');
 const problem = { ...explain('sign-in', leaky, { who: 'ChatGPT' }), area: 'sign-in', at: Date.UTC(2026, 10, 11, 9, 30) };
 const details = detailsText(problem, { version: '0.1.40', os: 'macOS 15.1 (darwin arm64)' }, who);
-assert.match(details, /^Roamies error E10 \(sign-in\)\nVersion: 0\.1\.40\nOS: macOS 15\.1 \(darwin arm64\)\nTime: 2026-11-11T09:30:00\.000Z\nShown: Sign-in didn't work \(E10\)\. Try again\.\n\n/);
+assert.match(details, /^Roamies error E10 \(sign-in\)\nVersion: 0\.1\.40\nOS: macOS 15\.1 \(darwin arm64\)\nTime: 2026-11-11T09:30:00\.000Z\nShown: Sign-in didn't work\. Try again\.\n\n/);
 for (const secret of ['SECRETVALUE', 'jane.doe', 'abcdefghijklmnop123456', 'REDACTME', 'eyJhbGciOiJSUzI1NiJ9', '/Users/jane', 'rt-0123456789']) assert.ok(!details.includes(secret), `${secret} is scrubbed`);
 assert.match(details, /POST https:\/\/api\.example\.com\/v1\?api_key=<redacted> failed for <email>/);
 assert.ok(detailsText({ ...problem, raw: 'y'.repeat(20000) }, {}, who).length < 6400, 'details stay a pasteable size');
@@ -181,4 +188,18 @@ assert.match(detailsText(undefined), /^Roamies error \? \(\?\)/, 'nothing to rep
   assert.match(side, /openUrl\(CHATGPT_USAGE_URL\)/, "and opens ChatGPT's usage settings");
 }
 
+// #240: a model that keeps calling a tool wrongly was the unknown E20; it points to the Model page.
+{
+  const bad = Object.assign(new Error('The model repeatedly issued invalid arguments for tool `act_in_app`. This is usually an upstream model/tool-calling bug. Your conversation is preserved; send another message or switch models to continue.'), { name: 'GGAIError' });
+  const p = explain('reply', bad);
+  assert.deepEqual([p.code, p.known, p.where], ['E2G', true, 'model']);
+  assert.equal(explain('reply', new Error('The model repeatedly issued invalid arguments for tool `check_quota`.')).code, 'E2G', 'a tool name never makes it another cause');
+}
+
 console.log('errors tests: passed');
+
+
+for (const message of ['Unknown Model, please check the model code.', 'Model Not Exist', 'abc is not a valid model ID']) {
+  assert.equal(explain('reply', message).code, 'E26');
+}
+assert.notEqual(explain('reply', 'Unknown account').code, 'E26');

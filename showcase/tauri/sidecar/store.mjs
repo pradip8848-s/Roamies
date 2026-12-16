@@ -133,6 +133,8 @@ const READ_TOOLS = new Set(['read_window', 'act_in_app', 'edge_read_page', 'edge
 const OLD_READ = "[The full list of this window's controls was shown for an earlier request and has been trimmed since to save space; your answer then was based on all of it. The screen has likely changed: read it again if you need it now.]";
 const textOfResult = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p?.text ?? '').join('') : '');
 
+// Runtime continuations still belong to the request whose output was cut short.
+export const isUserRequest = (m) => m.role === 'user' && m.provenance?.kind !== 'continuation';
 const KEEP_SHOTS = 3;
 /**
  * Before each model call. Window reads from before the newest request collapse to a line, and only the
@@ -145,7 +147,7 @@ export function fitContext(messages, { budgetTokens, force = false, supportsImag
   const hasImage = (m) => m.role === 'tool'
     ? m.content.some((r) => Array.isArray(r.content) && r.content.some((p) => p?.type === 'image'))
     : m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p?.type === 'image');
-  const isRequest = (m) => m.role === 'user' && (typeof m.content === 'string' || m.content.some((p) => p?.type === 'text'));
+  const isRequest = (m) => isUserRequest(m) && (typeof m.content === 'string' || m.content.some((p) => p?.type === 'text'));
   let current = -1;
   messages.forEach((m, i) => { if (isRequest(m)) current = i; });
   const shotLimit = supportsImages === false ? 0 : Math.max(0, keepShots);
@@ -169,7 +171,7 @@ export function fitContext(messages, { budgetTokens, force = false, supportsImag
   const sys = out.filter((m) => m.role === 'system');
   let rest = out.filter((m) => m.role !== 'system');
   while (total > budget && rest.length > 2) {
-    let cut = rest.findIndex((m, i) => i > 0 && m.role === 'user');
+    let cut = rest.findIndex((m, i) => i > 0 && isUserRequest(m));
     if (cut < 0) break;
     total -= rest.slice(0, cut).reduce((n, m) => n + approxChars(m), 0);
     rest = rest.slice(cut);

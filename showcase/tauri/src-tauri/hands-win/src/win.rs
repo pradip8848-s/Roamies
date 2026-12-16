@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -21,8 +21,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, MoveWindow, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MoveWindow, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 
 pub fn hwnd(id: i64) -> HWND {
@@ -238,19 +239,32 @@ fn file_description(path: &str) -> Option<String> {
     None
 }
 
-/// (app name, program file name without .exe) for a process, cached.
+/// (app name, program file name without .exe) for a process, cached with 15s TTL (prevents stale PID reuse in --daemon).
 pub fn proc_names(pid: u32) -> (String, String) {
-    static CACHE: OnceLock<Mutex<HashMap<u32, (String, String)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, (String, String))>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&pid) {
-        return v.clone();
+    let now = Instant::now();
+    {
+        let map = cache.lock().unwrap();
+        if let Some((ts, v)) = map.get(&pid) {
+            if now.duration_since(*ts) < Duration::from_secs(15) {
+                return v.clone();
+            }
+        }
     }
     let path = exe_path(pid).unwrap_or_default();
     let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
     let exe = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(&file).to_string();
     let app = file_description(&path).filter(|d| !d.eq_ignore_ascii_case(&file)).unwrap_or_else(|| exe.clone());
     let v = (if app.is_empty() { "?".into() } else { app }, exe);
-    cache.lock().unwrap().insert(pid, v.clone());
+    let mut map = cache.lock().unwrap();
+    if map.len() >= 256 {
+        map.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(15));
+        if map.len() >= 256 {
+            map.clear();
+        }
+    }
+    map.insert(pid, (now, v.clone()));
     v
 }
 
@@ -448,7 +462,11 @@ pub fn front_hands_off() -> Option<&'static str> {
 }
 
 pub fn win_info(w: &Win) -> Value {
-    json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints(), "boundsPx": w.px })
+    let mut info = json!({ "id": w.id, "app": w.app, "title": w.title, "bounds": w.r.ints(), "boundsPx": w.px });
+    if elevated_above_me(w.pid) {
+        info["elevated"] = true.into();
+    }
+    info
 }
 
 pub fn no_window(target: &str) -> String {
@@ -498,6 +516,9 @@ fn alt_tap() {
 /// front app's input queue for the call, then (if that wasn't enough) taps Alt, which Windows counts as the user's.
 pub fn force_front(h: HWND) {
     unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return;
+        }
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
@@ -539,6 +560,13 @@ pub fn window_at(x: f64, y: f64) -> Option<Win> {
     windows().into_iter().find(|w| w.r.contains(x, y))
 }
 
+/// The topmost window (not Roamies) under a physical pixel coordinate (mixed-DPI unambiguous!).
+pub fn window_at_px(px: i32, py: i32) -> Option<Win> {
+    windows()
+        .into_iter()
+        .find(|w| px >= w.px[0] && px < w.px[0] + w.px[2] && py >= w.px[1] && py < w.px[1] + w.px[3])
+}
+
 pub fn front_title() -> String {
     text_of(front_hwnd())
 }
@@ -549,6 +577,9 @@ fn rect_arr(r: RECT) -> [i32; 4] {
 
 fn apply_rect_dwm(h: HWND, target_visible: [i32; 4], crossed_monitor: bool) {
     unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return;
+        }
         if IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
             sleep(Duration::from_millis(40));
@@ -558,12 +589,25 @@ fn apply_rect_dwm(h: HWND, target_visible: [i32; 4], crossed_monitor: bool) {
         let c0 = crate::logic::compensate_dwm_border(target_visible, w0, f0);
         let _ = MoveWindow(h, c0[0], c0[1], c0[2], c0[3], true);
         if crossed_monitor {
-            // Re-apply once after monitor DPI transition so Windows settles per-monitor non-client border metrics.
-            sleep(Duration::from_millis(60));
-            let w1 = rect_arr(window_rect_px(h));
-            let f1 = rect_arr(frame_px(h));
-            let c1 = crate::logic::compensate_dwm_border(target_visible, w1, f1);
-            let _ = MoveWindow(h, c1[0], c1[1], c1[2], c1[3], true);
+            // Poll up to 3x40ms for Windows per-monitor DPI non-client border transition to settle cleanly.
+            for _ in 0..3 {
+                sleep(Duration::from_millis(40));
+                if !IsWindow(Some(h)).as_bool() {
+                    return;
+                }
+                let w1 = rect_arr(window_rect_px(h));
+                let f1 = rect_arr(frame_px(h));
+                let c1 = crate::logic::compensate_dwm_border(target_visible, w1, f1);
+                let _ = MoveWindow(h, c1[0], c1[1], c1[2], c1[3], true);
+                let f2 = rect_arr(frame_px(h));
+                if (f2[0] - target_visible[0]).abs() <= 2
+                    && (f2[1] - target_visible[1]).abs() <= 2
+                    && (f2[2] - target_visible[2]).abs() <= 4
+                    && (f2[3] - target_visible[3]).abs() <= 4
+                {
+                    break;
+                }
+            }
         }
     }
 }
@@ -658,14 +702,45 @@ pub fn wm_apply(args: &Value) -> Value {
             let Some(w) = resolve_wm_window(args) else {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
-            force_front(hwnd(w.id));
+            let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
+            force_front(h);
             json!({ "ok": true, "done": format!("Focused {}.", w.app), "window": win_info(&w) })
+        }
+        "pin_top" | "always_on_top" | "unpin_top" | "toggle_pin" => {
+            let Some(w) = resolve_wm_window(args) else {
+                return json!({ "ok": false, "error": "No matching window is open." });
+            };
+            let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
+            let currently_top = (unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0) != 0;
+            let want_top = match action.as_str() {
+                "pin_top" | "always_on_top" => true,
+                "unpin_top" => false,
+                _ => !currently_top,
+            };
+            let insert_after = if want_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let ok = unsafe { SetWindowPos(h, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.is_ok();
+            json!({
+                "ok": ok,
+                "pinned": want_top,
+                "done": format!("{} {} always-on-top.", if want_top { "Pinned" } else { "Unpinned" }, w.app),
+                "window": win_info(&w),
+            })
         }
         "close" => {
             let Some(w) = resolve_wm_window(args) else {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
-            let _ = unsafe { PostMessageW(Some(hwnd(w.id)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
+            let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             json!({ "ok": true, "done": format!("Closed {}.", w.app) })
         }
         "maximize" | "fullscreen" => {
@@ -673,6 +748,9 @@ pub fn wm_apply(args: &Value) -> Value {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
             let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
             force_front(h);
             let _ = unsafe { ShowWindow(h, SW_MAXIMIZE) };
             json!({ "ok": true, "done": format!("Maximized {}.", w.app) })
@@ -681,7 +759,11 @@ pub fn wm_apply(args: &Value) -> Value {
             let Some(w) = resolve_wm_window(args) else {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
-            let _ = unsafe { ShowWindow(hwnd(w.id), SW_MINIMIZE) };
+            let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
+            let _ = unsafe { ShowWindow(h, SW_MINIMIZE) };
             json!({ "ok": true, "done": format!("Minimized {}.", w.app) })
         }
         "restore" => {
@@ -689,6 +771,9 @@ pub fn wm_apply(args: &Value) -> Value {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
             let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
             let _ = unsafe { ShowWindow(h, SW_RESTORE) };
             force_front(h);
             json!({ "ok": true, "done": format!("Restored {}.", w.app) })
@@ -698,6 +783,9 @@ pub fn wm_apply(args: &Value) -> Value {
                 return json!({ "ok": false, "error": "No matching window is open." });
             };
             let h = hwnd(w.id);
+            if !unsafe { IsWindow(Some(h)).as_bool() } {
+                return json!({ "ok": false, "error": "That window closed." });
+            }
             let cur_mon = monitor_at_px(w.px[0] + w.px[2] / 2, w.px[1] + w.px[3] / 2);
             let target_mon = if let Some(m_num) = args["monitor"]
                 .as_u64()
@@ -741,5 +829,119 @@ pub fn wm_apply(args: &Value) -> Value {
             })
         }
         other => json!({ "ok": false, "error": format!("Unsupported Windows wm action: {other}") }),
+    }
+}
+
+// ---------- native Win32 fast helpers (zero PowerShell, zero new Cargo features) ----------
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn LockWorkStation() -> i32;
+    fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(u_format: u32) -> *mut c_void;
+    fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+    fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+/// Launches a URL, app, or file natively via ShellExecuteW (~2ms, zero PowerShell).
+pub fn shell_launch(target: &str, params: Option<&str>) -> Result<(), String> {
+    let op = wide("open");
+    let file = wide(target);
+    let parms = params.map(wide);
+    let p_ptr = parms.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    let rc = unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), p_ptr, std::ptr::null(), 1) };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {rc}) for {target}"))
+    }
+}
+
+/// Locks the Windows session natively via LockWorkStation() (~1ms).
+pub fn lock_workstation() -> bool {
+    unsafe { LockWorkStation() != 0 }
+}
+
+/// Reads plain UTF-16 text from the Windows clipboard (~1ms, zero PowerShell).
+pub fn clipboard_get() -> Result<String, String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Clipboard is busy.".into());
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let res = if h.is_null() {
+            Ok(String::new())
+        } else {
+            let ptr = GlobalLock(h) as *const u16;
+            if ptr.is_null() {
+                Ok(String::new())
+            } else {
+                let mut len = 0usize;
+                while len < 65_536 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(h);
+                Ok(s)
+            }
+        };
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+/// Writes UTF-16 text to the Windows clipboard natively (~1ms, zero PowerShell).
+pub fn clipboard_set(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let units = wide(text);
+    let bytes = units.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Clipboard is busy.".into());
+        }
+        let _ = EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            let _ = CloseClipboard();
+            return Err("Clipboard allocation failed.".into());
+        }
+        let dst = GlobalLock(h) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(h);
+            let _ = CloseClipboard();
+            return Err("Clipboard lock failed.".into());
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+        let _ = GlobalUnlock(h);
+        if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+            let _ = GlobalFree(h);
+            let _ = CloseClipboard();
+            return Err("SetClipboardData failed.".into());
+        }
+        let _ = CloseClipboard();
+        Ok(())
     }
 }

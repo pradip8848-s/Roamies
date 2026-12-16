@@ -26,7 +26,7 @@ thread_local! {
     static SNAP: RefCell<Option<Snap>> = const { RefCell::new(None) };
 }
 
-const ACCENT: [u8; 4] = [0xe2, 0xff, 0x78, 255];
+const ACCENT: [u8; 4] = [0xff, 0xe5, 0x00, 255]; // Stark Cyan (#00e5ff) in BGRA
 
 fn norm(a: (i32, i32), b: (i32, i32)) -> RECT {
     RECT { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0), bottom: a.1.max(b.1) }
@@ -66,9 +66,6 @@ impl Snap {
         }
         for d in &dirty {
             self.paint(*d, sel);
-        }
-        if let Some(s) = sel {
-            self.paint(grow(s), sel);
         }
         self.prev = sel;
         for d in dirty {

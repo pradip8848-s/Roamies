@@ -302,6 +302,16 @@ export function createJarvisRouter({
     return { ok: false, text: 'Vision bridge could not reach any free/local vision model right now.' };
   }
 
+  let lastRoute = null;
+  function recordRoute(info) {
+    lastRoute = { ...info, at: now() };
+    return lastRoute;
+  }
+  function resetBreakers() {
+    breakers.clear();
+    halfOpen.clear();
+  }
+
   return {
     selectCandidates,
     visionInspect,
@@ -310,11 +320,16 @@ export function createJarvisRouter({
     privacyClassOf,
     recordFailure,
     recordSuccess,
+    recordRoute,
+    resetBreakers,
     isBlocked,
     status: () => ({
       freeRamMb: getFreeRamMb(),
       openBreakers: [...breakers.entries()].map(([key, b]) => ({ key, ...b })),
       localDefaults: LOCAL_VULKAN_DEFAULTS,
+      tiers: Object.keys(CASCADE_TIERS),
+      excluded: [...EXCLUDED_PROVIDERS],
+      lastRoute,
     }),
   };
 }

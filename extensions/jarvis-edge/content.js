@@ -357,6 +357,9 @@
     };
   }
 
+  let snapshotRev = 0;
+  let lastSnapshot = null;
+
   function readPage(params = {}) {
     const maxChars = Math.min(20000, Math.max(500, Number(params.maxChars) || 7500));
     const maxElements = Math.min(200, Math.max(20, Number(params.maxElements) || 90));
@@ -367,9 +370,42 @@
       .slice(0, 25);
 
     const elements = indexInteractiveElements(maxElements);
+    snapshotRev += 1;
+    const rev = `r${snapshotRev}`;
+    const snapKey = (e) => `${e.tag}|${e.role || ''}|${e.type || ''}|${e.label || ''}|${e.href || ''}`;
+    const prev = lastSnapshot;
+    const currentText = extractCleanText(maxChars);
+    lastSnapshot = {
+      rev,
+      url: location.href,
+      title: document.title,
+      elements: elements.map((e) => ({ ref: e.ref, key: snapKey(e), value: e.value || '', checked: !!e.checked })),
+      textLen: currentText.length,
+    };
+
+    let diff = null;
+    if (params.diff === true && prev && prev.url === location.href) {
+      const prevByKey = new Map(prev.elements.map((p) => [p.key, p]));
+      const curKeys = new Set();
+      const added = [];
+      const changed = [];
+      let unchangedCount = 0;
+      for (const el of elements) {
+        const k = snapKey(el);
+        curKeys.add(k);
+        const old = prevByKey.get(k);
+        if (!old) added.push(el);
+        else if (old.value !== (el.value || '') || old.checked !== !!el.checked) changed.push(el);
+        else unchangedCount++;
+      }
+      const removed = prev.elements.filter((p) => !curKeys.has(p.key)).map((p) => p.key).slice(0, 30);
+      diff = { fromRev: prev.rev, added, changed, removed, unchangedCount };
+    }
+
     return {
       url: location.href,
       title: document.title,
+      rev,
       domGen,
       dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
       viewport: { w: window.innerWidth, h: window.innerHeight },
@@ -380,17 +416,18 @@
         viewportHeight: window.innerHeight,
       },
       headings,
-      text: extractCleanText(maxChars),
-      elements,
+      text: diff && !diff.added.length && !diff.changed.length && !diff.removed.length ? `[No DOM changes since ${diff.fromRev}]` : currentText,
+      elements: diff ? [...diff.added, ...diff.changed] : elements,
+      ...(diff ? { diff: { fromRev: diff.fromRev, addedCount: diff.added.length, changedCount: diff.changed.length, removedCount: diff.removed.length, unchangedCount: diff.unchangedCount } } : {}),
       media: getMediaStatus(),
     };
   }
 
-  // ---------- Target Resolution with Stale-Ref Guard ----------
+  // ---------- Target Resolution with Stale-Ref Guard & Visible-Only Matching ----------
   function resolveTarget(step) {
     if (Number.isInteger(step.ref)) {
       const el = refMap.get(step.ref);
-      if (el && el.isConnected) return el;
+      if (el && el.isConnected && isVisible(el)) return el;
       // If caller passed a domGen and the page moved on, refuse blind re-index guesses!
       if (step.domGen != null && step.domGen !== domGen) {
         throw new Error(`Element ref=${step.ref} is stale (page changed from domGen ${step.domGen} to ${domGen}). Call edge_read_page again.`);
@@ -400,19 +437,24 @@
       if (retry && retry.isConnected) return retry;
     }
     if (typeof step.selector === 'string' && step.selector.trim()) {
+      let hiddenFallback = null;
       for (const r of collectRoots(document)) {
         try {
-          const found = r.querySelector(step.selector);
-          if (found) return found;
+          const all = r.querySelectorAll(step.selector);
+          for (const candidate of all) {
+            if (isVisible(candidate)) return candidate;
+            if (!hiddenFallback) hiddenFallback = candidate;
+          }
         } catch {}
       }
+      if (hiddenFallback && step.allowHidden === true) return hiddenFallback;
     }
     if (typeof step.text === 'string' && step.text.trim()) {
       const needle = step.text.trim().toLowerCase();
       if (!refMap.size) indexInteractiveElements();
       let partial = null;
       for (const el of refMap.values()) {
-        if (!el.isConnected) continue;
+        if (!el.isConnected || !isVisible(el)) continue;
         const d = describeElement(el);
         const hay = String(d.label || '').toLowerCase();
         if (hay === needle) return el;

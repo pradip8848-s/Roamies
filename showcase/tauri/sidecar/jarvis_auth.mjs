@@ -204,7 +204,28 @@ export function createJarvisAuthVault({
     has(key) {
       return key in loadAll();
     },
+    getVaultStatus() {
+      const exists = fs.existsSync(vaultFile);
+      let mode = useDpapi ? 'Windows DPAPI (CurrentUser)' : 'AES-256-GCM Local Vault';
+      if (exists) {
+        try {
+          const head = fs.readFileSync(vaultFile).subarray(0, 5).toString('ascii');
+          mode = head === 'DPAPI' ? 'Windows DPAPI (CurrentUser)' : 'AES-256-GCM Local Vault';
+        } catch {}
+      }
+      return {
+        vaultFile,
+        exists,
+        mode,
+        brand: 'Pradip-JARVIS/3.3',
+        dpapiActive: mode.startsWith('Windows DPAPI'),
+        keyCount: Object.keys(loadAll()).filter((k) => !k.startsWith('_')).length,
+        keys: Object.keys(loadAll()).filter((k) => !k.startsWith('_')),
+        allowlistedHostCount: ALLOWED_LLM_HOSTS.size,
+        netGuardHosts: ALLOWED_LLM_HOSTS.size,
+      };
+    },
     checkHost: checkAllowedHost,
-    brand: JARVIS_OAUTH_BRAND,
+    brand: { ...JARVIS_OAUTH_BRAND, userAgent: 'Pradip-JARVIS/3.3 (Windows NT 10.0; Win64; x64)' },
   };
 }

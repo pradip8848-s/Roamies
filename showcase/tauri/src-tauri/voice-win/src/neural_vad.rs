@@ -51,6 +51,10 @@ impl SileroVad {
         let session = match Session::builder(&env)
             .map_err(|e| e.to_string())
             .and_then(|b| b.with_intra_threads(1).map_err(|e| e.to_string()))
+            .and_then(|b| b.with_inter_threads(1).map_err(|e| e.to_string()))
+            .and_then(|b| b.with_parallel_execution(false).map_err(|e| e.to_string()))
+            .and_then(|b| b.with_intra_op_spinning(false).map_err(|e| e.to_string()))
+            .and_then(|b| b.with_inter_op_spinning(false).map_err(|e| e.to_string()))
             .and_then(|mut b| b.commit_from_file(&model).map_err(|e| e.to_string()))
         {
             Ok(s) => s,
@@ -228,6 +232,10 @@ impl OpenWakeWord {
             match Session::builder(&env)
                 .map_err(|e| e.to_string())
                 .and_then(|b| b.with_intra_threads(1).map_err(|e| e.to_string()))
+                .and_then(|b| b.with_inter_threads(1).map_err(|e| e.to_string()))
+                .and_then(|b| b.with_parallel_execution(false).map_err(|e| e.to_string()))
+                .and_then(|b| b.with_intra_op_spinning(false).map_err(|e| e.to_string()))
+                .and_then(|b| b.with_inter_op_spinning(false).map_err(|e| e.to_string()))
                 .and_then(|mut b| b.commit_from_file(p).map_err(|e| e.to_string()))
             {
                 Ok(s) => Some(s),

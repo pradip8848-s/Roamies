@@ -146,6 +146,17 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
     if !target_handled && starts_interaction(msg) {
         follow_cursor(app);
     }
+    #[cfg(target_os = "windows")]
+    if starts_interaction(msg) {
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            for (label, w) in app2.webview_windows() {
+                if is_overlay(&label) {
+                    keep_on_top(&w, true);
+                }
+            }
+        });
+    }
     if shows_answer(msg) {
         to_voice(app, &json!({ "cmd": "handoff" }));
     }
@@ -375,6 +386,90 @@ fn exclude_from_capture(w: &WebviewWindow) {
     }
 }
 
+/// Puts an overlay back at the top of the always-on-top windows (`force`), or only if it lost always-on-top. After
+/// sleep or a screen change Windows can leave it under other windows, and Show Roamies then did nothing (#202).
+#[cfg(target_os = "windows")]
+fn keep_on_top(w: &WebviewWindow, force: bool) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: i32 = 0x8;
+    const HWND_TOPMOST: isize = -1;
+    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    const FLAGS: u32 = 0x1 | 0x2 | 0x10;
+    let Ok(h) = w.hwnd() else { return false };
+    let h = h.0 as isize;
+    if !force && unsafe { GetWindowLongW(h, GWL_EXSTYLE) } & WS_EX_TOPMOST != 0 {
+        // Still allow periodic z-order re-promotion on force=true; non-force skips when already topmost.
+        return false;
+    }
+    unsafe { SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, FLAGS) != 0 }
+}
+
+/// Unlocks Windows Foreground Lock cleanly so Type-to-Ask, Command Palette, and Approval dialogs
+/// always receive immediate keyboard focus instead of merely flashing the taskbar.
+#[cfg(target_os = "windows")]
+fn force_foreground(w: &WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn AttachThreadInput(attach: u32, attach_to: u32, flag: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    let Ok(h) = w.hwnd() else { return };
+    let target = h.0 as isize;
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 { GetWindowThreadProcessId(fg, std::ptr::null_mut()) } else { 0 };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+        BringWindowToTop(target);
+        SetForegroundWindow(target);
+        if attached {
+            AttachThreadInput(fg_tid, cur_tid, 0);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+const WS_EX_TOOLWINDOW: i32 = 0x80;
+/// The overlay's extended style with the tool-window bit. Chromium apps (Chrome, Edge, Teams, Discord) stop drawing
+/// video in a window they think another one fully covers, and only skip click-through and tool windows when deciding.
+/// While the Roamie is hot or dragged the overlay isn't click-through, so it blacked out video calls below it (#187).
+#[cfg(any(target_os = "windows", test))]
+fn overlay_ex_style(ex: i32) -> i32 {
+    ex | WS_EX_TOOLWINDOW
+}
+
+/// Keeps an overlay a tool window. tao rewrites the whole style on every flag change, so this follows each one.
+#[cfg(target_os = "windows")]
+fn not_covering(w: &WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    if !is_overlay(w.label()) {
+        return;
+    }
+    let Ok(h) = w.hwnd() else { return };
+    let h = h.0 as isize;
+    let ex = unsafe { GetWindowLongW(h, GWL_EXSTYLE) };
+    if overlay_ex_style(ex) != ex {
+        unsafe { SetWindowLongW(h, GWL_EXSTYLE, overlay_ex_style(ex)) };
+    }
+}
+
 /// Cursor entered or left something clickable: flip click-through per overlay without clobbering other monitors.
 #[tauri::command]
 fn set_hot(window: WebviewWindow, hot: bool) {
@@ -398,6 +493,8 @@ fn set_hot(window: WebviewWindow, hot: bool) {
         OVERLAY_HOT.store(hot, Ordering::Relaxed);
     }
     let _ = window.set_ignore_cursor_events(!hot);
+    #[cfg(target_os = "windows")]
+    not_covering(&window);
 }
 
 /// Linux: the parts of this overlay that take clicks, as [x, y, w, h, …] in CSS px (host.js). Everything else
@@ -468,6 +565,8 @@ fn sidecar_send(app: AppHandle, msg: Value) {
 fn set_typing(app: AppHandle, window: WebviewWindow, on: bool) {
     let was = TYPING.swap(on, Ordering::Relaxed);
     let _ = window.set_focusable(on);
+    #[cfg(target_os = "windows")]
+    not_covering(&window);
     // COSMIC: the unmanaged overlay can't get the keyboard, so it's an ordinary window while typing (linux.rs).
     #[cfg(target_os = "linux")]
     if linux::unmanaged_overlay() && was != on {
@@ -476,6 +575,11 @@ fn set_typing(app: AppHandle, window: WebviewWindow, on: bool) {
     let _ = was;
     if on {
         let _ = window.set_focus();
+        #[cfg(target_os = "windows")]
+        {
+            keep_on_top(&window, true);
+            force_foreground(&window);
+        }
         #[cfg(target_os = "linux")]
         if !linux::unmanaged_overlay() {
             linux::activate(&window);
@@ -1267,6 +1371,17 @@ fn activate_app(app: &AppHandle) {
 }
 
 fn activate_window(app: &AppHandle, label: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let label = label.to_owned();
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app2.get_webview_window(&label) {
+                let _ = w.set_focus();
+                force_foreground(&w);
+            }
+        });
+    }
     #[cfg(target_os = "macos")]
     {
         let ptr = app.get_webview_window(label).and_then(|w| w.ns_window().ok()).map(|p| p as usize);
@@ -1292,7 +1407,7 @@ fn starts_interaction(msg: &Value) -> bool {
     let kind = msg.get("kind").and_then(Value::as_str);
     let ty = |k: &str| msg.get(k).and_then(Value::as_str);
     match kind {
-        Some("summon" | "say" | "ask" | "list") => true,
+        Some("summon" | "say" | "ask" | "list" | "palette_toggle") => true,
         Some("voice") => ty("type") == Some("state") && ty("state") == Some("listening"),
         Some("agent") => msg.pointer("/e/type").and_then(Value::as_str) == Some("start"),
         _ => false,
@@ -1883,7 +1998,8 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         *AUDIO_OVERLAY.lock().unwrap() = None;
     }
     let gen = GENERATION.fetch_add(1, Ordering::Relaxed);
-    let monitors = app.available_monitors()?;
+    let mut monitors = app.available_monitors()?;
+    monitors.sort_by_key(|m| (m.position().x, m.position().y));
     *BUILT_FOR.lock().unwrap() = screens(&monitors);
     let ids = app.state::<Roster>().0.lock().unwrap().clone();
     #[cfg(not(target_os = "windows"))]
@@ -1988,6 +2104,7 @@ fn build_overlays(app: &AppHandle) -> tauri::Result<()> {
         w.set_ignore_cursor_events(true)?;
         #[cfg(target_os = "windows")]
         {
+            not_covering(&w);
             // Place at exact physical pixels on Windows so mixed-DPI monitors never shift due to logical-position rounding.
             let _ = w.set_position(*px);
             let _ = w.set_size(tauri::PhysicalSize::new(pz.width, pz.height.saturating_sub(1)));
@@ -2297,6 +2414,12 @@ fn watch_screens(app: AppHandle) {
             if refresh_screen_notches() {
                 to_sidecar(&app2, &json!({ "type": "notch_screen", "on": HAS_NOTCH.load(Ordering::SeqCst) }));
             }
+            #[cfg(target_os = "windows")]
+            for (label, w) in app2.webview_windows() {
+                if is_overlay(&label) && keep_on_top(&w, false) {
+                    eprintln!("[overlays] {label} had lost always-on-top; put it back");
+                }
+            }
             let Ok(monitors) = app2.available_monitors() else { return };
             let now = screens(&monitors);
             let have = app2.webview_windows().keys().filter(|l| is_overlay(l)).count();
@@ -2327,10 +2450,13 @@ fn pump_cursor(app: AppHandle) {
     let mut last_raw = (f64::NAN, f64::NAN);
     let mut last_switch_ms: Option<u64> = None;
     let mut was_down = false;
+    let mut idle_ticks: u32 = 0;
     let mut tap = tap::Tap::new();
     thread::spawn(move || loop {
-        // A steady 8 ms beat (sleep alone drifts and bunches samples up).
-        next += Duration::from_millis(8);
+        // Adaptive cadence: 8 ms when active or keys/mouse moving; 24 ms when completely stationary >500ms (3x less idle CPU).
+        let active_now = TYPING.load(Ordering::Relaxed) || INK_WAIT.load(Ordering::Relaxed) || OVERLAY_HOT.load(Ordering::Relaxed);
+        let step_ms = if !active_now && idle_ticks > 60 && mods_down() == 0 { 24 } else { 8 };
+        next += Duration::from_millis(step_ms);
         let now = std::time::Instant::now();
         if next > now {
             thread::sleep(next - now);
@@ -2338,10 +2464,16 @@ fn pump_cursor(app: AppHandle) {
             next = now;
         }
         n = n.wrapping_add(1);
+        let cur_mods = mods_down();
+        if cur_mods != 0 || active_now {
+            idle_ticks = 0;
+        } else {
+            idle_ticks = idle_ticks.saturating_add(1);
+        }
         // The type-to-ask shortcut: a quick tap of its two modifier keys. Not while the setup guide is open (its
         // Shortcuts step is where the pair is picked, and its chat has a field of its own).
         let chord = WRITE_CHORD.load(Ordering::Relaxed);
-        if chord != 0 && tap.step(chord, mods_down(), other_input_down, start.elapsed().as_millis() as u64) && !ONBOARDING.load(Ordering::Relaxed) {
+        if chord != 0 && tap.step(chord, cur_mods, other_input_down, start.elapsed().as_millis() as u64) && !ONBOARDING.load(Ordering::Relaxed) {
             to_sidecar(&app, &json!({ "type": "write_tap" }));
         }
         // A drawing waits for a click: report each press (where, when) to the overlays, which check it hit the mark.
@@ -2388,6 +2520,9 @@ fn pump_cursor(app: AppHandle) {
         // Cursor still: nothing new to send, so skip the per-window lookups (each is a main-thread round trip).
         if (raw.x, raw.y) == last_raw && n % 240 != 1 {
             continue;
+        }
+        if (raw.x, raw.y) != last_raw {
+            idle_ticks = 0;
         }
         last_raw = (raw.x, raw.y);
         let cur = cursor_from_raw(raw.x, raw.y, primary_scale);
@@ -2682,7 +2817,11 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         // A drawing is on a window (or isn't any more): the voice helper reports clicks there that change the screen.
         Some("watch_clicks") => to_voice(app, &json!({ "cmd": "watch_clicks", "on": msg.get("on").and_then(Value::as_bool) == Some(true) })),
-        Some("quit") => app.exit(0),
+        Some("quit") => {
+            #[cfg(target_os = "windows")]
+            win_foreground::stop();
+            app.exit(0);
+        }
         Some("onboard") => {
             if let Some(m) = msg.get("msg") {
                 to_onboarding(app, m);
@@ -2690,7 +2829,7 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
         }
         Some("onboarding") => open_onboarding(app, msg.get("mode").and_then(Value::as_str)),
         Some("keybinds") => {
-            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list")] {
+            for (slot, which) in [(0usize, "summon"), (1, "snap"), (2, "list"), (3, "palette")] {
                 if let Some(accel) = msg.get(which).and_then(Value::as_str) {
                     if let Err(e) = set_hotkey(slot, accel) {
                         eprintln!("{which} shortcut {accel}: {e}");
@@ -2944,6 +3083,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::panel_zoom;
+
+    // #187: Chromium counts a window as covering it unless it's click-through or a tool window (ui/gfx/win/hwnd_util.cc).
+    #[test]
+    fn the_overlay_never_covers_video_in_chromium_apps() {
+        let ignored_by_chromium = |ex: i32| ex & (0x20 | super::WS_EX_TOOLWINDOW) != 0;
+        let (topmost, click_through) = (0x8, 0x20 | 0x80000);
+        assert!(!ignored_by_chromium(topmost), "hot, before the fix");
+        assert!(ignored_by_chromium(super::overlay_ex_style(topmost)), "hot");
+        assert!(ignored_by_chromium(super::overlay_ex_style(topmost | click_through)), "click-through");
+        assert_eq!(super::overlay_ex_style(topmost) & topmost, topmost, "keeps the rest");
+    }
 
     // #215: Windows' text size made the page draw about 1.4 times bigger than the window sized for its screen.
     #[test]

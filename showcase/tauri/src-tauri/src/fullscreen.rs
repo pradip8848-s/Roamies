@@ -205,19 +205,22 @@ mod win {
     extern "system" {
         fn GetForegroundWindow() -> isize;
         fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
     }
 
-    /// Returns the physical-pixel monitor rect of a fullscreen game/D3D app if one is in front, else None.
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: i32 = 0x00C0_0000;
+    const WS_THICKFRAME: i32 = 0x0004_0000;
+    const QUNS_PRESENTATION_MODE: i32 = 4;
+
+    /// Returns the physical-pixel monitor rect of a fullscreen game, presentation, or borderless fullscreen video
+    /// app if one is in front (ignoring desktop shell Progman/WorkerW), else None.
     fn fullscreen_monitor_px() -> Option<Rect> {
         unsafe {
-            let mut state: i32 = 0;
-            let hr = SHQueryUserNotificationState(&mut state);
-            if hr != 0 || (state != QUNS_RUNNING_D3D_FULL_SCREEN && state != QUNS_BUSY) {
-                return None;
-            }
             let fg = GetForegroundWindow();
             if fg == 0 {
                 return None;
@@ -226,6 +229,14 @@ mod win {
             GetWindowThreadProcessId(fg, &mut pid);
             if pid == 0 || pid == std::process::id() {
                 return None;
+            }
+            let mut cls = [0u16; 64];
+            let clen = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+            if clen > 0 {
+                let name = String::from_utf16_lossy(&cls[..clen as usize]);
+                if matches!(name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+                    return None;
+                }
             }
             let mut wr = Rect::default();
             if GetWindowRect(fg, &mut wr) == 0 {
@@ -246,7 +257,15 @@ mod win {
             }
             let m = mi.rc_monitor;
             let covers = wr.left <= m.left + 2 && wr.top <= m.top + 2 && wr.right >= m.right - 2 && wr.bottom >= m.bottom - 2;
-            covers.then_some(m)
+            if !covers {
+                return None;
+            }
+            let mut state: i32 = 0;
+            let hr = SHQueryUserNotificationState(&mut state);
+            let quns_fs = hr == 0 && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE);
+            let style = GetWindowLongW(fg, GWL_STYLE);
+            let borderless_fs = (style & WS_CAPTION) == 0 && (style & WS_THICKFRAME) == 0;
+            (quns_fs || borderless_fs).then_some(m)
         }
     }
 
@@ -282,6 +301,9 @@ mod win {
                                     crate::OVERLAY_HOT.store(!g.is_empty(), Ordering::Relaxed);
                                 }
                             }
+                        } else {
+                            // Fullscreen cleared on this monitor: re-promote overlay cleanly above other windows.
+                            let _ = crate::keep_on_top(&w, true);
                         }
                         let _ = w.eval(format!("window.__roamieGame&&__roamieGame({on_this_mon})"));
                     }

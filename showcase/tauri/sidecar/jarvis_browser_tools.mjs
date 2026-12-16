@@ -116,17 +116,19 @@ export function createEdgeBrowserTools({
     },
     {
       name: 'edge_read_page',
-      description: 'Read clean text, headings, media state, and numbered controls ([ref]) from any Edge tab. Password/OTP fields are masked.',
+      description: 'Read clean text, headings, media state, and numbered controls ([ref]) from any Edge tab. Pass diff:true on follow-up reads to return only DOM changes. Password/OTP fields are masked.',
       parameters: z.object({
         tabId: z.number().int().optional(),
         maxChars: z.number().int().optional(),
         maxElements: z.number().int().optional(),
+        diff: z.boolean().optional(),
       }),
       async execute(args) {
         const res = await edgeBridge.call('read_page', {
           ...args,
           maxChars: args.maxChars ?? 3500,
           maxElements: args.maxElements ?? 55,
+          diff: args.diff === true,
         });
         const scrubbed = scrubJson(res);
         // Cache element screen coordinates + domGen locally, then strip bulky rect/screenCenter before returning to LLM!
@@ -250,12 +252,13 @@ export function createEdgeBrowserTools({
     },
     {
       name: 'edge_workflow',
-      description: 'Run a fast batched multi-step Edge workflow in one call (navigate, wait_for_autofill, wait_for, click, query_links, parallel download_links, read_summary). Cuts 2-min multi-turn Moodle/portal tasks down to <15s. Enforces Sacred Rule 4 banking/vault blocks.',
+      description: 'Run a fast batched multi-step Edge workflow in one call (navigate, wait_for_autofill, wait_for, click, query_links, parallel download_links, read_summary). Runs silently in background by default for read/query/download tasks so it never steals focus. Enforces Sacred Rule 4 banking/vault blocks.',
       parameters: z.object({
         tabId: z.number().int().optional(),
         workflowId: z.string().optional(),
         allowedHosts: z.array(z.string()).optional(),
         deadlineMs: z.number().int().optional(),
+        background: z.boolean().optional(),
         steps: z.array(z.object({
           op: z.enum(['navigate', 'wait_for_autofill', 'wait_for', 'click', 'query_links', 'download_links', 'read_summary']),
           url: z.string().optional(),
@@ -280,8 +283,10 @@ export function createEdgeBrowserTools({
             if (!chk.allowed) return JSON.stringify({ ok: false, blocked: true, error: chk.reason });
           }
         }
+        const readOnlyBg = (args.steps || []).every((s) => ['navigate', 'query_links', 'download_links', 'read_summary', 'wait_for'].includes(s.op));
+        const background = typeof args.background === 'boolean' ? args.background : readOnlyBg;
         const timeoutMs = Math.min(45_000, Math.max(18_000, (args.deadlineMs || 15_000) + 5_000));
-        const res = await edgeBridge.call('workflow', args, { timeoutMs });
+        const res = await edgeBridge.call('workflow', { ...args, background }, { timeoutMs });
         return JSON.stringify(scrubJson(res));
       },
     },

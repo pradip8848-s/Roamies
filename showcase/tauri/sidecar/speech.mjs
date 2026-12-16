@@ -2,9 +2,9 @@
 // picks out the spoken part a sentence at a time, so speech can start before the reply is finished:
 // - prose is spoken; list lines ("- ", "1. "), quotes ("> ", drafts), headings, tables, code blocks and the
 //   "Sources:" line are for the screen only (lists and drafts show on screen, never read out).
-// - markdown, links, URLs, emoji, file paths and long code are dropped from what's said.
+// - markdown, emoji and long code are dropped from what's said, and so are web and file addresses: a link is said as
+//   its name, a bare address or file path not at all (#272). The bubble still shows them.
 import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
-
 const SENTENCE_END = /[.!?…]+["'”’)\]]*(?=\s)/g;
 const SCREEN_ONLY = /^\s*(?:[-*•+]\s|\d{1,2}[.)]\s|>|#{1,6}\s|\||sources?\s*:)/i;
 const LONG = 220; // speak a run-on sentence in pieces rather than wait for its end
@@ -130,13 +130,98 @@ function mathWords(s) {
   return s;
 }
 
+// Web and file addresses are never said (#272): the voice read a whole file:///Users/…%20… link out. A link
+// [name](address) is said as its name. A bare web address, file:// URL or path from the top of a disk (~/…, /Users/…,
+// C:\…) is left out, and the punctuation after it stays (the sentence's full stop). A link's address may hold brackets
+// (…/Cessna_172_(aircraft)), and spaces when it starts like an address (a model that didn't write %20).
+const LINK = /!?\[([^[\]\n]*)\]\((?:<[^<>\n]*>|(?:[a-z][\w+.-]*:|[/~.#])(?:[^()\n]|\([^()\n]*\))*|(?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"\n]*")?)\)/gi;
+// A link still coming in at the end of the text: "[name", "[name]" or "[name](file:///Users/…".
+const OPEN_LINK = /!?\[[^[\]\n]*(?:\](?:\((?:[^()\n]|\([^()\n]*\))*(?:\([^()\n]*)?)?)?$/;
+// Where a bare address starts: a web address (group 1), or a file:// URL, a home or system folder or a drive letter
+// followed by a path.
+const ADDRESS = /(<?\b(?:https?:\/\/|www\.))|<?\bfile:\/\/|(?:(?<![\w~\/\\.:-])(?:~|\/(?:Users|home|Volumes|Library|Applications|System|private|tmp|var|opt|usr|etc|mnt))|(?<![\w\/\\])[a-z]:)(?=[\/\\][^\s\/\\])/gi;
+const TAIL = /[.,!?;:)\]>"'”’*`]*$/; // what can follow an address without being part of it
+const EXT = /\.[a-z][a-z0-9]{0,4}$/i; // a file's name: notes.txt, Script (revised).txt
+// Words that carry the sentence on after a path ("in ~/Desktop as notes.txt", "~/Desktop and/or your iCloud"): a name
+// with spaces doesn't go on through them, unless the path already has one and a file's name follows close by
+// ("…/02 Aviation/Weight and balance.xlsx").
+const JOINS = new Set('a an and as at but by for from in into is it its next now on or so that the then to was were which with'.split(' '));
+
+/** How many characters at the end of an address are punctuation after it. A ")" that closes a "(" in it is its own. */
+function tailLength(run) {
+  let tail = run.match(TAIL)[0];
+  const body = run.slice(0, run.length - tail.length);
+  let open = body.split('(').length - body.split(')').length;
+  while (open-- > 0 && tail.includes(')')) tail = tail.slice(tail.indexOf(')') + 1);
+  return tail.length;
+}
+const urlEnd = (s, at) => { const run = s.slice(at).match(/^\S*/)[0]; return at + run.length - tailLength(run); };
+/**
+ * Where a path ends that goes on at `at` (the / or \ after its root). At the first space, or past it when a name in it
+ * has spaces ("…/02 Aviation & Civil Air Patrol/…", "…/Script (revised).txt"): within a few words, with no comma or
+ * full stop on the way, comes another / or a file's name, and no word like "and" or "as" (see JOINS).
+ * open: the text is still coming in, and a path that could go on past its end runs to the end.
+ */
+function pathEnd(s, at, open, limit) {
+  const nl = s.indexOf('\n', at), stop = nl < 0 ? limit : Math.min(nl, limit);
+  const words = []; // [from, to] of each word, while they're one space apart
+  for (const m of s.slice(at, stop).matchAll(/\S+/g)) {
+    const from = at + m.index;
+    if (words.length && from !== words.at(-1)[1] + 1) break;
+    words.push([from, from + m[0].length]);
+  }
+  if (!words.length) return at;
+  const bare = (k) => words[k][1] - tailLength(s.slice(words[k][0], words[k][1])); // without the punctuation after it
+  const name = (k) => s.slice(words[k][0], bare(k));
+  let k = 0, spaced = false;
+  for (;;) {
+    if (bare(k) < words[k][1] || EXT.test(name(k).split(/[/\\]/).pop())) return bare(k); // its clause ends, or a file
+    let next = -1, joins = false;
+    for (let j = k + 1; j <= k + 6 && next < 0; j++) {
+      if (j >= words.length) { if (open && stop === s.length) return s.length; break; }
+      const w = name(j);
+      if (/^(?:before|after|while|versus|until|contains?|includes?|holds?|has|have|shows?|lists?|stores?|keeps?|needs?|requires?|opens?|where|when|because|\d+(?:\/\d+)+)$/i.test(w)) break;
+      if (JOINS.has(w.split(/[/\\]/)[0])) joins = true;
+      if (/[/\\]/.test(w) || EXT.test(w)) next = j;
+      else if (bare(j) < words[j][1]) break; // the clause ends first
+    }
+    if (next < 0 || (joins && !(spaced && next <= k + 4 && EXT.test(name(next))))) return bare(k);
+    k = next; spaced = true;
+  }
+}
+/** The bare addresses in s, as [from, to] (the punctuation after one isn't in it). */
+function addresses(s, open = false) {
+  const found = [];
+  // A second address cannot be part of a spaced file name.
+  const starts = [...s.matchAll(ADDRESS)];
+  for (const [i, m] of starts.entries()) {
+    if (found.length && m.index < found.at(-1)[1]) continue; // a path inside the last address
+    const at = m.index + m[0].length;
+    if (at === s.length || /\s/.test(s[at])) continue;
+    found.push([m.index, m[1] ? urlEnd(s, at) : pathEnd(s, at, open, starts[i + 1]?.index ?? s.length)]);
+  }
+  return found;
+}
+/** s without its bare addresses: "Saved to /Users/me/notes.txt." → "Saved to.", "(see https://x.y)" → "(see)". */
+export function withoutAddresses(s) {
+  let out = '', last = 0;
+  for (let [from, to] of addresses(s)) {
+    let before = s.slice(last, from);
+    if (s[from] === '<' && s[to] === '>') to++; // <https://…>
+    const mark = /^(?:\*+|`)/.exec(s.slice(to))?.[0]; // **~/notes.txt** or `~/notes.txt`: the marks go too
+    if (mark && before.endsWith(mark)) { before = before.slice(0, -mark.length); to += mark.length; }
+    if (/^[)\]]/.test(s.slice(to))) before = before.trimEnd();
+    out += before; last = to;
+  }
+  return out + s.slice(last);
+}
+
 export function speakable(text) {
   let s = redactSensitiveOutput(String(text ?? ''));
-  s = s.replace(/\[([^\]]*)\]\((?:https?:|mailto:)[^)]*\)/g, '$1') // [name](url) → name
-    .replace(/<?\b(?:https?:\/\/|www\.)\S+/gi, (u) => u.match(/[.,!?;:)>]*$/)[0].replace(/>/g, '')) // bare URLs (keep the full stop)
+  s = withoutAddresses(s.replace(LINK, '$1')) // [name](address) → name; bare addresses and paths go (the full stop stays)
     .replace(/`([^`]*)`/g, (_, c) => (c.length > 24 || /[/\\{}();=<>]|^\S+\.[a-z0-9]{1,5}$/i.test(c) ? '' : c)) // code: short words only
     .replace(/(\*\*|__|\*|~~)(?=\S)([^*~]*?\S)\1/g, '$2') // bold, italic, strike
-    .replace(/(?:^|\s)(?:~|\/)?(?:[\w.-]+\/){2,}[\w-]*(?:\.\w+)*/g, ' ') // file paths (the sentence's full stop stays)
+    .replace(/(?:^|\s)(?:~|\/)?(?:[\w.-]+\/){2,}[\w-]*(?:\.\w+)*/g, (p) => (/^[\s\d./]+$/.test(p) ? p : ' ')) // other file paths (the sentence's full stop stays), not dates (12/14/2026)
     .replace(/\[REDACTED_(?:KEY|JWT|PRIVATE_KEY|OTP|CARD|SECRET)\]/g, 'redacted')
     .replace(/\[([^\]]{1,40})\]/g, (m, inner, at, all) => (IS_CUE.test(m) || (LOOSE.test(m) && SENTENCE_START.test(all.slice(0, at))) ? m.toLowerCase() : inner)) // voice cues stay; [placeholders] lose their brackets (Fish would act them out)
     .replace(/[\s\S]+/, mathWords)
@@ -149,23 +234,42 @@ export function speakable(text) {
   return /[\p{L}\p{N}]/u.test(s.replace(CUE, '')) ? s : '';
 }
 
+// Where a line may not be cut: inside a link or an address, so speakable gets each one whole (#272). Otherwise the
+// full stop in "[Dr. Who notes](…)" or a space in a long line's link name split it, and the address was read out.
+// open: the line is still coming in, and a link not finished yet runs to its end.
+function unbroken(line, open) {
+  const spans = [...line.matchAll(LINK)].map((m) => [m.index, m.index + m[0].length]).concat(addresses(line, open));
+  const m = open ? OPEN_LINK.exec(line) : null;
+  if (m) spans.push([m.index, line.length]);
+  return (at) => spans.some(([a, b]) => at > a && at < b);
+}
+/** The last `sub` at or before `from` that isn't inside a link or address, or -1. */
+function lastOutside(line, sub, from, inside) {
+  let i = line.lastIndexOf(sub, from);
+  while (i > 0 && inside(i)) i = line.lastIndexOf(sub, i - 1);
+  return i;
+}
+
 // VoiceStudio's first chunk (early): cut at the first clause break or sentence end that is EARLY_MIN characters in,
 // else at a word once EARLY_WORDS are in with no sentence ended. Returns { end, from } (the chunk is line.slice(0, end)
-// and the text goes on from `from`), or null to take the normal sentence rules.
+// and the text goes on from `from`), or null to take the normal sentence rules. Never inside a link or address.
 const EARLY_MIN = 30, EARLY_WORDS = 60;
-function earlyCut(line, nl, all) {
+function earlyCut(line, nl, all, inside) {
   let best = null;
-  const take = (end, from) => { if (end >= EARLY_MIN && (!best || end < best.end)) best = { end, from }; };
+  const take = (end, from) => { if (end >= EARLY_MIN && !inside(end) && (!best || end < best.end)) best = { end, from }; };
   for (const m of line.matchAll(/[,;:](?=\s)/g)) take(m.index + 1, m.index + 1);
   for (const m of line.matchAll(/\s[-–—](?=\s)/g)) take(m.index, m.index + m[0].length); // a spaced dash: not said
-  let ended = false;
+  SENTENCE_END.lastIndex = 0;
   for (const m of line.matchAll(SENTENCE_END)) {
     const end = m.index + m[0].length;
-    if (end < line.length || nl >= 0 || all) { ended = true; take(end, end); } // at the end of a finished reply, its last sentence is complete
+    if (inside(end)) continue;
+    if (end < EARLY_MIN) return null;
+    if (end < line.length || nl >= 0 || all) take(end, end);
+    break;
   }
   if (best) return best;
-  if (ended || line.length < EARLY_WORDS) return null;
-  const sp = line.lastIndexOf(' ', EARLY_WORDS);
+  if (line.length < EARLY_WORDS) return null;
+  const sp = lastOutside(line, ' ', EARLY_WORDS, inside);
   return sp > 0 ? { end: sp, from: sp } : null;
 }
 
@@ -228,17 +332,21 @@ export class SpeechText {
         continue;
       }
       if (nl === 0) { this.buf = this.buf.slice(1); this.atLineStart = true; continue; } // blank line
-      // Prose: a full line, or a sentence that has ended.
+      // Prose: a full line, or a sentence that has ended (never inside a link or an address).
       const line = nl < 0 ? this.buf : this.buf.slice(0, nl);
-      const first = this.early && !this.chunks ? earlyCut(line, nl, all) : null;
+      const inside = unbroken(line, nl < 0 && !all);
+      const first = this.early && !this.chunks ? earlyCut(line, nl, all, inside) : null;
       let cut = -1, from = -1;
       if (first) { cut = first.end; from = first.from; }
       else {
         SENTENCE_END.lastIndex = 0;
         let m;
-        while ((m = SENTENCE_END.exec(line))) { if (m.index + m[0].length < line.length || nl >= 0) { cut = m.index + m[0].length; break; } }
+        while ((m = SENTENCE_END.exec(line))) {
+          const end = m.index + m[0].length;
+          if (!inside(end) && (end < line.length || nl >= 0)) { cut = end; break; }
+        }
         if (cut < 0 && nl >= 0) cut = nl;
-        if (cut < 0 && line.length > LONG) { const sp = line.lastIndexOf(', ', LONG); cut = sp > 40 ? sp + 1 : line.lastIndexOf(' ', LONG); }
+        if (cut < 0 && line.length > LONG) { const sp = lastOutside(line, ', ', LONG, inside); cut = sp > 40 ? sp + 1 : lastOutside(line, ' ', LONG, inside); }
         if (cut <= 0) {
           if (all) { this.out(this.buf); this.buf = ''; }
           return;

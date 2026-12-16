@@ -741,5 +741,23 @@ export function createJarvisTts({
       consecutiveFailures = 0;
       try { onBreakerChange(status()); } catch {}
     },
+    setProsody: ({ rate: nextRate, pitch: nextPitch } = {}) => {
+      if (typeof nextRate === 'string' && /^[+-]?\d{1,3}%$/.test(nextRate)) rate = nextRate;
+      if (typeof nextPitch === 'string' && /^[+-]?\d{1,3}(?:Hz|%)$/.test(nextPitch)) pitch = nextPitch;
+      preloadCache.clear();
+      return { voice, rate, pitch };
+    },
+    clearCache: () => {
+      preloadCache.clear();
+      if (!cacheDir) return { cleared: 0 };
+      let removed = 0;
+      try {
+        for (const f of fs.readdirSync(cacheDir)) {
+          if (f.endsWith('.mp3')) { fs.unlinkSync(path.join(cacheDir, f)); removed++; }
+        }
+      } catch {}
+      return { cleared: removed };
+    },
+    getProsody: () => ({ voice, rate, pitch }),
   };
 }

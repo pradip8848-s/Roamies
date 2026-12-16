@@ -127,6 +127,7 @@ pub struct Sink {
     resampler: Option<Resampler>,
     hpf: HighPass80,
     aec: Option<Arc<Mutex<EchoCanceller>>>,
+    aec_active: Arc<AtomicBool>,
     health: Arc<AudioHealth>,
     channels: usize,
     ch_energy: Vec<f32>,
@@ -136,13 +137,20 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn new(buf: Arc<Mutex<Vec<f32>>>, tx: SyncSender<Ev>, aec: Option<Arc<Mutex<EchoCanceller>>>, health: Arc<AudioHealth>) -> Self {
+    pub fn new(
+        buf: Arc<Mutex<Vec<f32>>>,
+        tx: SyncSender<Ev>,
+        aec: Option<Arc<Mutex<EchoCanceller>>>,
+        aec_active: Arc<AtomicBool>,
+        health: Arc<AudioHealth>,
+    ) -> Self {
         Sink {
             buf,
             tx,
             resampler: None,
             hpf: HighPass80::new(RATE),
             aec,
+            aec_active,
             health,
             channels: 1,
             ch_energy: vec![0.0],
@@ -209,18 +217,21 @@ impl Sink {
         // Strip DC bias & <80 Hz rumble before AEC and RMS metering
         self.hpf.process_slice(&mut self.out);
 
-        // Apply PBFDAF acoustic echo cancellation when loopback reference is attached.
-        // The mutex is only held for ~20us per 8ms hop (never nested with self.buf), so locking
-        // guarantees raw speaker echo never leaks unfiltered into VAD/OWW on contention.
-        let processed: &[f32] = if let Some(aec_arc) = &self.aec {
-            if let Ok(mut aec) = aec_arc.lock() {
-                aec.process_mic(&self.out, &mut self.cleaned);
-                if self.cleaned.is_empty() {
-                    return;
+        // Apply PBFDAF acoustic echo cancellation ONLY while JARVIS is actively speaking (Phase::Speaking).
+        // Bypassing AEC during quiet Wake/HandsFree eliminates 125 Hz idle FFT CPU burn completely.
+        let processed: &[f32] = if self.aec_active.load(Ordering::Relaxed) {
+            if let Some(aec_arc) = &self.aec {
+                if let Ok(mut aec) = aec_arc.lock() {
+                    aec.process_mic(&self.out, &mut self.cleaned);
+                    if self.cleaned.is_empty() {
+                        return;
+                    }
+                    &self.cleaned
+                } else {
+                    self.health.record_aec_skip();
+                    &self.out
                 }
-                &self.cleaned
             } else {
-                self.health.record_aec_skip();
                 &self.out
             }
         } else {
@@ -421,7 +432,7 @@ pub fn has_input() -> bool {
 /// Windows WASAPI Render Loopback capture via cpal 0.18: feeds speaker audio into our PBFDAF AEC so
 /// hands-free speaker barge-in works cleanly without headphones. Optional and non-fatal if unavailable.
 #[cfg(windows)]
-fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
+fn open_loopback(aec: Arc<Mutex<EchoCanceller>>, aec_active: Arc<AtomicBool>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
 
@@ -431,6 +442,7 @@ fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
         channels: usize,
         rate: u32,
         aec: Arc<Mutex<EchoCanceller>>,
+        aec_active: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample,
@@ -442,9 +454,22 @@ fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
         dev.build_input_stream::<T, _, _>(
             cfg,
             move |data: &[T], _| {
+                // Zero-CPU idle bypass: do not resample or lock AEC unless JARVIS is actively speaking.
+                if !aec_active.load(Ordering::Relaxed) {
+                    return;
+                }
                 mono.clear();
                 let ch = channels.max(1);
-                mono.extend(data.chunks(ch).map(|f| f.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / f.len() as f32));
+                let mut sum_sq = 0.0f32;
+                for f in data.chunks(ch) {
+                    let s = f.iter().map(|&x| x.to_sample::<f32>()).sum::<f32>() / f.len() as f32;
+                    sum_sq += s * s;
+                    mono.push(s);
+                }
+                // Drop dead-silent speaker frames so AEC doesn't run FFTs on zeros between sentences.
+                if mono.is_empty() || sum_sq < 1e-8 * (mono.len() as f32) {
+                    return;
+                }
                 out16.clear();
                 resampler.push(&mono, &mut out16);
                 if !out16.is_empty() {
@@ -466,17 +491,17 @@ fn open_loopback(aec: Arc<Mutex<EchoCanceller>>) -> Option<cpal::Stream> {
     let format = supported.sample_format();
     let cfg: cpal::StreamConfig = supported.into();
     let stream = match format {
-        SampleFormat::F32 => build_lb::<f32>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::I16 => build_lb::<i16>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::I24 => build_lb::<I24>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::I32 => build_lb::<i32>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::U16 => build_lb::<u16>(&out_dev, cfg, channels, rate, aec),
-        SampleFormat::U24 => build_lb::<U24>(&out_dev, cfg, channels, rate, aec),
+        SampleFormat::F32 => build_lb::<f32>(&out_dev, cfg, channels, rate, aec, aec_active),
+        SampleFormat::I16 => build_lb::<i16>(&out_dev, cfg, channels, rate, aec, aec_active),
+        SampleFormat::I24 => build_lb::<I24>(&out_dev, cfg, channels, rate, aec, aec_active),
+        SampleFormat::I32 => build_lb::<i32>(&out_dev, cfg, channels, rate, aec, aec_active),
+        SampleFormat::U16 => build_lb::<u16>(&out_dev, cfg, channels, rate, aec, aec_active),
+        SampleFormat::U24 => build_lb::<U24>(&out_dev, cfg, channels, rate, aec, aec_active),
         _ => return None,
     }
     .ok()?;
     stream.play().ok()?;
-    log("WASAPI speaker loopback active (AEC barge-in enabled)");
+    log("WASAPI speaker loopback active (speech-gated AEC barge-in enabled)");
     Some(stream)
 }
 
@@ -485,18 +510,27 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24, U24};
 
-    fn build<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, mut sink: Sink, err_tx: SyncSender<Ev>) -> Result<cpal::Stream, cpal::Error>
+    fn build<T>(
+        dev: &cpal::Device,
+        cfg: cpal::StreamConfig,
+        batch_samples: usize,
+        mut sink: Sink,
+        err_tx: SyncSender<Ev>,
+    ) -> Result<cpal::Stream, cpal::Error>
     where
         T: SizedSample,
         f32: FromSample<T>,
     {
-        let mut tmp = Vec::new();
+        let mut tmp = Vec::with_capacity(batch_samples.saturating_mul(2));
         dev.build_input_stream::<T, _, _>(
             cfg,
             move |data: &[T], _| {
-                tmp.clear();
                 tmp.extend(data.iter().map(|&s| s.to_sample::<f32>()));
-                sink.feed(&tmp);
+                // Batch 10ms WASAPI callbacks into ~32ms (512 @ 16kHz) frames to cut wakeups 3x and match Silero VAD.
+                if tmp.len() >= batch_samples {
+                    sink.feed(&tmp);
+                    tmp.clear();
+                }
             },
             move |e| {
                 if let Some(p) = mic_problem(&e, false) {
@@ -514,25 +548,29 @@ pub fn open_mic(mut sink: Sink) -> Result<Source, MicError> {
     let dev = picked.or_else(|| host.default_input_device()).ok_or_else(|| MicError::new("missing", "no default input device"))?;
     let supported = dev.default_input_config().map_err(open_failed)?;
     let health = sink.health.clone();
+    let aec_active = sink.aec_active.clone();
     #[cfg(windows)]
-    let loopback = sink.aec.clone().and_then(open_loopback);
-    sink.start(supported.sample_rate(), supported.channels() as usize);
+    let loopback = sink.aec.clone().and_then(|aec| open_loopback(aec, aec_active));
+    let rate = supported.sample_rate();
+    let ch = supported.channels() as usize;
+    let batch_samples = ((rate as usize * ch.max(1)) * 32 / 1000).max(ch.max(1));
+    sink.start(rate, ch);
     let err_tx = sink.tx.clone();
     let format = supported.sample_format();
     let cfg: cpal::StreamConfig = supported.into();
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&dev, cfg, sink, err_tx),
-        SampleFormat::F64 => build::<f64>(&dev, cfg, sink, err_tx),
-        SampleFormat::I8 => build::<i8>(&dev, cfg, sink, err_tx),
-        SampleFormat::I16 => build::<i16>(&dev, cfg, sink, err_tx),
+        SampleFormat::F32 => build::<f32>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::F64 => build::<f64>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::I8 => build::<i8>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::I16 => build::<i16>(&dev, cfg, batch_samples, sink, err_tx),
         // 24-bit mics (some USB and studio interfaces) come through as I24.
-        SampleFormat::I24 => build::<I24>(&dev, cfg, sink, err_tx),
-        SampleFormat::I32 => build::<i32>(&dev, cfg, sink, err_tx),
-        SampleFormat::I64 => build::<i64>(&dev, cfg, sink, err_tx),
-        SampleFormat::U8 => build::<u8>(&dev, cfg, sink, err_tx),
-        SampleFormat::U16 => build::<u16>(&dev, cfg, sink, err_tx),
-        SampleFormat::U24 => build::<U24>(&dev, cfg, sink, err_tx),
-        SampleFormat::U32 => build::<u32>(&dev, cfg, sink, err_tx),
+        SampleFormat::I24 => build::<I24>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::I32 => build::<i32>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::I64 => build::<i64>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::U8 => build::<u8>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::U16 => build::<u16>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::U24 => build::<U24>(&dev, cfg, batch_samples, sink, err_tx),
+        SampleFormat::U32 => build::<u32>(&dev, cfg, batch_samples, sink, err_tx),
         other => return Err(MicError::new("failed", format!("unsupported sample format {other:?}"))),
     }
     .map_err(open_failed)?;
@@ -600,7 +638,7 @@ mod tests {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let (tx, _rx) = std::sync::mpsc::sync_channel::<Ev>(1);
         let health = Arc::new(AudioHealth::new());
-        let mut sink = Sink::new(buf.clone(), tx, None, health.clone());
+        let mut sink = Sink::new(buf.clone(), tx, None, Arc::new(AtomicBool::new(false)), health.clone());
         sink.start(RATE, 1);
         let frame = vec![0.25f32; 160];
         // First feed fills channel slot 1; second feed hits full channel while buf lock is held.

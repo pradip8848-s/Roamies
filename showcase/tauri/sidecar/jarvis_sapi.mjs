@@ -4,18 +4,22 @@
 // .NET 4.8 SyncTextReader.ReadLineAsync() deadlock completely!) and 0ms SpeakCompleted events.
 import { spawn } from 'node:child_process';
 import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
+import { withoutAddresses } from './speech.mjs';
 
 const SPOKEN_REDACTED_RE = /\[REDACTED_(?:KEY|JWT|PRIVATE_KEY|OTP|CARD|SECRET)\]/g;
 
-/** Strip markdown/code noise, enforce Sacred Rule 4 secret/OTP/card redaction, and clamp length for natural speech. */
+/** Strip markdown/code noise, URLs/file paths (#272), enforce Sacred Rule 4 redaction, and clamp length for natural speech. */
 export function cleanForSpeech(text, maxChars = 600) {
   const preRedacted = redactSensitiveOutput(String(text ?? ''));
-  const stripped = preRedacted
-    .replace(/```[\s\S]*?```/g, ' code block omitted. ')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+  const stripped = withoutAddresses(
+    preRedacted
+      .replace(/```[\s\S]*?```/g, ' code block omitted. ')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+  )
     .replace(/[*_`#>~|]/g, ' ');
   const s = redactSensitiveOutput(stripped)
     .replace(SPOKEN_REDACTED_RE, 'redacted')
+    .replace(/\s+([,.!?;:])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
   return s.length > maxChars ? `${s.slice(0, maxChars).trim()}...` : s;

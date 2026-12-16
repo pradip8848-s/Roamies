@@ -5,7 +5,7 @@
 // in:  {type:'menu', id} {type:'answer', id, text} {type:'ui_ready'}
 // out: {type:'menu', items} {type:'ui', msg} {type:'overlays', ids}
 import { CONFIG_PATH, DATA_DIR, ROAMIES_DIR } from './datadir.mjs';
-import { Agent } from '@kenkaiiii/gg-agent';
+import { ApiChat, chatHistory } from './chat.mjs';
 import { ClaudeCodeAgent, claudeCodeInstaller, closeSpare } from './claudecode.mjs';
 import { SAFE, checkDrawAction, checkLink, checkMcpCall, checkOpen, checkRead, checkWrite, isYes, redactArgs } from './safety.mjs';
 import { agentsRoot, createAgents, holdAfterLaunch, newsDesk, wantsAgent } from './agents.mjs';
@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createJarvisMemory } from './jarvis_memory.mjs';
 import { createJarvisFinance } from './jarvis_finance.mjs';
 import { createJarvisRag } from './jarvis_rag.mjs';
-import { createJarvisRecipes } from './jarvis_recipes.mjs';
+import { createJarvisRecipes, buildCleaningQuoteDraft } from './jarvis_recipes.mjs';
 import { createJarvisTriggers } from './jarvis_triggers.mjs';
 import { MEDIA_VK, isFastpathUrlBlocked, matchFastCommand, redactSensitiveOutput } from './jarvis_fastpath.mjs';
 import { createWindowsSapiSpeaker } from './jarvis_sapi.mjs';
@@ -37,7 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
-  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, listItems, listFacts, nextDue, pickFacts, planFold,
+  addFact, applySynced, syncSnapshot, DIR as STORE_DIR, repeatLabel, startOfDay, applyFold, approxTokens, archiveFolded, clearFacts, clearFinished, compactTrigger, fitContext, flushWrites, forgetFact, isSummary, isUserRequest, listItems, listFacts, nextDue, pickFacts, planFold,
   touchFacts, forDisk, forProvider, loadLatestSession, newSession, openCommitments, pruneSessions, readJson, saveSession, takeDueReminders, updateCommitment, writeJson,
 } from './store.mjs';
 import { feedbackOf, foldInput, rateTarget, foldPrompt, lessonInput, lessonPrompt, memoryInput, memoryPrompt, oneShot, parseBrain, parseLesson, parseSkill, shouldLearn, skillInput, skillPrompt, soundsWrong, transcript } from './brain.mjs';
@@ -46,7 +46,7 @@ import { CHECK_MS, DEFAULT_DISTRACTIONS, check as focusCheck, parseDistractions,
 import { saveCardImage } from './cardimage.mjs';
 import { DEFAULT_WAKE_NAME, cleanWakeName, wakeName } from './wakename.mjs';
 import { KEY_NAME as SYNC_KEY, MIN_PASSPHRASE, checkFolder, folderReady, merge as syncMerge, newDevice, prepareFolder, readRemotes, suggestFolders, tooMuchGone, writeOwn } from './sync.mjs';
-import { EMOTES, EchoFilter, ReplyStream } from './reply.mjs';
+import { EMOTES, EchoFilter, ReplyStream, ThinkFilter } from './reply.mjs';
 import { downloadModel, isReady, modelDir, sizeLabel, totalBytes } from './voicemodel.mjs';
 import { copyText, createTools, expand, fitImage, formatWindows, frontLine, imageBlock, oneYesNoAtATime, winOpen } from './tools.mjs';
 import { wrapUntrustedText } from './jarvis_browser_tools.mjs';
@@ -84,7 +84,7 @@ import { createUsageLog } from './usage.mjs';
 import { checkWakeModels, downloadWakeModels } from './jarvis_wake_models.mjs';
 import { createVoiceTurnFsm, VOICE_STATES } from './jarvis_voice_fsm.mjs';
 import { createJarvisAuthVault } from './jarvis_auth.mjs';
-import { createJarvisRouter, classifySensitivity, PRIVACY_CLASS } from './jarvis_router.mjs';
+import { createJarvisRouter, classifySensitivity, classifyTier, PRIVACY_CLASS } from './jarvis_router.mjs';
 import { z } from 'zod';
 
 process.stdout.on('error', (e) => { if (e?.code === 'EPIPE') process.exit(0); });
@@ -142,8 +142,8 @@ const FAST = { anthropic: 'claude-haiku-5-5', openai: 'gpt-6-luna', gemini: 'gem
 // ---------- config ----------
 // On Windows, Ctrl+Alt is AltGr on many keyboards (Ctrl+Alt+S types "ś" in Polish), so it uses Ctrl+Shift.
 const DEFAULT_KEYS = process.platform === 'win32'
-  ? { talk: ['control', 'option'], summon: 'Control+Shift+KeyS', snap: 'Control+Shift+KeyA', list: 'Control+Shift+KeyL' }
-  : { talk: ['control', 'option'], summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL' };
+  ? { talk: ['control', 'option'], summon: 'Control+Shift+KeyS', snap: 'Control+Shift+KeyA', list: 'Control+Shift+KeyL', palette: 'Control+Shift+Space' }
+  : { talk: ['control', 'option'], summon: 'Control+Alt+KeyS', snap: 'Control+Alt+KeyA', list: 'Control+Alt+KeyL', palette: 'Command+Shift+Space' };
 const DEFAULTS = {
   provider: null, model: null, sound: true, allowActions: false, skipAllow: false, voice: true,
   heavy: { code: '', computer: '', web: '', draw: '', agents: '' }, // hybrid models: a model for each kind of heavy job ('provider:model'), '' = the default model (route.mjs)
@@ -174,6 +174,19 @@ const DEFAULTS = {
   tokenSaver: true, // Cache-stable prompt/tool trimming (~65% fewer tokens without breaking prompt cache)
   visibleCursor: true, // Smooth visible JARVIS cursor glide & click ripple instead of invisible clicking
   pauseSecs: 1.0, // Snappier default silence pause before sending speech (was 1.5 s)
+  hybridCascade: true, // Build #10: Smart Hybrid Free/Local cascade & automatic privacy failover
+  allowZdrForSensitive: true, // Allow Zero-Data-Retention cloud APIs on private turns if local Ollama is offline
+  allowPaidBurst: true, // Allow paid tier fallback if free hops hit rate limit
+  koiGroundedOnly: false, // Force KOI answers strictly from local RAG notes with Harvard citations
+  classicDither: false, // Opt-in retro Bayer dither style (smooth crisp Stark vector by default)
+  edgeTtsRate: '+6%',
+  edgeTtsPitch: '-2Hz',
+  ollamaModelsDir: 'G:\\OllamaModels',
+  ollamaKeepAlive: '2m',
+  ollamaFastModel: 'qwen3:4b',
+  ollamaVisionModel: 'gemma4:e2b',
+  workspacePresets: {},
+  triggerPrefs: {},
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -378,10 +391,10 @@ function applyKeys(m) {
     }
     next.write = m.write === 'off' ? null : m.write;
   }
-  for (const which of ['summon', 'snap', 'list']) {
+  for (const which of ['summon', 'snap', 'list', 'palette']) {
     if (m[which] === undefined) continue;
     if (!validSummon(m[which])) return 'Use at least one of Control, Option or Command, plus a key.';
-    if (['summon', 'snap', 'list'].some((o) => o !== which && m[which] === next[o])) return 'That shortcut is already used for something else here.';
+    if (['summon', 'snap', 'list', 'palette'].some((o) => o !== which && m[which] === next[o])) return 'That shortcut is already used for something else here.';
     next[which] = m[which];
   }
   keysBefore = now;
@@ -707,13 +720,50 @@ const jarvisTriggers = createJarvisTriggers({
   jarvisFinance,
   usage,
   getDailyCap: () => Number(config.dailyTokenCap || 0),
+  enabledMap: config.triggerPrefs || {},
   onAlert: (alert) => {
     logLine('proactive_alert', { kind: alert.kind, title: alert.title });
-    sendHud({ kind: 'proactive_alert', ...alert });
+    sendHud({ kind: 'proactive_alert', data: alert });
+    if (panelOpen) panelNote(`${alert.title}: ${alert.body}`, alert.priority === 'high');
   },
 });
 jarvisTriggers.start();
 const jarvisAuthVault = createJarvisAuthVault({ dataDir: DATA_DIR });
+// Build #10: RAM-only scrubbed Clipboard Ring (max 20 entries, never touches disk, drops banking/password manager windows).
+const clipboardRing = [];
+const PRIVATE_CLIP_WIN_RE = /inprivate|incognito|commbank|netbank|westpac|anz\b|nab\b|macquarie|mygov|ato\.gov|1password|bitwarden|keepass|lastpass|dashlane|password|keychain/i;
+function pushClipboardRing(rawText, sourceApp = '') {
+  const winInfo = `${sourceApp} ${liveFront?.app || ''} ${liveFront?.title || ''}`;
+  if (PRIVATE_CLIP_WIN_RE.test(winInfo)) return { dropped: true, reason: 'private_window' };
+  const cleaned = redactSensitiveOutput(String(rawText || '')).trim();
+  if (!cleaned) return { dropped: true, reason: 'empty' };
+  const clipped = cleaned.slice(0, 600);
+  if (clipboardRing[0]?.text === clipped) return { dropped: false, duplicate: true };
+  clipboardRing.unshift({ id: `clip_${Date.now().toString(36)}`, text: clipped, app: String(sourceApp || liveFront?.app || ''), at: Date.now(), pinned: false });
+  while (clipboardRing.length > 20) {
+    const idx = clipboardRing.findLastIndex((c) => !c.pinned);
+    if (idx < 0) break;
+    clipboardRing.splice(idx, 1);
+  }
+  return { dropped: false, entry: clipboardRing[0] };
+}
+const ROUTER_VAULT_KEYS = [
+  { id: 'groq', secret: 'jarvis-stt-groq', label: 'Groq (Free Fast LLM + Whisper STT)' },
+  { id: 'gemini', secret: 'gemini', label: 'Google Gemini (Free Vision & Pro)' },
+  { id: 'nvidia', secret: 'jarvis-nvidia-nim', label: 'NVIDIA NIM (DeepSeek V3.2 / Llama)' },
+  { id: 'cloudflare', secret: 'jarvis-cf-token', label: 'Cloudflare Workers AI (FP8 Fast)' },
+  { id: 'openrouter', secret: 'openrouter', label: 'OpenRouter (:free Tier)' },
+  { id: 'muse', secret: 'jarvis-meta-muse', label: 'Meta Muse (ZDR Cheap Vision)' },
+  { id: 'deepgram', secret: 'jarvis-stt-deepgram', label: 'Deepgram Nova-3 (Cloud STT)' },
+];
+const routerVaultCache = new Map();
+async function refreshRouterVaultCache() {
+  for (const k of ROUTER_VAULT_KEYS) {
+    const v = (await secrets.get(k.secret).catch(() => null)) || jarvisAuthVault.get(k.secret) || (k.id === 'gemini' ? (await secrets.get('gemini').catch(() => null)) : null);
+    routerVaultCache.set(k.id, !!String(v || '').trim());
+  }
+}
+refreshRouterVaultCache().catch(() => {});
 const jarvisRouter = createJarvisRouter({
   getKey: async (secretName) => (await secrets.get(secretName).catch(() => null)) || jarvisAuthVault.get(secretName) || null,
   isOllamaReachable: async () => !!local.status.get(OLLAMA.id)?.ok,
@@ -724,6 +774,8 @@ const winSapi = createWindowsSapiSpeaker({ handsBin: process.env.ROAMIES_HANDS |
 const jarvisTts = createJarvisTts({
   ui,
   sapi: winSapi,
+  rate: config.edgeTtsRate || '+6%',
+  pitch: config.edgeTtsPitch || '-2Hz',
   cacheDir: path.join(DATA_DIR, 'tts-cache'),
   chromiumVersion: () => config.edgeTtsVersion || null,
   enabled: () => config.edgeNeuralVoice !== false,
@@ -1092,6 +1144,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
       inspect: (opts) => jarvisRouter.visionInspect({ ...opts, userWords: turnWords, sensitive: sessionPrivacyLatch }),
     },
     edgeBridge,
+    getWorkspacePresets: () => config.workspacePresets || {},
     onVisibleTarget: ({ x, y, ripple = true, px = false }) => {
       if (config.visibleCursor !== false) send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
     },
@@ -1342,14 +1395,16 @@ const livePrompt = (context = '') => {
   const learnedRaw = skillIndex();
   const learned = saver ? learnedRaw.split('\n').slice(0, 8).join('\n') : learnedRaw;
   const linked = mcp.liveText();
-  const jarvisProfile = jarvisMemory ? jarvisMemory.formatPromptContext({ maxItems: 6, maxChars: 480, query: context }) : '';
+  const jarvisProfile = typeof jarvisMemory !== 'undefined' && jarvisMemory ? jarvisMemory.formatPromptContext({ maxItems: 6, maxChars: 480, query: context }) : '';
+  const groundedLine = config.koiGroundedOnly === true
+    ? '- KOI Study Grounded-Only Mode: ON. For KOI academic questions, answer strictly from jarvis_rag_search / indexed notes with exact Harvard citations; if not in notes, say so clearly instead of guessing.\n'
+    : '';
   const turn = `Live state (current as of this moment):
-${frontNow ? `${frontNow}\n` : ''}${edgeTabLine()}${liveLine(live)}${lookLine(session?.looks, config.look ?? 'classic', nameOfLook, userName)}${inkLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" on the General page in ${PANEL} if they want it)`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}
-${VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (${voiceModel.status === 'downloading' ? 'downloading now' : `the Listening page in ${PANEL}`})`}.` : ''}
-- Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Ask button in ${PANEL} still opens it; the Shortcuts page there turns the tap back on)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? "; while holding the talk keys, moving the cursor round something circles it (no clicking; it snaps shut with a click when the circle closes, and loose lines don't count) and you'll see what they circled" : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Roamies app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
+${frontNow ? `${frontNow}\n` : ''}${typeof edgeTabLine === 'function' ? edgeTabLine() : ''}${groundedLine}${liveLine(live)}${lookLine(session?.looks, config.look ?? 'classic', nameOfLook, userName)}${inkLine()}${focusLine()}${crewLine()}${linked ? `- Connections (connection_tools shows a server's tools, use_connection calls one):\n${linked}\n` : ''}- Editing files, running commands and controlling other apps: ${config.allowActions ? 'ALLOWED' : `switched OFF (tell the user to turn on "Allow File Edits & Commands" in ${PANEL} if they want it)`}.${config.allowActions && config.skipAllow ? ' Allow prompts are skipped: confirmations go ahead automatically, so be extra careful.' : ''}`;
+  const setup = `${VOICE_OK ? `- Voice: ${!config.voice ? 'off' : voiceReady() ? `on; ${HOTKEYS_OK ? `${userName} holds ${talkWords()} to talk` : `${userName} presses the key they bound to ${BIND.talk} to start talking and again to send (a pause sends too)`}${config.autoListen ? (config.listenEvery ? `. Auto-listen is on for every reply: after each spoken reply the mic opens by itself for ${listenSecs()} seconds, so they can just keep talking` : '. Auto-listen is on: when your reply to a spoken question ends with a question, the mic opens by itself for their answer') : ''}${!WAKE_OK ? '. There is no wake word on this computer: to talk they use the talk keys' : ''}${WAKE_OK && config.wakeWord ? `. Wake word is on: ${userName} can also say "Hey ${wakeName(config)}" to start talking hands-free, and what they say right after it is the request (a request that still starts with "Hey ${wakeName(config)}" is them waking you, not calling you by another name: never correct it)${config.wakeName ? ` (they chose "${config.wakeName}" as the wake word; your own name is unchanged)` : ''}` : ''}` : `on, but the speech model isn't downloaded yet (the Mic & Wake page in ${PANEL})`}.\n` : ''}- Shortcuts: ${HOTKEYS_OK ? `${keys().write ? `type a question to you: a quick tap of ${writeWords()} (press both and let go), which opens a text field beside the cursor (Enter sends, Shift+Enter adds a line, Esc or another tap closes it)` : `the tap that opens a text field to type a question is turned off (the Command Home page in ${PANEL} still asks)`}; show or hide you ${keyWords(keys().summon)}` : `on this Wayland desktop no app can have global shortcuts, so ${userName} binds keys to these commands in their desktop's keyboard settings: ${BIND.summon} (show or hide you), ${BIND.ask} (ask you), ${BIND.list} (the list), ${BIND.talk} (talk) and ${BIND.panel} (the panel)`}${SNAP_OK ? `; ask about an area ${keyWords(keys().snap)}` : ''}${CIRCLE_OK ? "; while holding the talk keys, moving the cursor round something circles it (no clicking; it snaps shut with a click when the circle closes, and loose lines don't count) and you'll see what they circled" : ''}${HOTKEYS_OK ? `; show the list ${keyWords(keys().list)}` : ''}.${HANDS_OK ? '' : ' Asking about an area, reading app windows, finding things on screen by their words and working other apps need the Roamies app, which isn\'t running here; draw there with x, y from a screenshot.'}`;
   const memory = `${open ? `Open commitments:\n${open}` : 'No open commitments.'}${done ? `\nDone today (ticked off on the list or by you; still shown struck through until midnight):\n${done}` : ''}
 ${facts.length ? `What you know about ${userName}${total > facts.length ? ` (${facts.length} most relevant of ${total})` : ''}:\n${facts.map((f) => `- ${f.id}: ${f.text}`).join('\n')}` : `You don't know anything lasting about ${userName} yet.`}${jarvisProfile ? `\n${jarvisProfile}` : ''}${working ? `\n${working}` : ''}${scheduled ? `\nScheduled jobs (update_job changes them):\n${scheduled}` : ''}${learned ? `\nSkills you've learned (use_skill reads the steps):\n${learned}` : ''}`;
-  return { turn, memory };
+  return { turn, setup, memory };
 };
 // Lite mode (#73, lite.mjs): a lighter agent for small and local models.
 const litePrompt = () => liteSystem({ name: lookName(), body: LOOK_BODY[config.look] ?? LOOK_BODY.classic, style: LOOK_STYLE[config.look], user: userName, version: VERSION, panel: PANEL, voice: VOICE_ON() });
@@ -1357,35 +1412,49 @@ const system = () => (config.lite ? litePrompt() : stablePrompt());
 const LIVE_OPEN = '<live-state>', LIVE_CLOSE = '</live-state>';
 const stripLive = (text) => (typeof text === 'string' && text.startsWith(LIVE_OPEN) ? text.slice(text.indexOf(LIVE_CLOSE) + LIVE_CLOSE.length).replace(/^\n+/, '') : text);
 // Each request's live block is made once and kept on that message from then on, so earlier messages
-// never change and the prompt cache keeps hitting. Keyed by the request's own (timestamped) text:
-// { block, sig } where sig names the memory section it carries (null: none), relies the one it leaves to an older message.
+// never change and the prompt cache keeps hitting. Keyed by the request's own (timestamped) text.
 const liveBlocks = new Map();
 const sigOf = (t) => createHash('sha256').update(t).digest('hex').slice(0, 8);
-/** Puts each request's live block on it: the newest gets one made now, older ones keep theirs. */
-function withLive(msgs) {
-  let last = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'user') { last = i; break; }
+// A fresh model view needs only the latest live state, including setup and memory.
+function withLive(msgs, fresh = false) {
+  const last = msgs.findLastIndex(isUserRequest);
   if (last < 0) return msgs;
   const textOf = (c) => (typeof c === 'string' ? c : (c ?? []).map((p) => p.text ?? '').join(' '));
   const cleanOf = (m) => (typeof m.content === 'string' ? stripLive(m.content)
     : m.content.map((p, j) => (j === 0 && p.type === 'text' ? { ...p, text: stripLive(p.text) } : p)));
-  const keyOf = (c) => textOf(c).slice(0, 300);
-  // The memory section the model sees as newest, from the messages still in this (fitted) history.
-  let carried = null;
-  for (let i = last - 1; i >= 0 && !carried; i--) if (msgs[i].role === 'user') carried = liveBlocks.get(keyOf(cleanOf(msgs[i])))?.sig ?? null;
+  // Only a block actually restored into this fitted history can supply omitted details.
+  const occurrences = new Map(); // Two identical requests can land in the same second.
+  let carried = null, setup = null;
   return msgs.map((m, i) => {
-    if (m.role !== 'user') return m;
-    const clean = cleanOf(m), key = keyOf(clean);
-    if (i !== last && !liveBlocks.has(key)) return clean === m.content ? m : { ...m, content: clean };
-    const had = liveBlocks.get(key);
-    // Made fresh unless already made; remade if the older copy it relied on has been trimmed away since.
-    if (i === last && (!had || (had.sig === null && had.relies !== carried))) {
-      const live = livePrompt(textOf(clean)), sig = sigOf(live.memory), send = sig !== carried;
+    if (!isUserRequest(m)) return m;
+    const clean = cleanOf(m), text = textOf(clean), n = occurrences.get(text) ?? 0;
+    occurrences.set(text, n + 1);
+    const copies = liveBlocks.get(text) ?? [];
+    const raw = textOf(m.content);
+    const index = copies.length > 1 && raw !== text ? copies.findIndex((e) => e && raw.startsWith(e.block)) : -1;
+    const slot = index < 0 ? n : index;
+    let entry = copies[slot];
+    if (i !== last) {
+      if (fresh || !entry) return clean === m.content ? m : { ...m, content: clean };
+      if (entry.sig) carried = entry.sig;
+      if (entry.setup) setup = entry.setup;
+    } else if (!entry || (i === msgs.length - 1 && raw === text) || (!entry.sig && entry.relies !== carried) || (!entry.setup && entry.needsSetup !== setup)) {
+      const live = livePrompt(text), sig = sigOf(live.memory), send = sig !== carried;
+      const details = live.setup === setup ? null : live.setup;
       const memory = send ? `\nMemory #${sig} (only sent again when it changes; the newest memory section is current):\n${live.memory}` : '';
-      liveBlocks.set(key, { block: `${LIVE_OPEN}\n${live.turn}${memory}\n${LIVE_CLOSE}\n\n`, sig: send ? sig : null, relies: send ? null : carried });
-      logLine('live', { memory: send ? sig : null, chars: live.turn.length + memory.length });
+      const body = live.turn + (details ? `\n${details}` : '') + memory;
+      entry = {
+        block: `${LIVE_OPEN}\n${body}\n${LIVE_CLOSE}\n\n`,
+        sig: send ? sig : null,
+        relies: send ? null : carried,
+        setup: details,
+        needsSetup: details ? null : setup,
+      };
+      copies[slot] = entry;
+      liveBlocks.set(text, copies);
+      logLine('live', { memory: entry.sig, chars: body.length });
     }
-    const block = liveBlocks.get(key).block;
+    const block = entry.block;
     if (typeof clean === 'string') return { ...m, content: block + clean };
     const [first, ...rest] = clean;
     return { ...m, content: first?.type === 'text' ? [{ ...first, text: block + first.text }, ...rest] : [{ type: 'text', text: block.trimEnd() }, ...clean] };
@@ -1487,6 +1556,11 @@ function makeAgent(cc) {
   const prior = forProvider(session?.messages ?? [], session?.provider, config.provider);
   if (session) { session.provider = config.provider; session.model = config.model; }
   agentRoute = cc ? 'claude-code' : 'api';
+  const prepareTurn = (msgs, fresh) => {
+    const out = withLive(msgs, fresh);
+    touchFacts(lastFactIds);
+    return out;
+  };
   const common = {
     model: config.model,
     system: system(),
@@ -1494,16 +1568,14 @@ function makeAgent(cc) {
     tools: config.lite ? tools.filter((t) => LITE_TOOLS.has(t.name)) : tools,
     maxTurns: config.lite ? LITE_TURNS : 24,
     transformContext: (msgs, o) => {
-      const fitted = fitContext(msgs, {
+      const fitted = fitContext(chatHistory(msgs), {
         budgetTokens: requestBudget(),
         force: o?.force,
-        supportsImages: seesImages(config.provider, config.model),
+        supportsImages: typeof seesImages === 'function' ? seesImages(config.provider, config.model) : true,
         keepShots: config.tokenSaver !== false ? 1 : 3,
       });
-      // Fresh live block every call, on the newest user message; older copies are dropped.
-      const out = withLive(fitted);
-      touchFacts(lastFactIds);
-      return out;
+      // Claude needs the resume decision before it can omit unchanged live state.
+      return cc ? fitted : prepareTurn(fitted, true);
     },
     thinking: thinkingFor(routed?.slot ?? 'default', config.provider, config.model),
     signal: controller.signal,
@@ -1511,14 +1583,16 @@ function makeAgent(cc) {
   if (cc) {
     const sid = session?.id;
     agent = new ClaudeCodeAgent({
-      ...common, executable: cc.executable, env: cc.env, cwd: WORKDIR, keepWarm: true,
+      ...common, prepareTurn, toolSearch: !config.lite && config.tokenSaver !== false,
+      executable: cc.executable, env: cc.env, cwd: WORKDIR, keepWarm: true,
       resume: ccResume?.session === sid ? ccResume.state : null,
       onResume: (state) => { ccResume = { session: sid, state }; },
     });
     return;
   }
-  agent = new Agent({
+  agent = new ApiChat({
     ...common,
+    toolSearch: !config.lite && config.tokenSaver !== false,
     provider: config.provider,
     // One hour on Anthropic (falls back to 5 min elsewhere); the key keeps one conversation on one cache.
     cacheRetention: 'long',
@@ -2029,11 +2103,38 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (sens.sensitive) {
       sessionPrivacyLatch = true;
       if (jarvisRouter.privacyClassOf(config.provider) === PRIVACY_CLASS.NON_ZDR_FREE) {
-        logLine('privacy_fail_closed', { reason: sens.reason, provider: config.provider });
-        endLive('privacy_guard');
-        return say('Privacy Guard (Sacred Rule 4): this involves private finance, KOI, or cleaning data, so I will not send it to a free cloud tier. Switch to local Ollama or a Zero-Data-Retention model, then ask again.', 'concerned');
+        let safePick = null;
+        if (config.hybridCascade !== false) {
+          const localModels = signedIn.get('local') ? runnable('local') : [];
+          if (localModels.length) {
+            const pref = config.ollamaFastModel || '';
+            const chosen = localModels.find((m) => pref && m.id.includes(pref)) || localModels[0];
+            safePick = pickOf('local', chosen.id, 'privacy_local');
+          } else if (config.allowZdrForSensitive !== false) {
+            for (const zp of ['anthropic', 'openai']) {
+              const zm = signedIn.get(zp) ? runnable(zp) : [];
+              if (zm.length) { safePick = pickOf(zp, zm[0].id, 'privacy_zdr'); break; }
+            }
+          }
+        }
+        if (safePick) {
+          routeTo(safePick);
+          const safeNotReady = await readyAgent();
+          if (safeNotReady) { endLive('not ready'); return say(safeNotReady, 'concerned'); }
+          logLine('privacy_auto_routed', { reason: sens.reason, to: safePick.spec });
+        } else {
+          logLine('privacy_fail_closed', { reason: sens.reason, provider: config.provider });
+          endLive('privacy_guard');
+          return say('Privacy Guard (Sacred Rule 4): this involves private finance, KOI, or cleaning data, so I will not send it to a free cloud tier. Switch to local Ollama or a Zero-Data-Retention model, then ask again.', 'concerned');
+        }
       }
     }
+    jarvisRouter.recordRoute({
+      tier: classifyTier({ text: turnWords, hasImage: !!image }),
+      provider: config.provider || '',
+      model: config.model || '',
+      sensitive: sessionPrivacyLatch,
+    });
   }
   busy = true; quiet = false; autoTurn = null;
   saidPending = true; clearTimeout(saidCap); stir();
@@ -2112,7 +2213,11 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (drop && t.trim()) trimNext = true; else if (t) showText(t);
     };
     const cues = voice ? new CueFilter() : null; // voice cues are for the voice only, never shown
-    const echo = new EchoFilter(); // tool calls written out as text never reach the screen or the voice
+    // Tool calls written out as text never reach the screen or the voice, nor does thinking written into the text as
+    // <think>…</think> (#245): that's taken out first, and shows as thinking.
+    const think = new ThinkFilter((t) => ui({ kind: 'agent', e: { type: 'thinking', text: t } }));
+    const echoes = new EchoFilter();
+    const echo = { push: (t) => echoes.push(think.push(t)), flush: () => echoes.push(think.flush()) + echoes.flush() };
     const reply = new ReplyStream((ev) => {
       if (spoken && ev.type === 'emote') spoken.emote(ev.action);
       if (spoken && ev.type === 'text') spoken.push(ev.text);
@@ -2309,6 +2414,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     if (!stalled && !controller.signal.aborted && config.provider && config.model) {
       jarvisRouter.recordSuccess(config.provider, config.model);
       limits.recordSuccess(`${config.provider}:${config.model}`);
+    }
+    if (panelOpen && !stalled && !controller.signal.aborted && lastReply.trim()) {
+      send({ type: 'panel', msg: { kind: 'reply_preview', text: lastReply.trim().slice(0, 600), at: Date.now() } });
     }
     jarvisCore.recordTurn({ inTokens: use.in, outTokens: use.out, cacheRead: use.cacheRead, ms: turnMs });
     learnAfter = !config.lite && config.tokenSaver === false && shouldLearn({ on: config.learnSkills !== false, okTools: learn.ok, errors: learn.bad, aborted: stalled || controller.signal.aborted, system: !turnWords, saved: learn.saved });
@@ -3043,7 +3151,7 @@ function panelState() {
     // The Shortcuts page: the talk pairs, and the other shortcuts as people on this computer say them.
     shortcuts: HOTKEYS_OK ? {
       talk: VOICE_OK ? { value: sortMods(keys().talk).join('+'), pairs: talkChords(process.platform).map((c) => [sortMods(c).join('+'), pairWords(c)]) } : null,
-      keys: ['summon', ...(SNAP_OK ? ['snap'] : []), 'list'].map((w) => ({ id: w, words: keyWords(keys()[w]) })),
+      keys: ['summon', ...(SNAP_OK ? ['snap'] : []), 'list', 'palette'].map((w) => ({ id: w, words: keyWords(keys()[w]) })),
     } : null,
     // The Shortcuts page's type-to-ask pick: the pairs talk isn't using, or off.
     writeKeys: HOTKEYS_OK ? { value: keys().write ? sortMods(keys().write).join('+') : 'off',
@@ -3128,6 +3236,68 @@ function panelState() {
         edgeBridge: edgeBridge.status(),
         liveFront: liveFront ? { app: liveFront.app, title: liveFront.title } : null,
         cacheHitPct: today.input ? Math.round(((today.cacheRead ?? 0) / Math.max(1, (today.input ?? 0) + (today.cacheRead ?? 0))) * 100) : 0,
+      };
+    })(),
+    jarvis10: (() => {
+      const ragStats = (() => { try { return jarvisRag ? jarvisRag.stats() : null; } catch { return null; } })();
+      const ragDocs = (() => { try { return jarvisRag ? jarvisRag.listDocs(25) : []; } catch { return []; } })();
+      const finData = (() => {
+        if (!jarvisFinance) return null;
+        try {
+          return {
+            summary: jarvisFinance.summary({}),
+            recent: jarvisFinance.listTransactions({ limit: 12 }),
+            bills: jarvisFinance.upcomingBills(30),
+          };
+        } catch { return null; }
+      })();
+      const memItems = (() => { try { return jarvisMemory ? jarvisMemory.list({ limit: 40 }) : []; } catch { return []; } })();
+      const builtinPresets = {
+        koi_study: { label: 'KOI Study', desc: 'KOI Moodle (Left) + Word (Right) on main monitor', builtin: true },
+        coding: { label: 'Coding Studio', desc: 'VS Code (2/3 Left) + Windows Terminal (1/3 Right)', builtin: true },
+        cleaning_ops: { label: 'Sydney Cleaning Ops', desc: 'Google Calendar (Left) + Excel Quote Sheet (Right)', builtin: true },
+      };
+      const customPresets = {};
+      for (const [k, v] of Object.entries(config.workspacePresets || {})) {
+        customPresets[k] = { label: k, desc: `${Array.isArray(v) ? v.length : 0} custom windows`, builtin: false };
+      }
+      const mu = process.memoryUsage();
+      return {
+        hybridCascade: config.hybridCascade !== false,
+        allowZdrForSensitive: config.allowZdrForSensitive !== false,
+        allowPaidBurst: config.allowPaidBurst !== false,
+        sessionPrivacyLatch,
+        koiGroundedOnly: config.koiGroundedOnly === true,
+        classicDither: config.classicDither === true,
+        ollamaConfig: {
+          modelsDir: config.ollamaModelsDir || 'G:\\OllamaModels',
+          keepAlive: config.ollamaKeepAlive || '2m',
+          fastModel: config.ollamaFastModel || 'qwen3:4b',
+          visionModel: config.ollamaVisionModel || 'qwen2.5vl:3b',
+        },
+        routerKeys: ROUTER_VAULT_KEYS.map((k) => ({ id: k.id, label: k.label, hasKey: !!routerVaultCache.get(k.id) })),
+        vault: jarvisAuthVault.getVaultStatus(),
+        rag: {
+          docCount: ragStats?.docs || 0,
+          chunkCount: ragStats?.chunks || 0,
+          bySubject: ragStats?.bySubject || [],
+          docs: ragDocs,
+        },
+        recipes: (() => { try { return jarvisRecipes.list(); } catch { return []; } })(),
+        triggers: jarvisTriggers.getStatus(),
+        workspacePresets: { ...builtinPresets, ...customPresets },
+        finance: finData,
+        memoryV3: { items: memItems, ftsReady: typeof jarvisMemory?.ftsReady === 'function' ? !!jarvisMemory.ftsReady() : !!jarvisMemory?.ftsReady },
+        clipboardRing: clipboardRing.slice(0, 20),
+        ttsProsody: jarvisTts.getProsody(),
+        selfBench: {
+          rssMb: Math.round(mu.rss / 1048576),
+          heapMb: Math.round(mu.heapUsed / 1048576),
+          freeRamMb: Math.round(os.freemem() / 1048576),
+          totalRamMb: Math.round(os.totalmem() / 1048576),
+          uptimeSec: Math.round(process.uptime()),
+          fsmState: voiceFsm.state,
+        },
       };
     })(),
     sound: !!config.sound, volume: volumeNow(), actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewSpec, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, gameMode: HANDS_OK ? config.gameSidebar !== false : null,
@@ -3324,9 +3494,9 @@ function onVoice(m) {
   }
   else if (m.type === 'voice_ready') {
     voiceCaps = { sileroVad: !!m.silero_vad, openWakeWord: !!m.open_wake_word };
+    if (wakeHeld && WAKE_OK) send({ type: 'wake_hold', on: true });
     voiceConfig();
     micPick();
-    if (wakeHeld && WAKE_OK) send({ type: 'wake_hold', on: true });
     panel();
   }
   else if (m.type === 'voice_mics') { mics = cleanMics(m); panel(); }
@@ -3479,6 +3649,7 @@ async function onMenu(id, via) {
     say(`Heavy jobs will use ${getModel(h.model)?.name ?? h.model}.`, 'happy');
   }
   else if (id.startsWith('model:')) {
+    if (busy) { panelNote('Wait for JARVIS to finish this reply before switching models.'); return; }
     routeBack(); // the default is being changed: any heavy job's model steps aside
     const [, p, ...rest] = id.split(':');
     if (!canRunMain(p, rest.join(':'))) return;
@@ -3498,7 +3669,7 @@ async function onMenu(id, via) {
   else if (id.startsWith('talk:') && HOTKEYS_OK) keysFromPanel({ talk: id.slice(5).split('+') });
   else if (id.startsWith('shortcut:') && HOTKEYS_OK) {
     const [, which, accel] = id.split(':');
-    if (['summon', 'snap', 'list'].includes(which)) keysFromPanel({ [which]: accel });
+    if (['summon', 'snap', 'list', 'palette'].includes(which)) keysFromPanel({ [which]: accel });
   } else if (id.startsWith('login:')) oauthLogin(id.slice(6));
   else if (id.startsWith('key:')) apiKeyLogin(id.slice(4));
   else if (id.startsWith('signout:')) signOut(id.slice(8));
@@ -3734,9 +3905,15 @@ async function onMenu(id, via) {
         const fsmHist = voiceFsm.history(20)
           .map((h) => `${h.at.slice(11, 23)} #${h.seq} t${h.turnId} ${h.from}->${h.to} (${h.reason}${h.rid ? ` rid=${h.rid}` : ''})`)
           .join('\n');
+        const mu = process.memoryUsage();
+        const rSt = jarvisRouter.status();
+        const vSt = jarvisAuthVault.getVaultStatus();
         const parts = [
-          `Pradip JARVIS v3.1 (Super Build #8) Diagnostics (${new Date().toISOString()})`,
+          `Pradip JARVIS v3.3.0 (Super Build #10) Diagnostics (${new Date().toISOString()})`,
           `Platform: ${process.platform} ${process.arch} | Node ${process.version}`,
+          `Memory: sidecarRSS=${Math.round(mu.rss / 1048576)}MB heap=${Math.round(mu.heapUsed / 1048576)}MB systemFree=${Math.round(os.freemem() / 1048576)}MB/${Math.round(os.totalmem() / 1048576)}MB`,
+          `Router: hybridCascade=${config.hybridCascade !== false} privacyLatch=${sessionPrivacyLatch} openBreakers=${rSt.openBreakers.length} lastRoute=${JSON.stringify(rSt.lastRoute || null)}`,
+          `Vault: brand=${vSt.brand} dpapi=${vSt.dpapiActive} keys=${vSt.keyCount} netGuardHosts=${vSt.netGuardHosts}`,
           `Voice FSM: state=${voiceFsm.state} turnId=${voiceFsm.turnId} seq=${voiceFsm.seq} sapiSpeaking=${sapiSpeaking} drawInFlight=${drawInFlight} wakeHeld=${wakeHeld}`,
           `TTS: engine=${ttsSt.engine} edgeNeural=${config.edgeNeuralVoice !== false} circuitOpen=${ttsSt.circuitOpen} reason=${ttsSt.breakerReason || 'none'} ver=${ttsSt.chromiumVersion}`,
           `Voice Caps: bargeIn=${config.voiceBargeIn !== false} silero=${voiceCaps.sileroVad} oww=${voiceCaps.openWakeWord} wakeState=${wakeState}`,
@@ -4183,11 +4360,260 @@ async function onGuide(m) {
     ob({ kind: 'keys', keys: keys(), ...(error ? { error } : {}) });
   } else if (m.type === 'keybind_error') {
     // The OS refused the new show/hide shortcut (another app owns it): put the old one back.
-    if (keysBefore && ['summon', 'snap', 'list'].includes(m.which)) saveKeys({ ...keys(), [m.which]: keysBefore[m.which] });
+    if (keysBefore && ['summon', 'snap', 'list', 'palette'].includes(m.which)) saveKeys({ ...keys(), [m.which]: keysBefore[m.which] });
     ob({ kind: 'keys', keys: keys(), error: 'Another app already uses that shortcut. Try a different one.' });
     panelNote('Another app already uses that shortcut. Try a different one.', true);
   } else if (m.type === 'ob_done') {
     config.onboarded = true; config.onboardStep = 0; config.setupVersion = SETUP_VERSION; saveConfig();
+  }
+}
+
+// ---------- Build #10 Control Center actions ----------
+async function handlePanelJarvis(m) {
+  const act = String(m?.action || '');
+  if (!act) return;
+  try {
+    if (act === 'router_toggle') {
+      const key = String(m.key || '');
+      if (['hybridCascade', 'allowZdrForSensitive', 'allowPaidBurst'].includes(key)) {
+        config[key] = config[key] === false;
+        saveConfig();
+        panel();
+      }
+    } else if (act === 'router_reset_breakers') {
+      jarvisRouter.resetBreakers();
+      panelNote('AI Router circuit breakers reset.');
+      panel();
+    } else if (act === 'privacy_reset_latch') {
+      sessionPrivacyLatch = false;
+      panelNote('Session Privacy Latch reset for this conversation.');
+      panel();
+    } else if (act === 'router_key_save') {
+      const entry = ROUTER_VAULT_KEYS.find((k) => k.id === m.id);
+      const val = String(m.key || '').trim().slice(0, 1000);
+      if (!entry || !val) { panelNote('Enter a valid API key first.', true); return; }
+      await secrets.set(entry.secret, val).catch(() => {});
+      jarvisAuthVault.set(entry.secret, val);
+      if (entry.id === 'groq' || entry.id === 'deepgram') {
+        sttKeys[entry.id] = val;
+        voiceConfig();
+      }
+      await refreshRouterVaultCache();
+      panelNote(`Saved ${entry.label} key in encrypted vault.`);
+      panel();
+    } else if (act === 'router_key_clear') {
+      const entry = ROUTER_VAULT_KEYS.find((k) => k.id === m.id);
+      if (!entry) return;
+      await secrets.delete(entry.secret).catch(() => {});
+      jarvisAuthVault.delete(entry.secret);
+      if (entry.id === 'groq' || entry.id === 'deepgram') {
+        delete sttKeys[entry.id];
+        voiceConfig();
+      }
+      await refreshRouterVaultCache();
+      panelNote(`Removed ${entry.label} key.`);
+      panel();
+    } else if (act === 'ollama_config') {
+      if (typeof m.modelsDir === 'string' && m.modelsDir.trim()) config.ollamaModelsDir = m.modelsDir.trim().slice(0, 260);
+      if (typeof m.keepAlive === 'string' && /^[0-9]+[smh]$/.test(m.keepAlive.trim())) config.ollamaKeepAlive = m.keepAlive.trim();
+      if (typeof m.fastModel === 'string' && m.fastModel.trim()) config.ollamaFastModel = m.fastModel.trim().slice(0, 120);
+      if (typeof m.visionModel === 'string' && m.visionModel.trim()) config.ollamaVisionModel = m.visionModel.trim().slice(0, 120);
+      saveConfig();
+      panelNote('Local Ollama Vulkan preferences saved.');
+      panel();
+    } else if (act === 'koi_grounded_toggle') {
+      config.koiGroundedOnly = !config.koiGroundedOnly;
+      agentStale = true;
+      saveConfig();
+      panelNote(config.koiGroundedOnly ? 'KOI Grounded-Only Mode ON — answers cite indexed local notes only.' : 'KOI Grounded-Only Mode OFF.');
+      panel();
+    } else if (act === 'rag_index_path') {
+      if (!jarvisRag) { panelNote('Local KOI RAG database is unavailable.', true); return; }
+      const target = expand(String(m.path || '').trim());
+      if (!target) { panelNote('Enter a folder or file path to index.', true); return; }
+      const st = await fs.stat(target).catch(() => null);
+      if (!st) { panelNote(`Path not found: ${target}`, true); return; }
+      const subject = typeof m.subject === 'string' && m.subject.trim() ? m.subject.trim().toUpperCase() : undefined;
+      const res = st.isDirectory()
+        ? await jarvisRag.indexDirectory(target, { subject })
+        : await jarvisRag.indexFile(target, { subject });
+      panelNote(st.isDirectory()
+        ? `Indexed ${res.indexed} file(s) (${res.skipped} unchanged) from ${path.basename(target)}.`
+        : `Indexed ${path.basename(target)} (${res.chunks || 0} chunks).`);
+      panel();
+    } else if (act === 'rag_search') {
+      const q = String(m.query || '').trim();
+      const hits = jarvisRag && q ? jarvisRag.search(q, { limit: 8, subject: m.subject || undefined }) : [];
+      send({ type: 'panel', msg: { kind: 'rag_results', query: q, hits } });
+    } else if (act === 'rag_delete') {
+      if (!jarvisRag || !m.id) return;
+      const ok = jarvisRag.deleteDoc(String(m.id));
+      panelNote(ok ? 'Removed document from KOI local index.' : 'Document not found.', !ok);
+      panel();
+    } else if (act === 'finance_add') {
+      if (!jarvisFinance) { panelNote('Finance database unavailable.', true); return; }
+      const amt = Number(m.amountAud);
+      if (!Number.isFinite(amt) || amt <= 0) { panelNote('Enter a positive AUD amount.', true); return; }
+      const kind = ['income', 'expense', 'borrow', 'lend', 'repayment'].includes(m.kind) ? m.kind : 'expense';
+      jarvisFinance.recordTransaction({
+        kind,
+        amount: amt,
+        category: String(m.category || 'general').slice(0, 60),
+        counterparty: String(m.counterparty || '').slice(0, 80),
+        description: String(m.description || '').slice(0, 200),
+      });
+      try { sendHud({ kind: 'finance', data: jarvisFinance.summary({}) }); } catch {}
+      panelNote(`Recorded ${kind} of AUD $${amt.toFixed(2)}.`);
+      panel();
+    } else if (act === 'finance_bill_add') {
+      if (!jarvisFinance) { panelNote('Finance database unavailable.', true); return; }
+      const title = String(m.title || '').trim().slice(0, 120);
+      const dueDate = String(m.dueDate || '').trim();
+      if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) { panelNote('Provide a bill title and YYYY-MM-DD due date.', true); return; }
+      const amount = Math.max(0, Number(m.amountAud || 0));
+      const kind = ['rent', 'tuition', 'bill', 'credit_card', 'other'].includes(m.kind) ? m.kind : 'bill';
+      jarvisFinance.addBillReminder({ title, kind, amount, dueDate });
+      panelNote(`Added bill reminder: ${title} (${dueDate}).`);
+      panel();
+    } else if (act === 'finance_bill_paid') {
+      if (!jarvisFinance || !m.id) return;
+      const ok = jarvisFinance.markBillPaid(String(m.id));
+      panelNote(ok ? 'Bill marked as paid.' : 'Bill not found.', !ok);
+      panel();
+    } else if (act === 'cleaning_quote') {
+      const draft = buildCleaningQuoteDraft({
+        client: m.client,
+        suburb: m.suburb,
+        service: m.service,
+        bedrooms: m.bedrooms,
+        bathrooms: m.bathrooms,
+        rateAud: m.rateAud,
+      });
+      send({ type: 'panel', msg: { kind: 'cleaning_quote', draft } });
+    } else if (act === 'recipe_run') {
+      const id = String(m.id || '');
+      if (!id) return;
+      panelNote(`Running $0 recipe "${id}"…`);
+      const result = await jarvisRecipes.run(id, m.vars || {}, { edgeBridge, telemetry, jarvisMemory, jarvisFinance });
+      send({ type: 'panel', msg: { kind: 'recipe_result', id, result } });
+      panelNote(result.ok ? `Recipe "${id}" completed ($0 tokens).` : `Recipe "${id}": ${result.error || 'failed'}`, !result.ok);
+    } else if (act === 'recipe_delete') {
+      const ok = jarvisRecipes.remove(String(m.id || ''));
+      panelNote(ok ? 'Removed custom recipe.' : 'Built-in recipes cannot be deleted.', !ok);
+      panel();
+    } else if (act === 'trigger_toggle') {
+      const id = String(m.id || '');
+      if (jarvisTriggers.setTriggerEnabled(id, !!m.enabled)) {
+        config.triggerPrefs = { ...(config.triggerPrefs || {}), [id]: !!m.enabled };
+        saveConfig();
+        panel();
+      }
+    } else if (act === 'trigger_check_now') {
+      await jarvisTriggers.checkLocalAlerts();
+      panelNote('Ran $0 local trigger check.');
+      panel();
+    } else if (act === 'preset_launch') {
+      const wm = tools.find((t) => t.name === 'window_control');
+      if (!wm) { panelNote('Window Control is only available on Windows 11.', true); return; }
+      const out = await wm.execute({ action: 'workspace_preset', preset: String(m.preset || 'koi_study') });
+      panelNote(String(out || 'Workspace preset launched.').slice(0, 140));
+    } else if (act === 'wm_snap') {
+      const wm = tools.find((t) => t.name === 'window_control');
+      if (!wm) { panelNote('Window Control is only available on Windows 11.', true); return; }
+      const out = await wm.execute({ action: 'snap', position: String(m.position || 'left'), ...(m.monitor ? { monitor: Number(m.monitor) } : {}) });
+      panelNote(String(out || 'Window snapped.').slice(0, 140));
+    } else if (act === 'wm_pin_front') {
+      const wm = tools.find((t) => t.name === 'window_control');
+      if (!wm) { panelNote('Always-on-top pin is only available on Windows 11.', true); return; }
+      const out = await wm.execute({ action: 'toggle_pin' });
+      panelNote(String(out || 'Toggled always-on-top pin.').slice(0, 140));
+    } else if (act === 'memory_add') {
+      if (!jarvisMemory) { panelNote('Encrypted memory vault unavailable.', true); return; }
+      const key = String(m.key || '').trim().slice(0, 80);
+      const content = String(m.content || '').trim().slice(0, 600);
+      const category = String(m.category || 'personal_profile').trim();
+      if (!key || !content) { panelNote('Provide both a key and memory text.', true); return; }
+      jarvisMemory.remember({ category, key, content });
+      panelNote(`Saved encrypted memory "${key}".`);
+      panel();
+    } else if (act === 'memory_delete') {
+      if (!jarvisMemory || !m.id) return;
+      const ok = jarvisMemory.forget(String(m.id));
+      panelNote(ok ? 'Removed memory entry.' : 'Memory entry not found.', !ok);
+      panel();
+    } else if (act === 'clipboard_capture') {
+      if (process.platform === 'win32' && HANDS_OK) {
+        const res = await hands('clipboard-get').catch(() => null);
+        const r = pushClipboardRing(res?.text || '', liveFront?.app || 'Clipboard');
+        panelNote(r.dropped ? `Clipboard skipped (${r.reason}).` : r.duplicate ? 'Clipboard already in ring.' : 'Captured scrubbed clipboard snippet to RAM.');
+        panel();
+      } else {
+        panelNote('Clipboard capture requires Windows helper.', true);
+      }
+    } else if (act === 'clipboard_copy') {
+      const item = clipboardRing.find((c) => c.id === m.id);
+      if (!item) return;
+      await copyText(item.text);
+      panelNote('Copied snippet back to clipboard.');
+    } else if (act === 'clipboard_clear') {
+      clipboardRing.length = 0;
+      panelNote('Cleared RAM-only clipboard ring.');
+      panel();
+    } else if (act === 'edge_toggle_pause') {
+      if (!edgeBridge.status().connected) { panelNote('Microsoft Edge extension is not connected.', true); return; }
+      await edgeBridge.call('toggle_pause', {}, { timeoutMs: 5000 }).catch(() => {});
+      panelNote('Toggled Edge Command Bridge pause state.');
+      panel();
+    } else if (act === 'classic_dither_toggle') {
+      config.classicDither = !config.classicDither;
+      saveConfig();
+      ui({ kind: 'classic_dither', on: config.classicDither });
+      panel();
+    } else if (act === 'tts_tuning') {
+      if (m.clearCache) {
+        const res = jarvisTts.clearCache();
+        panelNote(`Cleared ${res.cleared} cached Edge Neural voice phrase(s).`);
+        panel();
+        return;
+      }
+      const next = jarvisTts.setProsody({ rate: m.rate, pitch: m.pitch });
+      config.edgeTtsRate = next.rate;
+      config.edgeTtsPitch = next.pitch;
+      saveConfig();
+      panelNote(`Voice tuning saved (rate ${next.rate}, pitch ${next.pitch}).`);
+      panel();
+    } else if (act === 'tts_reset_breaker') {
+      jarvisTts.resetBreaker();
+      panelNote('Edge Neural voice breaker reset.');
+      panel();
+    } else if (act === 'self_bench') {
+      panelNote('Live system health refreshed.');
+      panel();
+    } else if (act === 'safe_mode_reset') {
+      Object.assign(config, {
+        hybridCascade: true,
+        allowZdrForSensitive: true,
+        allowPaidBurst: true,
+        lowRamVoice: false,
+        classicDither: false,
+        koiGroundedOnly: false,
+        dailyTokenCap: 0,
+        bargeInMode: 'wake',
+        voiceBargeIn: true,
+        tokenSaver: true,
+        visibleCursor: true,
+        lite: false,
+      });
+      sessionPrivacyLatch = false;
+      agentStale = true;
+      saveConfig();
+      voiceConfig();
+      ui({ kind: 'classic_dither', on: false });
+      panelNote('Safe-Mode Reset complete — defaults restored without touching your memories, finance DB, or keys.');
+      menu();
+    }
+  } catch (err) {
+    panelNote(`Action failed: ${String(err?.message || err).slice(0, 140)}`, true);
   }
 }
 
@@ -4199,6 +4625,19 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
   else if (m.type === 'ask' && typeof m.text === 'string' && m.text.trim()) {
     onSpoken(m.text.trim().slice(0, 2000), null, { byVoice: false }).catch((e) => console.error('ask', e));
+  }
+  else if (m.type === 'panel_ask' && typeof m.text === 'string' && m.text.trim()) {
+    const q = m.text.trim().slice(0, 2000);
+    onSpoken(q, null, { byVoice: false }).catch((e) => console.error('panel_ask', e));
+  }
+  else if (m.type === 'panel_jarvis') {
+    handlePanelJarvis(m).catch((e) => console.error('panel_jarvis', e));
+  }
+  else if (m.type === 'palette_toggle') {
+    ui({ kind: 'palette_toggle', action: m.action || 'toggle' });
+  }
+  else if (m.type === 'list_all') {
+    openPanel('workspaces');
   }
   else if (m.type === 'front_changed') {
     liveFront = {
@@ -4217,7 +4656,7 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
       }
     }
   }
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (process.platform === 'win32') send({ type: 'panel_pin', pinned: config.panelPinned !== false }); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (process.platform === 'win32') send({ type: 'panel_pin', pinned: config.panelPinned !== false }); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), refreshRouterVaultCache(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {
@@ -4233,9 +4672,10 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'panel_sttkey' && typeof m.provider === 'string' && typeof m.key === 'string') saveSttKey(m.provider, m.key.slice(0, 1000), panelNote).catch((e) => { console.error('stt key', e); panelNote(`Could not save key: ${e?.message || e}`, true); });
   else if (m.type === 'answer') { pending.get(m.id)?.(m.text ?? null); pending.delete(m.id); }
   else if (m.type === 'ui_ready') {
-    retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Model page in ${PANEL}.`, 'concerned'); } });
+    retired.then((notes) => { if (notes.length) { retired = Promise.resolve([]); say(`${notes.join(' ')} Do it on the Providers page in ${PANEL}.`, 'concerned'); } });
     ui({ kind: 'sound', on: config.sound });
     ui({ kind: 'keep_replies', on: !!config.keepReplies });
+    ui({ kind: 'classic_dither', on: !!config.classicDither });
     ui({ kind: 'volume', v: volumeNow() / 100 });
     notchUi();
     ui({ kind: 'size', size: sizeNow() });

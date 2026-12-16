@@ -11,13 +11,15 @@ static SUMMON_ID: AtomicU32 = AtomicU32::new(0);
 /// Id of the registered "ask about an area" hotkey.
 static SNAP_ID: AtomicU32 = AtomicU32::new(0);
 static LIST_ID: AtomicU32 = AtomicU32::new(0);
-/// Id of the Esc hotkey, held only while the Roamie is on screen (0 when it isn't).
+/// Id of the registered Command Palette hotkey (default Ctrl+Shift+Space).
+static PALETTE_ID: AtomicU32 = AtomicU32::new(0);
+/// Id of the Esc hotkey, held only while the Roamie is actively busy/listening/typing (0 when idle).
 static ESC_ID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
-    // The hotkey manager must live on the main thread; it also owns the current show/hide hotkey.
-    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 3])>> = const { RefCell::new(None) };
-    // The overlays that have the Roamie (or its card, or its ask field) on screen right now.
+    // The hotkey manager must live on the main thread; it also owns the current global hotkeys.
+    static HOTKEYS: RefCell<Option<(global_hotkey::GlobalHotKeyManager, [Option<global_hotkey::hotkey::HotKey>; 4])>> = const { RefCell::new(None) };
+    // The overlays that have active interaction (busy/listening/typing) needing Esc right now.
     static ESC_UP: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
@@ -156,8 +158,12 @@ fn cancel_voice(app: &AppHandle) {
 pub(crate) fn init_hotkeys(app: &AppHandle) {
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     match GlobalHotKeyManager::new() {
-        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None]))),
+        Ok(m) => HOTKEYS.with(|h| *h.borrow_mut() = Some((m, [None, None, None, None]))),
         Err(e) => return eprintln!("hotkeys unavailable: {e}"),
+    }
+    let default_palette = if cfg!(target_os = "macos") { "Cmd+Shift+Space" } else { "Ctrl+Shift+Space" };
+    if let Err(e) = set_hotkey(3, default_palette) {
+        eprintln!("palette hotkey ({default_palette}): {e}");
     }
     let app = app.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
@@ -167,6 +173,7 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
         let summon = e.id() == SUMMON_ID.load(Ordering::Relaxed);
         let snap = e.id() == SNAP_ID.load(Ordering::Relaxed);
         let list = e.id() == LIST_ID.load(Ordering::Relaxed);
+        let palette = e.id() != 0 && e.id() == PALETTE_ID.load(Ordering::Relaxed);
         let esc = e.id() != 0 && e.id() == ESC_ID.load(Ordering::Relaxed);
         if esc {
             // The panel has the keyboard: Esc closes it, as it would without this hotkey.
@@ -178,6 +185,14 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
                 } else {
                     to_overlays(&app2, &json!({ "kind": "esc" }));
                 }
+            });
+            return;
+        }
+        if palette {
+            let app2 = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                cancel_voice(&app2);
+                to_overlays(&app2, &json!({ "kind": "palette_toggle" }));
             });
             return;
         }
@@ -199,12 +214,12 @@ pub(crate) fn init_hotkeys(app: &AppHandle) {
     }));
 }
 
-/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list). On failure (bad format, or
-/// another app owns it) the old one stays.
+/// Swaps one global shortcut (0 = show/hide, 1 = ask about an area, 2 = show the list, 3 = command palette).
+/// On failure (bad format, or another app owns it) the old one stays.
 pub(crate) fn set_hotkey(slot: usize, accel: &str) -> Result<(), String> {
     use global_hotkey::hotkey::HotKey;
     let new: HotKey = accel.parse().map_err(|e| format!("{e}"))?;
-    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID][slot];
+    let id_slot = [&SUMMON_ID, &SNAP_ID, &LIST_ID, &PALETTE_ID][slot];
     HOTKEYS.with(|h| {
         let mut h = h.borrow_mut();
         let Some((manager, keys)) = h.as_mut() else { return Err("hotkeys unavailable".to_string()) };

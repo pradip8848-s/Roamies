@@ -69,8 +69,7 @@ pub fn type_text(s: &str) {
     }
 }
 
-pub fn move_to(x: f64, y: f64) {
-    let (px, py) = pt_to_px(x, y);
+pub fn move_to_px(px: i32, py: i32) {
     let mut cur = POINT::default();
     if unsafe { GetCursorPos(&mut cur) }.is_ok() {
         let dx = (px - cur.x) as f64;
@@ -98,13 +97,56 @@ pub fn move_to(x: f64, y: f64) {
     let _ = unsafe { SetCursorPos(px, py) };
 }
 
-pub fn click(x: f64, y: f64) {
-    move_to(x, y);
+pub fn move_to(x: f64, y: f64) {
+    let (px, py) = pt_to_px(x, y);
+    move_to_px(px, py);
+}
+
+pub fn click_px(px: i32, py: i32) {
+    move_to_px(px, py);
     ms(45);
     send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
     ms(40);
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
     ms(40);
+}
+
+pub fn right_click_px(px: i32, py: i32) {
+    move_to_px(px, py);
+    ms(45);
+    send(&[mouse_input(MOUSEEVENTF_RIGHTDOWN, 0)]);
+    ms(40);
+    send(&[mouse_input(MOUSEEVENTF_RIGHTUP, 0)]);
+    ms(40);
+}
+
+pub fn double_click_px(px: i32, py: i32) {
+    move_to_px(px, py);
+    ms(45);
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+    ms(35);
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    ms(55);
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+    ms(35);
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    ms(40);
+}
+
+pub fn drag_px(x1: i32, y1: i32, x2: i32, y2: i32) {
+    move_to_px(x1, y1);
+    ms(45);
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)]);
+    ms(60);
+    move_to_px(x2, y2);
+    ms(60);
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)]);
+    ms(40);
+}
+
+pub fn click(x: f64, y: f64) {
+    let (px, py) = pt_to_px(x, y);
+    click_px(px, py);
 }
 
 /// Turns the wheel at a spot: notches up (positive) or down, and right (positive) or left.
@@ -244,8 +286,8 @@ impl Ctx {
     fn busy(&self) -> String {
         format!("Step {}: needs the real mouse, but the user was typing or using the mouse, so I didn't take over (their keys would have gone into {}). Nothing after it ran. Tell them, and offer to finish when they're free.", self.n(), self.w.app)
     }
-    fn stop(&self, msg: String) -> ! {
-        out(json!({ "ok": false, "error": msg, "done": self.done }))
+    fn fail_val(&self, msg: String) -> Value {
+        json!({ "ok": false, "error": msg, "done": self.done })
     }
     fn tree(&self) -> Tree {
         Tree::of_window(&self.w)
@@ -602,8 +644,16 @@ impl Ctx {
                     focus(&e.el);
                     self.done.push(format!("clicked {}", or("field")));
                 } else {
-                    if !press(&e.el) {
-                        if let Some(f) = live_rect(&e.el).or(e.r) {
+                    let visible_click = std::env::var("ROAMIES_VISIBLE_CLICK").as_deref() == Ok("1");
+                    let rect = live_rect(&e.el).or(e.r);
+                    if visible_click {
+                        if let Some(f) = rect {
+                            self.real_click(f.mid_x(), f.mid_y())?;
+                        } else if !press(&e.el) {
+                            return Err(format!("Step {n}: couldn't click \"{}\".", or("control")));
+                        }
+                    } else if !press(&e.el) {
+                        if let Some(f) = rect {
                             self.real_click(f.mid_x(), f.mid_y())?;
                         }
                     }
@@ -660,13 +710,28 @@ impl Ctx {
                     return Err(format!("Stopped before clicking \"{text}\": it could delete, pay, send or sign out, and the user hasn't said yes to that. Tell them, and let them click it themselves."));
                 }
                 self.emit_step("click_text", Some(&e), None, &text, None);
-                let pressed = match tree.index_of(&e.el) {
-                    Some(k) => tree.press_text(k),
-                    None => press(&e.el),
-                };
-                if !pressed {
-                    let Some(f) = live_rect(&e.el).or(e.r) else { return Err(format!("Step {n}: couldn't click \"{q}\".")) };
-                    self.real_click(f.mid_x(), f.mid_y())?;
+                let visible_click = std::env::var("ROAMIES_VISIBLE_CLICK").as_deref() == Ok("1");
+                if visible_click {
+                    if let Some(f) = live_rect(&e.el).or(e.r) {
+                        self.real_click(f.mid_x(), f.mid_y())?;
+                    } else {
+                        let pressed = match tree.index_of(&e.el) {
+                            Some(k) => tree.press_text(k),
+                            None => press(&e.el),
+                        };
+                        if !pressed {
+                            return Err(format!("Step {n}: couldn't click \"{q}\"."));
+                        }
+                    }
+                } else {
+                    let pressed = match tree.index_of(&e.el) {
+                        Some(k) => tree.press_text(k),
+                        None => press(&e.el),
+                    };
+                    if !pressed {
+                        let Some(f) = live_rect(&e.el).or(e.r) else { return Err(format!("Step {n}: couldn't click \"{q}\".")) };
+                        self.real_click(f.mid_x(), f.mid_y())?;
+                    }
                 }
                 self.done.push(format!("clicked \"{text}\"{opened}"));
                 ms(150);
@@ -902,6 +967,47 @@ impl Ctx {
                 self.done.push(format!("clicked at {},{}", x as i64, y as i64));
                 self.clicked_spot = true;
             }
+            "click_at_px" | "right_click_at" | "double_click_at" => {
+                let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64), s.get("y").and_then(Value::as_f64)) else {
+                    return Err(format!("Step {n}: {what} needs x and y"));
+                };
+                let global = s.get("global").and_then(Value::as_bool) == Some(true);
+                let (px, py) = if what == "click_at_px" || s.get("px").and_then(Value::as_bool) == Some(true) {
+                    if global { (x.round() as i32, y.round() as i32) } else { (self.w.px[0] + x.round() as i32, self.w.px[1] + y.round() as i32) }
+                } else {
+                    let (gx, gy) = if global { (x, y) } else { (self.w.r.x + x, self.w.r.y + y) };
+                    pt_to_px(gx, gy)
+                };
+                let scale = scale_at_px(px, py);
+                self.emit_step(what, None, Some((px as f64 / scale, py as f64 / scale)), "", None);
+                match what {
+                    "right_click_at" => right_click_px(px, py),
+                    "double_click_at" => double_click_px(px, py),
+                    _ => click_px(px, py),
+                }
+                self.done.push(format!("{what} at {px},{py}"));
+                self.clicked_spot = true;
+            }
+            "drag_px" => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    s.get("x1").and_then(Value::as_f64),
+                    s.get("y1").and_then(Value::as_f64),
+                    s.get("x2").and_then(Value::as_f64),
+                    s.get("y2").and_then(Value::as_f64),
+                ) else {
+                    return Err(format!("Step {n}: drag_px needs x1, y1, x2, y2"));
+                };
+                let global = s.get("global").and_then(Value::as_bool) == Some(true);
+                let (px1, py1, px2, py2) = if global {
+                    (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                } else {
+                    (self.w.px[0] + x1.round() as i32, self.w.px[1] + y1.round() as i32, self.w.px[0] + x2.round() as i32, self.w.px[1] + y2.round() as i32)
+                };
+                let scale = scale_at_px(px1, py1);
+                self.emit_step("drag_px", None, Some((px1 as f64 / scale, py1 as f64 / scale)), "", None);
+                drag_px(px1, py1, px2, py2);
+                self.done.push(format!("dragged {px1},{py1} to {px2},{py2}"));
+            }
             "hover" => {
                 // Rests the pointer on something without clicking, so controls that only show on hover (a card's ⋯
                 // menu) appear. Pages only react to a real pointer, so it borrows the cursor until the run ends.
@@ -1004,6 +1110,8 @@ fn empty_node(el: windows::Win32::UI::Accessibility::IUIAutomationElement, passw
         name: String::new(),
         help: String::new(),
         value: String::new(),
+        auto_id: String::new(),
+        class_name: String::new(),
         r: None,
         enabled: true,
         focused: true,
@@ -1039,26 +1147,39 @@ fn settle(w: &Win) -> Vec<(Node, Value)> {
     cur
 }
 
-pub fn act(arg: &str) -> ! {
+struct GiveBackGuard;
+impl Drop for GiveBackGuard {
+    fn drop(&mut self) {
+        give_back();
+    }
+}
+
+/// Daemon-safe entry point for `act` — always restores borrowed cursor/window on drop and returns JSON without exiting.
+pub fn run_act(arg: &str) -> Value {
+    let _guard = GiveBackGuard;
     let plan: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
-    let Some(steps) = plan.get("steps").and_then(Value::as_array).cloned() else { crate::fail("bad plan") };
+    let Some(steps) = plan.get("steps").and_then(Value::as_array).cloned() else { return json!({ "ok": false, "error": "bad plan" }) };
     let target = plan.get("window").and_then(Value::as_i64).map(|id| format!("window:{id}")).or_else(|| s_str(&plan, "app").map(|a| format!("app:{a}"))).unwrap_or("front".into());
-    let Some(w) = resolve(&target) else { crate::fail("No matching window is open.") };
+    let Some(w) = resolve(&target) else { return json!({ "ok": false, "error": "No matching window is open." }) };
     if let Some(name) = hands_off(&w.exe) {
-        crate::fail(&format!("Blocked for safety: I can point at things in {name}, but I never type or click in it. Show the user where to click instead."));
+        return json!({ "ok": false, "error": format!("Blocked for safety: I can point at things in {name}, but I never type or click in it. Show the user where to click instead.") });
     }
     if elevated_above_me(w.pid) {
-        crate::fail(&format!("{} is running as administrator, so Windows doesn't let Roamies type or click in it. Show the user where to click instead.", w.app));
+        return json!({ "ok": false, "error": format!("{} is running as administrator, so Windows doesn't let Pradip JARVIS type or click in it. Show the user where to click instead.", w.app) });
     }
     let bg = std::env::var("ROAMIES_BG").as_deref() != Ok("0");
     {
         let mut b = B.lock().unwrap();
         b.bg = bg;
         b.win = Some(w.clone());
+        b.fg_active = false;
+        b.saved = None;
+        b.used_real = false;
+        b.user_busy = false;
     }
-    // Not in background mode: bring the app forward first so keystrokes land there, not in Roamies.
+    // Not in background mode: bring the app forward first so keystrokes land there, not in JARVIS.
     if !bg && !bring_to_front(&w) {
-        out(json!({ "ok": false, "error": format!("Couldn't bring {} to the front, so nothing was typed or clicked. Ask the user to click its window once, then try again.", w.app), "done": [] }));
+        return json!({ "ok": false, "error": format!("Couldn't bring {} to the front, so nothing was typed or clicked. Ask the user to click its window once, then try again.", w.app), "done": [] });
     }
     let mut c = Ctx { controls: walk(&w), w, target, done: vec![], i: 0, clicked_spot: false, switched: false };
     progress(json!({ "ev": "start", "window": win_info(&c.w), "steps": steps.len() }));
@@ -1077,13 +1198,13 @@ pub fn act(arg: &str) -> ! {
             sig_before = Some(c.page_sig());
         }
         // A click at a spot only vouches for the typing that follows it; any step that moves focus elsewhere ends it.
-        if !["click_at", "key", "wait", "type"].contains(&what) {
+        if !["click_at", "click_at_px", "double_click_at", "key", "wait", "type"].contains(&what) {
             c.clicked_spot = false;
         }
         // An earlier step may have switched apps (a click, alt+tab); check before every action.
         if what != "wait" {
             if let Some(name) = front_hands_off() {
-                c.stop(format!("Blocked for safety: {name} came to the front, and I never type or click in it."));
+                return c.fail_val(format!("Blocked for safety: {name} came to the front, and I never type or click in it."));
             }
         }
         if what == "click_at" {
@@ -1091,24 +1212,56 @@ pub fn act(arg: &str) -> ! {
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
                 let (gx, gy) = if global { (x, y) } else { (c.w.r.x + x, c.w.r.y + y) };
                 if let Some(name) = window_at(gx, gy).and_then(|u| hands_off(&u.exe)) {
-                    c.stop(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+                    return c.fail_val(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+                }
+            }
+        }
+        if ["click_at_px", "right_click_at", "double_click_at"].contains(&what) {
+            if let (Some(x), Some(y)) = (s.get("x").and_then(Value::as_f64), s.get("y").and_then(Value::as_f64)) {
+                let global = s.get("global").and_then(Value::as_bool) == Some(true);
+                let (px, py) = if what == "click_at_px" || s.get("px").and_then(Value::as_bool) == Some(true) {
+                    if global { (x.round() as i32, y.round() as i32) } else { (c.w.px[0] + x.round() as i32, c.w.px[1] + y.round() as i32) }
+                } else {
+                    let (gx, gy) = if global { (x, y) } else { (c.w.r.x + x, c.w.r.y + y) };
+                    pt_to_px(gx, gy)
+                };
+                if let Some(name) = window_at_px(px, py).and_then(|u| hands_off(&u.exe)) {
+                    return c.fail_val(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
+                }
+            }
+        }
+        if what == "drag_px" {
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                s.get("x1").and_then(Value::as_f64),
+                s.get("y1").and_then(Value::as_f64),
+                s.get("x2").and_then(Value::as_f64),
+                s.get("y2").and_then(Value::as_f64),
+            ) {
+                let global = s.get("global").and_then(Value::as_bool) == Some(true);
+                let (px1, py1, px2, py2) = if global {
+                    (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                } else {
+                    (c.w.px[0] + x1.round() as i32, c.w.px[1] + y1.round() as i32, c.w.px[0] + x2.round() as i32, c.w.px[1] + y2.round() as i32)
+                };
+                if let Some(name) = window_at_px(px1, py1).or_else(|| window_at_px(px2, py2)).and_then(|u| hands_off(&u.exe)) {
+                    return c.fail_val(format!("Blocked for safety: that spot is on {name}, and I never click in it."));
                 }
             }
         }
         // Raw keys and typing land in the front app: take the cursor and keyboard, and if another app is in front
         // stop instead of typing into it.
-        if ["key", "type", "click_at"].contains(&what) {
+        if ["key", "type", "click_at", "click_at_px", "right_click_at", "double_click_at", "drag_px"].contains(&what) {
             if !take_real() {
                 let msg = c.busy();
-                c.stop(msg);
+                return c.fail_val(msg);
             }
             if front_pid() != Some(c.w.pid) && !bring_to_front(&c.w) {
                 let other = front_pid().map_or("another app".to_string(), |p| proc_names(p).0);
-                c.stop(format!("Step {}: {other} is in front instead of {}, so I stopped before typing into the wrong app.", i + 1, c.w.app));
+                return c.fail_val(format!("Step {}: {other} is in front instead of {}, so I stopped before typing into the wrong app.", i + 1, c.w.app));
             }
         }
         if let Err(e) = c.step(s, what, &mut sig_before, &early) {
-            c.stop(e);
+            return c.fail_val(e);
         }
         if B.lock().unwrap().used_real {
             if let Some(last) = c.done.last_mut() {
@@ -1117,12 +1270,16 @@ pub fn act(arg: &str) -> ! {
         }
     }
     // A click or key may have changed the page: hand back what's there now, so no read_window round trip is needed.
-    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "fill", "choose", "scroll", "set", "hover"].contains(d));
+    let changing = dos.iter().any(|d| ["click", "click_text", "press_button", "key", "click_at", "click_at_px", "right_click_at", "double_click_at", "drag_px", "fill", "choose", "scroll", "set", "hover"].contains(d));
     if changing {
         // After a switch to a window the plan opened, show that one while it is still open.
         let w2 = c.switched.then(|| windows().into_iter().find(|x| x.id == c.w.id)).flatten().or_else(|| resolve(&c.target)).unwrap_or_else(|| c.w.clone());
         let now: Vec<Value> = settle(&w2).into_iter().map(|c| c.1).collect();
-        out(json!({ "ok": true, "done": c.done, "window": win_info(&w2), "controls": now, "texts": page_lines(&w2, 2000) }));
+        return json!({ "ok": true, "done": c.done, "window": win_info(&w2), "controls": now, "texts": page_lines(&w2, 2000) });
     }
-    out(json!({ "ok": true, "done": c.done, "window": win_info(&c.w) }))
+    json!({ "ok": true, "done": c.done, "window": win_info(&c.w) })
+}
+
+pub fn act(arg: &str) -> ! {
+    out(run_act(arg))
 }

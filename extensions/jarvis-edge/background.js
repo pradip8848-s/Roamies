@@ -545,12 +545,30 @@ async function handleWorkflow(params = {}) {
   }
 
   const t0 = Date.now();
-  let tab = params.tabId ? await chrome.tabs.get(params.tabId) : await resolveTab(null);
+  const background = params.background === true;
+  const deadlineAt = t0 + Math.min(45_000, Math.max(5_000, Number(params.deadlineMs) || 20_000));
+  let tab;
+  try {
+    tab = params.tabId ? await chrome.tabs.get(params.tabId) : await resolveTab(null);
+  } catch {
+    throw new Error('E_TAB_CLOSED: Target tab is no longer open.');
+  }
+  const ensureTabAlive = async () => {
+    try {
+      tab = await chrome.tabs.get(tab.id);
+      return tab;
+    } catch {
+      throw new Error('E_TAB_CLOSED: Target tab was closed during workflow.');
+    }
+  };
   const results = [];
   let collectedLinks = [];
   const downloads = [];
 
   for (let i = 0; i < steps.length; i++) {
+    if (Date.now() > deadlineAt) {
+      throw new Error(`E_SETTLE_TIMEOUT: Workflow exceeded ${Math.round((deadlineAt - t0) / 1000)}s deadline at step ${i + 1}.`);
+    }
     const step = steps[i] || {};
     const op = String(step.op || '');
     const st0 = Date.now();
@@ -558,25 +576,30 @@ async function handleWorkflow(params = {}) {
       const url = String(step.url || '').trim();
       if (!/^https?:\/\//i.test(url)) throw new Error('E_PLAN_INVALID: navigate requires http(s) URL.');
       assertHost(url);
-      if (step.newTab) {
-        tab = await chrome.tabs.create({ url, active: step.activate !== false });
+      const wantActive = background ? false : step.activate !== false;
+      if (step.newTab || background) {
+        tab = await chrome.tabs.create({ url, active: wantActive });
       } else {
-        await chrome.tabs.update(tab.id, { url, active: step.activate !== false });
+        await ensureTabAlive();
+        await chrome.tabs.update(tab.id, { url, active: wantActive });
       }
-      tab = await waitForTabComplete(tab.id, Number(step.timeoutMs) || 8000);
+      tab = await waitForTabComplete(tab.id, Math.min(Number(step.timeoutMs) || 8000, Math.max(1000, deadlineAt - Date.now())));
       assertHost(tab.url || url);
-      results.push({ step: i, op, ok: true, ms: Date.now() - st0, url: tab.url });
+      results.push({ step: i, op, ok: true, background, settled: tab.status === 'complete', ms: Date.now() - st0, url: tab.url });
     } else if (op === 'wait_for_autofill') {
+      await ensureTabAlive();
       assertHost(tab.url || '');
       const res = await sendToTabContent(tab, { type: 'jarvis_wait_for_autofill', params: { timeoutMs: step.timeoutMs || 4500 } }, { write: false });
       results.push({ step: i, op, ok: !!res.ok, ms: Date.now() - st0, present: !!res.present, ready: !!res.ready });
     } else if (op === 'wait_for' || op === 'click') {
+      await ensureTabAlive();
       assertHost(tab.url || '');
       const res = await sendToTabContent(tab, { type: 'jarvis_act', params: { action: op, text: step.text, selector: step.selector, ref: step.ref, timeoutMs: step.timeoutMs || 5000 } }, { write: op === 'click' });
       if (!res.ok) throw new Error(`${res.needsConfirmation ? 'E_CONFIRM_REQUIRED' : 'E_TARGET_NOT_FOUND'}: ${res.error || op}`);
-      if (step.waitForLoad) tab = await waitForTabComplete(tab.id, 6000);
+      if (step.waitForLoad) tab = await waitForTabComplete(tab.id, Math.min(6000, Math.max(1000, deadlineAt - Date.now())));
       results.push({ step: i, op, ok: true, ms: Date.now() - st0 });
     } else if (op === 'query_links') {
+      await ensureTabAlive();
       assertHost(tab.url || '');
       const res = await sendToTabContent(tab, { type: 'jarvis_query_links', params: step }, { write: false });
       collectedLinks = Array.isArray(res.links) ? res.links : [];
@@ -613,15 +636,17 @@ async function handleWorkflow(params = {}) {
       }
       results.push({ step: i, op, ok: true, ms: Date.now() - st0, count: downloads.length });
     } else if (op === 'read_summary') {
+      await ensureTabAlive();
       assertHost(tab.url || '');
       const res = await sendToTabContent(tab, { type: 'jarvis_read_page', params: { maxChars: 2400, maxElements: 35 } }, { write: false });
       results.push({ step: i, op, ok: !!res.ok, ms: Date.now() - st0, title: res.data?.title || '', headings: res.data?.headings?.slice(0, 12) || [] });
     }
   }
 
-  addLog('workflow', `Completed ${results.length} steps in ${Date.now() - t0}ms (${downloads.length} downloads)`);
+  addLog('workflow', `Completed ${results.length} steps${background ? ' (background)' : ''} in ${Date.now() - t0}ms (${downloads.length} downloads)`);
   return {
     ok: true,
+    background,
     tabId: tab.id,
     finalUrl: tab.url || '',
     wallMs: Date.now() - t0,

@@ -230,7 +230,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
       say(s) { if (done) return; said.push(s); v.say(s); },
       beat() { return false; },
       end() { if (!done) v.end(); },
-      abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
+      abort() { if (done) return; finish(); v?.abort(); },
     };
     v = new LocalVoiceImpl({
       voice: localVoice,
@@ -321,7 +321,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
         return true;
       },
       end() { if (done || ended) return; ended = true; v.end(); },
-      abort() { if (done) return; done = true; v?.abort(); if (current === me) current = null; },
+      abort() { if (done) return; finish(); v?.abort(); },
     };
     // A reply that played to its end also says how much it said (without the voice cues), so the overlay can learn
     // how fast the voice talks and pace drawings to it.

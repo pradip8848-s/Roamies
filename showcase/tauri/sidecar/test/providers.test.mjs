@@ -1,8 +1,34 @@
 // What the setup guide offers to connect. Run: npm test
 import assert from 'node:assert/strict';
 import { AUTH_PROVIDERS, apiKeyStorageKeys, getAuthStorageKeys, getModelsForProvider, storageKeyProvider } from '@kenkaiiii/gg-core';
-import { KEY_LINKS, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from '../providers.mjs';
+import { claudeLoginUrl, KEY_LINKS, fallbackModel, keyCards, keyKinds, seesImages, signInCards } from '../providers.mjs';
 import { SAFE, checkLink } from '../safety.mjs';
+
+// The CLI prints a short URL, then the browser hook captures the actual one as a path.
+{
+  const fs = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const dir = await fs.mkdtemp(join((await import('node:os')).tmpdir(), 'roamies-link-'));
+  const short = 'https://claude.ai/oauth/authorize?short&redirect_uri=http%3A%2F%2Flocalhost%3A12345%2Fcallback';
+  const full = short.replace('claude.ai', 'claude.com/cai').replace('short', 'client_id=app&state=sample&code_challenge=example');
+  const capture = join(dir, `.open-url-${process.pid}-1234abcd.txt`);
+  assert.equal(claudeLoginUrl(full, dir), full);
+  assert.equal(claudeLoginUrl(full.replace('claude.com', 'example.org'), dir), null);
+  assert.equal(claudeLoginUrl(short, dir), null);
+  for (const invalid of [full.replace('12345', '54321'), full.replace('claude.com', 'example.org'), short]) {
+    await fs.writeFile(capture, invalid);
+    assert.equal(claudeLoginUrl(short, dir), null);
+  }
+  await fs.writeFile(capture, `/${full.replace('https://', 'https:/')}\n`);
+  assert.equal(claudeLoginUrl(short, dir), full);
+  for (const field of ['state', 'code_challenge']) {
+    const partial = new URL(full);
+    partial.searchParams.delete(field);
+    assert.equal(claudeLoginUrl(partial.href, dir), full);
+    assert.equal(claudeLoginUrl(partial.href.replace('12345', '54321'), dir), null);
+  }
+  await fs.rm(dir, { recursive: true });
+}
 
 const cards = signInCards(['anthropic', 'openai'], (id) => id === 'openai');
 assert.deepEqual(cards.map((c) => c.name), ['Claude', 'ChatGPT'], 'Kimi, Grok and Google sign-ins were retired in gg-core 5.95');

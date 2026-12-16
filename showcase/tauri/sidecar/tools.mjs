@@ -20,6 +20,37 @@ import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkil
 import { createJarvisTools } from './jarvis_tools.mjs';
 
 const HOME = os.homedir();
+// Zod runs a list's length checks on text too ("expected string to have <=40 characters"): only on lists.
+const ARRAYS_ONLY = { when: (p) => Array.isArray(p.value) };
+export const SEARCH_HEDGE_MS = 2500;
+const searchHits = (r) => /^\d+\. \[/m.test(typeof r === 'string' ? r : String(r?.content ?? ''));
+export function fastWebSearch(engines, side, hedgeMs = SEARCH_HEDGE_MS) {
+  return {
+    ...engines,
+    async execute(args, context = {}) {
+      const own = new AbortController(), stop = () => own.abort();
+      context.signal?.addEventListener('abort', stop, { once: true });
+      const ctx = { ...context, signal: own.signal };
+      const good = (p) => p.then((r) => (searchHits(r) ? r : Promise.reject(r)));
+      try {
+        const fromEngines = engines.execute(args, ctx);
+        let timer;
+        const early = await Promise.race([fromEngines.catch(() => null), new Promise((r) => { timer = setTimeout(r, hedgeMs); })]);
+        clearTimeout(timer);
+        if (searchHits(early)) return early;
+        const fromSide = side.execute(args, ctx);
+        fromSide.catch(() => {});
+        try { return await Promise.any([good(fromEngines), good(fromSide)]); } catch {}
+        context.signal?.throwIfAborted();
+        return await fromEngines;
+      } finally {
+        context.signal?.removeEventListener('abort', stop);
+        own.abort();
+      }
+    },
+  };
+}
+const NO_ENGINES = () => ({ mode: 'allowlist', allow: [] });
 export const expand = (p) => path.resolve(String(p).replace(/^~(?=$|\/|\\)/, HOME));
 const clip = (s, n) => (s.length > n ? s.slice(0, n) + `\n…(${s.length - n} more characters)` : s);
 // windowsHide: no console window flashing up for each command or screenshot on Windows.
@@ -52,7 +83,13 @@ export async function searchText(pattern, dir, runner = run) {
 // Start-Process only finds programs on PATH or in App Paths; Store apps and per-user installs (Spotify, Roblox, #81)
 // are found by their Start menu name and started through shell:AppsFolder.
 const WIN_OPEN = "try { if ($env:ROAMIES_OPEN_APP) { Start-Process -FilePath $env:ROAMIES_OPEN_APP -ArgumentList ('\"' + $env:ROAMIES_OPEN + '\"') -ErrorAction Stop } else { Start-Process -FilePath $env:ROAMIES_OPEN -ErrorAction Stop } } catch { $e = $_; $n = $env:ROAMIES_OPEN; $a = $null; if (-not $env:ROAMIES_OPEN_APP -and $n -notmatch '[\\\\/:]') { $w = [WildcardPattern]::Escape($n); $all = @(Get-StartApps -ErrorAction SilentlyContinue); $a = $all | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if (-not $a) { $a = $all | Where-Object { $_.Name -like ($w + '*') } | Select-Object -First 1 }; if (-not $a) { $a = $all | Where-Object { $_.Name -like ('*' + $w + '*') } | Select-Object -First 1 } }; if ($a) { Start-Process -FilePath ('shell:AppsFolder\\' + $a.AppID) } else { [Console]::Error.WriteLine('Unable to find application: ' + $e.Exception.Message); exit 1 } }";
-export const winOpen = (target, app = '') => run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, ROAMIES_OPEN: target, ROAMIES_OPEN_APP: app } });
+export async function winOpen(target, app = '') {
+  if (process.platform === 'win32' && !app && CAN_RUN) {
+    const r = await callHandsDaemon(['launch', String(target)], 4000).catch(() => null);
+    if (r?.ok) return { stdout: '', stderr: '', err: null };
+  }
+  return run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, ROAMIES_OPEN: target, ROAMIES_OPEN_APP: app } });
+}
 // run_command's shell. Windows: cmd /d /s /c "…" passed as is (what Node's shell: true does); handed over as a plain
 // argument, Node escaped its quotes as \" which cmd doesn't read, so any command with quotes in it broke.
 export const shellFor = (command, platform = process.platform, env = process.env) => (platform === 'win32'
@@ -155,10 +192,25 @@ const HANDS = process.env.ROAMIES_HANDS || '';
 // the "needs the Roamies app" answers and never runs an empty path.
 const HANDS_OK = (process.platform === 'darwin' || !!HANDS) && (process.platform !== 'linux' || !!process.env.HYPRLAND_INSTANCE_SIGNATURE);
 const CAN_RUN = !!HANDS && (process.platform !== 'linux' || !!process.env.HYPRLAND_INSTANCE_SIGNATURE);
-const runHands = (args, opts) => (HANDS.endsWith('.mjs') ? run(process.execPath, [HANDS, ...args], opts) : run(HANDS, args, opts));
+// The AppImage points PYTHONHOME and PYTHONPATH at its own mount, which has no Python standard library, so the Linux
+// helper (a script for the system's python3) died before it started (#238). Run from an AppImage, it gets neither.
+export const handsEnv = (env = process.env, platform = process.platform) => {
+  if (platform !== 'linux' || !(env.APPIMAGE || env.APPDIR)) return env;
+  const clean = { ...env };
+  delete clean.PYTHONHOME;
+  delete clean.PYTHONPATH;
+  return clean;
+};
+const runHands = (args, opts) => {
+  const o = { env: handsEnv(), ...opts };
+  return HANDS.endsWith('.mjs') ? run(process.execPath, [HANDS, ...args], o) : run(HANDS, args, o);
+};
+// How a helper run ended, and the end of what it wrote on stderr (without its "@" progress lines), for an error.
+const exitOf = (err) => (!err ? 'exit code 0' : typeof err.code === 'number' ? `exit code ${err.code}` : err.signal ? `stopped by ${err.signal}` : String(err.code || err.message || err));
+const lastWords = (stderr) => String(stderr ?? '').split('\n').filter((l) => l.trim() && l[0] !== '@').join('\n').slice(-400).trim();
 
-// Build #9 Track E: Persistent hands-win --daemon client on Windows keeps COM + UIA warm (<20ms vs ~300ms spawn).
-const DAEMON_CMDS = new Set(['windows', 'front', 'monitors', 'locate', 'media-key', 'wm', 'ui', 'locate-control', 'find-text', 'capture', 'ocr-find', 'refine']);
+// Build #10: Persistent hands-win --daemon client on Windows keeps COM + UIA warm (<15ms vs ~300ms spawn) for ALL commands including act, launch, clipboard, lock.
+const DAEMON_CMDS = new Set(['windows', 'front', 'monitors', 'locate', 'media-key', 'wm', 'ui', 'locate-control', 'find-text', 'capture', 'ocr-find', 'refine', 'act', 'launch', 'clipboard-get', 'clipboard-set', 'lock']);
 let handsDaemon = null;
 function killHandsDaemon() {
   if (!handsDaemon) return;
@@ -175,15 +227,27 @@ function ensureHandsDaemon() {
   if (handsDaemon && !handsDaemon.proc.killed && handsDaemon.proc.exitCode == null) return handsDaemon;
   let proc;
   try {
-    proc = spawn(HANDS, ['--daemon'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    proc = spawn(HANDS, ['--daemon'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   } catch { return null; }
-  const d = { proc, nextId: 1, buf: '', pending: new Map(), ready: false, readyWaiters: [], idleTimer: null };
+  const d = { proc, nextId: 1, buf: '', errBuf: '', stderrRing: '', activeOnLine: null, pending: new Map(), ready: false, readyWaiters: [], idleTimer: null };
   const touch = () => {
     clearTimeout(d.idleTimer);
     d.idleTimer = setTimeout(() => { if (handsDaemon === d && d.pending.size === 0) killHandsDaemon(); }, 5 * 60_000);
     d.idleTimer.unref?.();
   };
   d.touch = touch;
+  proc.stderr?.on('data', (chunk) => {
+    d.errBuf += String(chunk);
+    for (let nl; (nl = d.errBuf.indexOf('\n')) >= 0; d.errBuf = d.errBuf.slice(nl + 1)) {
+      const line = d.errBuf.slice(0, nl).trim();
+      if (!line) continue;
+      if (line[0] === '@') {
+        try { d.activeOnLine?.(line); } catch {}
+      } else {
+        d.stderrRing = (d.stderrRing + '\n' + line).slice(-4096);
+      }
+    }
+  });
   proc.stdout.on('data', (chunk) => {
     d.buf += String(chunk);
     for (let nl; (nl = d.buf.indexOf('\n')) >= 0; d.buf = d.buf.slice(nl + 1)) {
@@ -200,6 +264,7 @@ function ensureHandsDaemon() {
       if (p) {
         d.pending.delete(msg.id);
         clearTimeout(p.t);
+        if (d.activeOnLine === p.onLine) d.activeOnLine = null;
         p.resolve(msg.res ?? { ok: false, error: 'empty daemon response' });
         touch();
       }
@@ -209,7 +274,7 @@ function ensureHandsDaemon() {
     if (handsDaemon === d) handsDaemon = null;
     clearTimeout(d.idleTimer);
     for (const w of d.readyWaiters.splice(0)) w();
-    for (const [, p] of d.pending) { clearTimeout(p.t); p.reject(new Error('hands daemon exited')); }
+    for (const [, p] of d.pending) { clearTimeout(p.t); p.reject(new Error(`hands daemon exited${d.stderrRing ? `: ${d.stderrRing.slice(-200)}` : ''}`)); }
     d.pending.clear();
   };
   proc.on('error', onDead);
@@ -218,7 +283,7 @@ function ensureHandsDaemon() {
   touch();
   return d;
 }
-async function callHandsDaemon(args, timeoutMs = 45_000) {
+async function callHandsDaemon(args, timeoutMs = 45_000, onLine = null) {
   const d = ensureHandsDaemon();
   if (!d) return null;
   if (!d.ready) {
@@ -230,17 +295,22 @@ async function callHandsDaemon(args, timeoutMs = 45_000) {
   if (!d.ready || d.proc.killed || d.proc.exitCode != null) return null;
   const id = d.nextId++;
   d.touch();
+  if (onLine) d.activeOnLine = onLine;
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => {
       d.pending.delete(id);
+      if (d.activeOnLine === onLine) d.activeOnLine = null;
+      // Auto-respawn cleanly if a command ever hangs the daemon.
+      killHandsDaemon();
       reject(new Error('hands daemon timeout'));
     }, timeoutMs);
-    d.pending.set(id, { resolve, reject, t });
+    d.pending.set(id, { resolve, reject, t, onLine });
     try {
       d.proc.stdin.write(`${JSON.stringify({ id, args: args.map(String) })}\n`);
     } catch (e) {
       d.pending.delete(id);
       clearTimeout(t);
+      if (d.activeOnLine === onLine) d.activeOnLine = null;
       reject(e);
     }
   });
@@ -300,6 +370,7 @@ function controlList(controls, texts = []) {
 const allowed = (v) => { if (v.level === BLOCK) throw new Error(`Blocked for safety: ${v.reason}`); return v.path; };
 // Shrinks an image to at most 1568 px on its long side (Claude's own cap), never enlarging small ones. Returns [w, h].
 export async function fitImage(file) {
+  if (process.platform !== 'darwin') return null;
   const size = async () => parseSipsSize((await run('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])).stdout);
   const s = await size();
   if (!s || Math.max(...s) <= 1568) return s;
@@ -348,13 +419,19 @@ const GIT_SAFE = {
   GIT_CONFIG_KEY_3: 'core.hooksPath', GIT_CONFIG_VALUE_3: '/dev/null',
 };
 
-/** Puts text on the clipboard; true when it got there. It goes in through stdin (Linux: through the app itself,
- *  askShell), so nothing in it is ever parsed as a command. */
-export const copyText = (text, askShell) => (LINUX ? askShell({ type: 'clipboard', text: String(text) }).then((r) => !!r?.ok) : new Promise((res) => {
-  const [cmd, args] = process.platform === 'darwin' ? ['pbcopy', []] : process.platform === 'win32' ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command', '$input | Set-Clipboard']] : ['xclip', ['-selection', 'clipboard']];
-  const p = execFile(cmd, args, { timeout: 5000, windowsHide: true }, (err) => res(!err));
-  p.stdin?.end(String(text));
-}));
+/** Puts text on the clipboard; true when it got there. It goes in through stdin (Windows: native Win32 daemon first, Linux: through askShell), so nothing in it is ever parsed as a command. */
+export async function copyText(text, askShell) {
+  if (LINUX) return askShell({ type: 'clipboard', text: String(text) }).then((r) => !!r?.ok);
+  if (process.platform === 'win32' && CAN_RUN) {
+    const r = await callHandsDaemon(['clipboard-set', String(text)], 3000).catch(() => null);
+    if (r?.ok) return true;
+  }
+  return new Promise((res) => {
+    const [cmd, args] = process.platform === 'darwin' ? ['pbcopy', []] : process.platform === 'win32' ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command', '$input | Set-Clipboard']] : ['xclip', ['-selection', 'clipboard']];
+    const p = execFile(cmd, args, { timeout: 5000, windowsHide: true }, (err) => res(!err));
+    p.stdin?.end(String(text));
+  });
+}
 
 // askShell: Linux asks the app itself for screenshots and copying ({type:'screenshot'|'clipboard', …} → its answer).
 /** GG Coder's side search for the sign-in in use, so a search's result pages never fill the main model's context: Claude
@@ -396,6 +473,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   let turn = 0;
   // Risky clicks the user allowed this request, as "app|kind": one Allow covers that kind in that app until the next request.
   let allowedClicks = { turn: -1, keys: new Set() };
+  let actLoopState = { turn: -1, sig: '', count: 0 };
   async function shotPoint(x, y) {
     const problem = shotProblem(lastShot, turn);
     if (problem) throw new Error(problem);
@@ -438,12 +516,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     } : undefined;
     let res = null;
     try {
-      if (process.platform === 'win32' && !streamSteps && DAEMON_CMDS.has(String(args[0] || ''))) {
-        res = await callHandsDaemon(args).catch(() => null);
+      if (process.platform === 'win32' && DAEMON_CMDS.has(String(args[0] || ''))) {
+        res = await callHandsDaemon(args, streamSteps ? 120_000 : 45_000, onLine).catch(() => null);
       }
       if (!res) {
         const r = await runHands(args, { timeout: 120_000, onLine });
-        try { res = JSON.parse(r.stdout.trim().split('\n').pop() || '{}'); } catch { throw new Error(`hands helper failed: ${r.stderr.trim().slice(0, 200) || 'no output'}`); }
+        // The helper always ends with a line of JSON, its failures too. Without one it crashed or never started (#238):
+        // that's a failure, never an empty answer that reads as "Done.".
+        try { res = JSON.parse(r.stdout.trim().split('\n').pop()); } catch { /* no answer: handled below */ }
+        if (!res || typeof res !== 'object') throw new Error(`hands helper failed (${exitOf(r.err)}): ${lastWords(r.stderr) || 'no output'}`);
       }
     } finally { if (acting) ui({ kind: 'hands', on: false }); }
     if (res.ok === false && !res.cancelled) {
@@ -994,9 +1075,9 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       },
       ...(process.platform === 'win32' ? [{
         name: 'window_control',
-        description: "Arrange Windows 11 apps instantly across mixed-DPI monitors (<20ms native Win32, zero PowerShell): snap windows (left, right, top, bottom, top_left, top_right, bottom_left, bottom_right, left_third, center_third, right_third, left_two_thirds, right_two_thirds, center, max), move windows to monitor 1/2/3, focus, close, maximize, minimize, restore, switch or create Windows 11 Virtual Desktops (next/prev/new/close), or launch a multi-monitor Workspace Preset (koi_study, coding, cleaning_ops).",
+        description: "Arrange Windows 11 apps instantly across mixed-DPI monitors (<20ms native Win32, zero PowerShell): snap windows (left, right, top, bottom, top_left, top_right, bottom_left, bottom_right, left_third, center_third, right_third, left_two_thirds, right_two_thirds, center, max), move windows to monitor 1/2/3, focus, close, maximize, minimize, restore, pin_top/unpin_top/toggle_pin always-on-top, switch or create Windows 11 Virtual Desktops (next/prev/new/close), or launch a multi-monitor Workspace Preset (koi_study, coding, cleaning_ops, or saved custom presets).",
         parameters: z.object({
-          action: z.enum(['list', 'monitors', 'focus', 'close', 'maximize', 'minimize', 'restore', 'snap', 'center', 'resize', 'move_to_monitor', 'virtual_desktop', 'workspace_preset', 'show_desktop', 'task_view', 'clipboard_history']),
+          action: z.enum(['list', 'monitors', 'focus', 'close', 'maximize', 'minimize', 'restore', 'pin_top', 'unpin_top', 'toggle_pin', 'snap', 'center', 'resize', 'move_to_monitor', 'virtual_desktop', 'workspace_preset', 'show_desktop', 'task_view', 'clipboard_history']),
           window: z.string().optional(),
           position: z.string().optional(),
           monitor: z.number().int().min(1).max(8).optional(),
@@ -1005,7 +1086,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           x: z.number().int().optional(),
           y: z.number().int().optional(),
           desktop_op: z.enum(['next', 'prev', 'new', 'close']).optional(),
-          preset: z.enum(['koi_study', 'coding', 'cleaning_ops']).optional(),
+          preset: z.string().optional(),
         }),
         execute: async (args) => {
           const readOnly = args.action === 'list' || args.action === 'monitors';
@@ -1015,8 +1096,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             if (!isYes(ans)) return 'Cancelled closing the virtual desktop.';
           }
           if (args.action === 'workspace_preset') {
-            const p = args.preset || 'koi_study';
-            const plans = {
+            const p = String(args.preset || 'koi_study');
+            const builtin = {
               koi_study: [
                 { open: 'https://moodle.koi.edu.au', win: 'msedge', monitor: 2, position: 'left' },
                 { open: 'winword', win: 'winword', monitor: 2, position: 'right' },
@@ -1030,18 +1111,40 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
                 { open: 'excel', win: 'excel', monitor: 2, position: 'right' },
               ],
             };
-            const steps = plans[p] || plans.koi_study;
-            const mons = await hands('monitors').catch(() => ({ monitors: [] }));
+            const custom = jarvis?.getWorkspacePresets?.() || {};
+            const steps = custom[p] || builtin[p] || builtin.koi_study;
+            const [mons, openWins] = await Promise.all([
+              hands('monitors').catch(() => ({ monitors: [] })),
+              hands('windows').catch(() => ({ windows: [] })),
+            ]);
             const monCount = Math.max(1, mons?.monitors?.length || 1);
+            const hasWin = (list, target) => {
+              const q = String(target || '').toLowerCase();
+              return (list || []).some((w) => String(w.app || '').toLowerCase().includes(q) || String(w.title || '').toLowerCase().includes(q));
+            };
+            const existing = openWins?.windows || [];
+            const launched = [];
             for (const st of steps) {
-              await winOpen(st.open).catch(() => {});
+              if (!hasWin(existing, st.win) && st.open) {
+                await winOpen(st.open).catch(() => {});
+                launched.push(st.win);
+              }
             }
-            await new Promise((r) => setTimeout(r, 900));
+            if (launched.length) {
+              const deadline = Date.now() + 5000;
+              while (Date.now() < deadline) {
+                const cur = await hands('windows').catch(() => ({ windows: [] }));
+                if (launched.every((w) => hasWin(cur?.windows, w))) break;
+                await new Promise((r) => setTimeout(r, 250));
+              }
+            }
+            let arranged = 0;
             for (const st of steps) {
-              const targetMon = Math.min(st.monitor, monCount);
-              await hands('wm', JSON.stringify({ action: 'snap', window: st.win, monitor: targetMon, position: st.position })).catch(() => {});
+              const targetMon = Math.min(Math.max(1, Number(st.monitor) || 1), monCount);
+              const r = await hands('wm', JSON.stringify({ action: 'snap', window: st.win, monitor: targetMon, position: st.position })).catch(() => null);
+              if (r?.ok) arranged++;
             }
-            return `Workspace preset "${p}" arranged across ${monCount} monitor${monCount === 1 ? '' : 's'}.`;
+            return `Workspace preset "${p}" arranged (${arranged}/${steps.length} windows snapped across ${monCount} monitor${monCount === 1 ? '' : 's'}).`;
           }
           const res = await hands('wm', JSON.stringify(args));
           if (res.ok === false) throw new Error(res.error || 'That did not work.');
@@ -1100,12 +1203,12 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           steps: z.preprocess((v) => { const x = unjson(v); return x && typeof x === 'object' && !Array.isArray(x) ? [x] : x; }, z.array(z.object({
             // read_window and take_screenshot aren't steps (the result already shows the window), but models put them
             // in anyway; they're dropped instead of failing the whole call.
-            do: z.enum(['click_text', 'fill', 'choose', 'scroll', 'set', 'focus', 'click', 'type', 'key', 'click_at', 'hover', 'wait', 'tab', 'workspace', 'open_tab', 'close_tab', 'move_tab', 'workspace_create', 'workspace_rename', 'read_window', 'take_screenshot', 'screenshot']),
+            do: z.enum(['click_text', 'fill', 'choose', 'scroll', 'set', 'focus', 'click', 'type', 'key', 'click_at', 'click_at_px', 'right_click_at', 'double_click_at', 'drag_px', 'hover', 'wait', 'tab', 'workspace', 'open_tab', 'close_tab', 'move_tab', 'workspace_create', 'workspace_rename', 'read_window', 'take_screenshot', 'screenshot']),
             id: z.number().int().optional(), field: z.string().optional(), text: z.string().optional(), option: z.string().optional(), near: z.string().optional(),
             key: z.string().optional(), direction: z.enum(['down', 'up', 'left', 'right']).optional(), amount: z.number().int().optional(), to_end: z.boolean().optional(),
-            x: z.number().optional(), y: z.number().optional(), seconds: z.number().optional(),
+            x: z.number().optional(), y: z.number().optional(), x1: z.number().optional(), y1: z.number().optional(), x2: z.number().optional(), y2: z.number().optional(), seconds: z.number().optional(),
             workspace: z.string().optional(), index: z.number().int().optional(), url: z.string().optional(), to: z.string().optional(), name: z.string().optional(), current: z.string().optional(),
-          })).min(1).max(40)),
+          })).min(1, ARRAYS_ONLY).max(40, ARRAYS_ONLY)),
         }),
         executionMode: 'sequential',
         execute: async ({ target = 'front', steps: given }, ctx) => {
@@ -1114,6 +1217,15 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // Only reading steps (models sometimes send read_window here): read the window instead of failing the call.
           if (!steps.length) return readWindow(asked);
           if (!allowActions()) throw new Error(actionsOff);
+          const loopSig = `${asked}|${JSON.stringify(steps)}`;
+          if (actLoopState.turn === turn && actLoopState.sig === loopSig) {
+            actLoopState.count++;
+            if (actLoopState.count >= 3) {
+              throw new Error('Stopped repeating the same action 3 times in a row. Check the screen with read_window or take_screenshot and try a different approach or ask the user.');
+            }
+          } else {
+            actLoopState = { turn, sig: loopSig, count: 1 };
+          }
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
           // "Type a web address into the browser's bar and press Return" is just opening a link: do that directly
           // (instant, and nothing can land in the wrong field) instead of clicking the bar and typing.
@@ -1305,12 +1417,12 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         return out;
       },
     },
-    // GG Coder's own web tools: search with a side search or keyless engines, pages as Markdown with offset to read on.
+    // Fast hedged web search (<1s keyless engines first, 2.5s hedge to side LLM) + Sacred Rule 4 taint shield.
     (() => {
-      const wsTool = createWebSearchTool(undefined, async (req) => {
+      const wsTool = fastWebSearch(createWebSearchTool(), createWebSearchTool(NO_ENGINES, async (req) => {
         const side = sideSearchFor(await Promise.resolve().then(sideSearch).catch(() => null));
         return side ? side(req) : null;
-      });
+      }));
       const origExec = wsTool.execute;
       wsTool.execute = async (...args) => {
         const res = await origExec(...args);

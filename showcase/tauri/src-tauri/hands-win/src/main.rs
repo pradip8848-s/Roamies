@@ -240,11 +240,37 @@ fn dispatch_cmd(cmd: &str, args: &[String]) -> Result<Value, String> {
         }
         "ocr-find" => {
             let (Some(t), Some(text)) = (arg(1), arg(2)) else { return Err("usage: ocr-find <target> <text> [all]".into()) };
-            let w = if t == "screen" { None } else { Some(resolve(t).ok_or_else(|| "No matching window is open.".to_string())?) };
-            match ocr::ocr_find(w.as_ref(), text, arg(3) == Some("all")) {
+            let (w, spec) = if t == "screen" || t.starts_with("screen:") {
+                (None, Some(t))
+            } else {
+                (Some(resolve(t).ok_or_else(|| "No matching window is open.".to_string())?), None)
+            };
+            match ocr::ocr_find(w.as_ref(), spec, text, arg(3) == Some("all")) {
                 Ok(m) => Ok(json!({ "ok": true, "matches": m })),
                 Err(e) => Err(e),
             }
+        }
+        "act" => {
+            let Some(plan) = arg(1) else { return Err("bad plan".into()) };
+            Ok(act::run_act(plan))
+        }
+        "launch" => {
+            let Some(target) = arg(1) else { return Err("usage: launch <target> [params]".into()) };
+            win::shell_launch(target, arg(2))?;
+            Ok(json!({ "ok": true, "launched": target }))
+        }
+        "clipboard-get" => {
+            let text = win::clipboard_get()?;
+            Ok(json!({ "ok": true, "text": text }))
+        }
+        "clipboard-set" => {
+            let text = arg(1).unwrap_or("");
+            win::clipboard_set(text)?;
+            Ok(json!({ "ok": true }))
+        }
+        "lock" => {
+            let ok = win::lock_workstation();
+            Ok(json!({ "ok": ok }))
         }
         // Looks through every window of the app ("app:X"), or every window on screen ("screen"), front to back.
         "find-text" => {

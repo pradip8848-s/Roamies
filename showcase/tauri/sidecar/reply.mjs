@@ -51,6 +51,45 @@ export class EchoFilter {
   }
 }
 
+// Thinking written into the reply itself as <think>…</think>, <thinking>… or <thought>…: models that reason in plain
+// text (DeepSeek-R1, Qwen3 and others, through OpenRouter or a local server that doesn't split it out) and Gemini 3,
+// which sometimes sends its thoughts unmarked. It's never something to show or say (the voice read it out, #245): it
+// goes to onThink (the thinking display) instead, also when a tag comes split across chunks. A stray closing tag
+// (the opening one was in the model's template) is dropped; a block still open at the end of a turn was thinking cut
+// short, and is dropped too.
+const THINKS = ['think', 'thinking', 'thought'];
+const THINK_TAG = new RegExp(`<(/?)(${THINKS.join('|')})>`, 'i');
+const THINK_TAGS = THINKS.flatMap((t) => [`<${t}>`, `</${t}>`]);
+export class ThinkFilter {
+  constructor(onThink = () => {}) { this.onThink = onThink; this.buf = ''; this.inside = false; this.trim = false; }
+  push(text) {
+    this.buf += text;
+    let out = '';
+    for (;;) {
+      const m = THINK_TAG.exec(this.buf);
+      if (!m) break;
+      out += this.#take(this.buf.slice(0, m.index));
+      if (!m[1]) this.inside = true; // an opening tag (another one inside a block changes nothing)
+      else if (this.inside) { this.inside = false; this.trim = true; } // the blank lines after a block go with it
+      this.buf = this.buf.slice(m.index + m[0].length);
+    }
+    // Hold back a trailing "<thi" or "</thin" that could still become a tag.
+    const lt = this.buf.lastIndexOf('<');
+    const tail = lt < 0 ? '' : this.buf.slice(lt).toLowerCase();
+    const keep = tail && THINK_TAGS.some((t) => t.startsWith(tail)) ? this.buf.length - lt : 0;
+    out += this.#take(this.buf.slice(0, this.buf.length - keep));
+    this.buf = this.buf.slice(this.buf.length - keep);
+    return out;
+  }
+  /** At the end of a turn: what's held goes out, unless it's thinking. */
+  flush() { const out = this.#take(this.buf); this.buf = ''; this.inside = false; this.trim = false; return out; }
+  #take(text) {
+    if (this.inside) { if (text) this.onThink(text); return ''; }
+    if (this.trim) { text = text.replace(/^\s+/, ''); if (text) this.trim = false; }
+    return text;
+  }
+}
+
 export class ReplyStream {
   constructor(emit) {
     this.emit = emit; // ({ type: 'text', text } | { type: 'emote', action })
