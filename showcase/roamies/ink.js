@@ -1110,22 +1110,52 @@
     },
     molecule: (m) => drawMolecule(m),
     async model(m) {
-      const w = 320, h = 26 + 236, view3d = R.ink3d?.create(m.parts, w - 24, 210);
+      const w = 368, h = 26 + 266, vh = 242, view3d = R.ink3d?.create(m.parts, w - 24, vh);
       const c = await card(m, w, h, function (b, l, t, x, y, age) {
-        if (!view3d) { typed(b, '3D isn’t available here', x + w / 2, y + 100, SMALL, DIM, 1, { anchor: 'middle' }); return; }
+        if (!view3d) { typed(b, '3D isn’t available here', x + w / 2, y + 120, SMALL, DIM, 1, { anchor: 'middle' }); return; }
         const u = clamp(age / 0.65, 0, 1), f = view3d.frame(reduced() ? 0 : t);
         if (f.smooth && f.canvas) {
           b.save();
           b.globalAlpha = u;
+          // Subtle Stark holographic projection stage behind 3D model (zero shadowBlur)
+          const cx = x + w / 2, cy = y + 6 + vh / 2;
+          const bg = b.createRadialGradient(cx, cy, 8, cx, cy, vh * 0.62);
+          bg.addColorStop(0, 'rgba(0, 212, 255, 0.14)');
+          bg.addColorStop(0.65, 'rgba(6, 20, 34, 0.36)');
+          bg.addColorStop(1, 'rgba(4, 12, 22, 0)');
+          b.fillStyle = bg;
+          b.fillRect(x + 12, y + 6, w - 24, vh);
+          b.strokeStyle = 'rgba(0, 229, 255, 0.16)';
+          b.lineWidth = 1;
+          b.beginPath();
+          b.ellipse(cx, y + vh - 16, (w - 64) * 0.42, 16, 0, 0, Math.PI * 2);
+          b.stroke();
           b.imageSmoothingEnabled = true;
           b.imageSmoothingQuality = 'high';
-          b.drawImage(f.canvas, x + 12, y + 6, w - 24, 210);
+          b.drawImage(f.canvas, x + 12, y + 6, w - 24, vh);
           b.restore();
         } else if (f.lv) {
           for (let i = 0; i < f.lv.length; i++) { const v = f.lv[i]; if (!v) continue; const gx = i % f.gw, gy = (i / f.gw) | 0; if ((B4[(gy % 4) * 4 + (gx % 4)] + 0.5) / 16 > u * 1.05) continue; b.fillStyle = LED[v]; b.fillRect(x + 12 + gx * 3, y + 6 + gy * 3, 3, 3); }
         }
         // Labels follow their parts as it turns; one that would land on another this frame waits its turn.
-        if (u >= 1) { const took = []; for (const lab of f.labels) { const lx = x + 12 + lab.x, ly = y + 6 + lab.y, r = [lx - 2, ly - 14, textW(lab.text, `600 10px ${MONO}`) + 10, 16]; if (took.some((q) => overlap(q, r) > 0)) continue; took.push(r); b.fillStyle = ACC; b.beginPath(); b.arc(lx, ly, 2.2, 0, Math.PI * 2); b.fill(); typed(b, lab.text, lx + 6, ly - 4, `600 10px ${MONO}`, TEXT, 1, { rim: 3 }); } }
+        if (u >= 1) {
+          const took = [];
+          for (const lab of f.labels) {
+            const lx = x + 12 + lab.x, ly = y + 6 + lab.y, tw = textW(lab.text, `600 10px ${MONO}`);
+            const r = [lx - 2, ly - 15, tw + 14, 17];
+            if (took.some((q) => overlap(q, r) > 0)) continue;
+            took.push(r);
+            if (f.smooth) {
+              b.fillStyle = 'rgba(4, 16, 28, 0.82)';
+              b.fillRect(lx + 4, ly - 14, tw + 8, 15);
+              b.strokeStyle = 'rgba(0, 229, 255, 0.48)';
+              b.lineWidth = 0.85;
+              b.strokeRect(lx + 4.5, ly - 13.5, tw + 7, 14);
+            }
+            b.fillStyle = ACC; b.beginPath(); b.arc(lx, ly, 2.4, 0, Math.PI * 2); b.fill();
+            typed(b, lab.text, lx + 8, ly - 4, `600 10px ${MONO}`, TEXT, 1, { rim: f.smooth ? 0 : 3 });
+          }
+        }
       }, { title: m.title || m.label || 'model', live: () => !!view3d && !reduced() });
       if (c && view3d?.dispose) {
         const origDrop = c.drop;

@@ -31,7 +31,7 @@ mod wake;
 
 use aec::EchoCanceller;
 use audio::{AudioHealth, MicError, Sink, Source};
-use neural_vad::{OpenWakeWord, SileroVad};
+use neural_vad::{HighPass85, OpenWakeWord, SileroVad, VoiceProfile};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -348,6 +348,13 @@ struct Voice {
     aec_active: Arc<AtomicBool>,
     /// Hangover timestamp for the -52 dBFS RMS pre-gate before Silero/OWW ONNX inferences during quiet Wake.
     neural_gate_until: f64,
+    hp: HighPass85,
+    hp_buf: Vec<f32>,
+    silero_recent_until: f64,
+    voice_profile: VoiceProfile,
+    voice_profile_path: Option<PathBuf>,
+    enroll_remaining: u8,
+    enroll_target: usize,
     silero: Option<SileroVad>,
     oww: Option<OpenWakeWord>,
     source: Option<Source>,
@@ -427,6 +434,13 @@ impl Voice {
             aec: Arc::new(Mutex::new(EchoCanceller::new())),
             aec_active: Arc::new(AtomicBool::new(false)),
             neural_gate_until: 0.0,
+            hp: HighPass85::new(),
+            hp_buf: Vec::with_capacity(2048),
+            silero_recent_until: 0.0,
+            voice_profile: VoiceProfile::new(),
+            voice_profile_path: None,
+            enroll_remaining: 0,
+            enroll_target: 3,
             silero: None,
             oww: None,
             source: None,
@@ -476,6 +490,30 @@ impl Voice {
     fn load_wake_models(&mut self, dir: &Path) {
         self.silero = SileroVad::load(dir);
         self.oww = OpenWakeWord::load(dir, "hey_jarvis_v0.1.onnx");
+    }
+
+    fn load_voice_profile(&mut self, path: PathBuf) {
+        self.voice_profile = VoiceProfile::load_file(&path);
+        if self.voice_profile.is_enrolled() {
+            log(&format!(
+                "voice profile loaded ({} samples, strictness {:.2})",
+                self.voice_profile.samples(),
+                self.voice_profile.strictness()
+            ));
+        }
+        self.voice_profile_path = Some(path);
+    }
+
+    fn emit_voice_profile(&self, note: &str) {
+        emit(json!({
+            "type": "voice_profile",
+            "enrolled": self.voice_profile.is_enrolled(),
+            "enrolling": self.enroll_remaining > 0,
+            "samples": if self.enroll_remaining > 0 { self.enroll_target.saturating_sub(self.enroll_remaining as usize) } else { self.voice_profile.samples() },
+            "target": self.enroll_target,
+            "strictness": self.voice_profile.strictness(),
+            "note": note,
+        }));
     }
 
     fn now(&self) -> f64 {
@@ -836,40 +874,96 @@ impl Voice {
 
     fn on_audio_chunk(&mut self, v: f64, samples: &[f32]) {
         let now = self.now();
+        // 85 Hz high-pass filter removes laptop fan hum, AC rumble, and desk thuds before neural VAD/wake.
+        self.hp.filter_into(samples, &mut self.hp_buf);
+        let filtered: &[f32] = if self.hp_buf.is_empty() { samples } else { &self.hp_buf };
         // -52 dBFS RMS pre-gate with 500 ms hangover: skips ~69 ONNX inferences/sec in dead silence
         // while keeping instant wake/speech onset sensitivity when someone begins speaking.
-        let chunk_rms = if samples.is_empty() {
+        let chunk_rms = if filtered.is_empty() {
             0.0f32
         } else {
-            (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+            (filtered.iter().map(|s| s * s).sum::<f32>() / filtered.len() as f32).sqrt()
         };
         if chunk_rms >= 0.0025 {
             self.neural_gate_until = now + 0.50;
         }
         let run_neural = self.phase != Phase::Wake || now <= self.neural_gate_until || self.utter.is_some();
         let silero_prob = if run_neural {
-            self.silero.as_mut().and_then(|vad| vad.process(samples))
+            self.silero.as_mut().and_then(|vad| vad.process(filtered))
         } else {
             self.silero.as_ref().map(|_| 0.0)
         };
+        if silero_prob.is_some_and(|p| p >= 0.42) {
+            self.silero_recent_until = now + 0.70;
+        }
         if run_neural && matches!(self.phase, Phase::Wake | Phase::Speaking) {
             let allow_oww = self.phase == Phase::Wake
                 || (self.barge_in_mode != BargeInMode::Off && now - self.speaking_started_at >= 0.35);
             if allow_oww {
-                if let Some(oww) = self.oww.as_mut() {
-                    if let Some(score) = oww.process(samples) {
-                        if self.phase == Phase::Speaking {
-                            // Require slightly stronger OWW confidence during active TTS playback.
-                            if score >= 0.62 {
-                                log(&format!("barge-in: openWakeWord triggered ({score:.2})"));
-                                self.trigger_barge_in("wake", now);
-                                return;
-                            }
-                        } else if self.phase == Phase::Wake && now >= self.reverb_settle_until {
-                            log(&format!("wake: openWakeWord triggered ({score:.2})"));
-                            self.trigger_neural_wake(now);
+                let oww_hit = self.oww.as_mut().and_then(|oww| oww.process(filtered));
+                if let Some(score) = oww_hit {
+                    if self.phase == Phase::Speaking {
+                        // Require slightly stronger OWW confidence during active TTS playback.
+                        if score >= 0.62 {
+                            log(&format!("barge-in: openWakeWord triggered ({score:.2})"));
+                            self.trigger_barge_in("wake", now);
                             return;
                         }
+                    } else if self.phase == Phase::Wake && now >= self.reverb_settle_until {
+                        // Noise-rejection gate: if Silero VAD is active and saw zero recent speech, ignore weak spikes.
+                        if self.silero.is_some() && now > self.silero_recent_until && score < 0.88 {
+                            log(&format!("wake: ignored non-speech OWW spike ({score:.2})"));
+                            self.level_reading_with_vad(v, now, silero_prob);
+                            return;
+                        }
+                        // Extract recent ~1.2s of audio for owner voiceprint enrollment or verification.
+                        let clip: Vec<f32> = {
+                            let buf = self.buf.lock().unwrap();
+                            let take_n = (1.2 * RATE as f64) as usize;
+                            let start = buf.len().saturating_sub(take_n);
+                            buf[start..].to_vec()
+                        };
+                        if self.enroll_remaining > 0 {
+                            if let Some((count, done)) = self.voice_profile.enroll_sample(&clip, self.enroll_target) {
+                                self.enroll_remaining = self.enroll_remaining.saturating_sub(1);
+                                if done {
+                                    self.enroll_remaining = 0;
+                                    if let Some(ref p) = self.voice_profile_path {
+                                        if let Err(e) = self.voice_profile.save_file(p) {
+                                            log(&format!("voice profile save failed: {e}"));
+                                        }
+                                    }
+                                    log(&format!("voice profile enrolled ({count} samples)"));
+                                    self.emit_voice_profile("Voice calibration complete! JARVIS is now tuned to your voice.");
+                                } else {
+                                    let left = self.enroll_target.saturating_sub(count);
+                                    log(&format!("voice profile sample {count}/{} captured", self.enroll_target));
+                                    self.emit_voice_profile(&format!(
+                                        "Captured sample {count}/{} — say \"Hey JARVIS\" {left} more time{}…",
+                                        self.enroll_target,
+                                        if left == 1 { "" } else { "s" }
+                                    ));
+                                }
+                            } else {
+                                self.emit_voice_profile("Sample was too quiet — please say \"Hey JARVIS\" clearly.");
+                            }
+                            return;
+                        }
+                        let (owner_ok, sim) = self.voice_profile.matches(&clip);
+                        if !owner_ok {
+                            log(&format!(
+                                "wake: rejected non-owner voice (oww={score:.2}, sim={:.2} < {:.2})",
+                                sim.unwrap_or(0.0),
+                                self.voice_profile.strictness()
+                            ));
+                            return;
+                        }
+                        log(&format!(
+                            "wake: openWakeWord triggered ({score:.2}{})",
+                            sim.map(|s| format!(", owner sim={s:.2}")).unwrap_or_default()
+                        ));
+                        self.trigger_neural_wake(now);
+                        return;
                     }
                 }
             }
@@ -889,7 +983,9 @@ impl Voice {
         }
         let energy_voice = self.floor.is_voice(v, now);
         // When Silero VAD v5 is loaded, fuse neural speech probability with energy gating to reject clicks/fans/music.
+        // In HandsFree, require slightly cleaner neural speech so steady background noise doesn't stretch takes out.
         let voice = match silero_prob {
+            Some(p) if self.phase == Phase::HandsFree => p >= 0.56 || (energy_voice && p >= 0.44),
             Some(p) => p >= 0.50 || (energy_voice && p >= 0.35),
             None => energy_voice,
         };
@@ -1379,6 +1475,7 @@ impl Voice {
         if self.phase != Phase::Wake {
             return;
         }
+        self.hp.reset();
         self.stop_audio();
         self.buf.lock().unwrap().clear();
         self.phase = Phase::Idle;
@@ -1606,6 +1703,38 @@ impl Voice {
                     self.cloud_stt = msg.get("on").and_then(Value::as_bool) == Some(true);
                     log(&format!("cloud_stt: {}", if self.cloud_stt { "on" } else { "off" }));
                 }
+                Some("voice_strictness") => {
+                    if let Some(val) = msg.get("value").and_then(Value::as_f64) {
+                        self.voice_profile.set_strictness(val as f32);
+                        if let Some(ref p) = self.voice_profile_path {
+                            if self.voice_profile.is_enrolled() {
+                                let _ = self.voice_profile.save_file(p);
+                            }
+                        }
+                        log(&format!("voice_strictness: {:.2}", self.voice_profile.strictness()));
+                    }
+                }
+                Some("voice_enroll") => {
+                    match msg.get("action").and_then(Value::as_str) {
+                        Some("clear") => {
+                            self.enroll_remaining = 0;
+                            self.voice_profile.clear(self.voice_profile_path.as_deref());
+                            log("voice profile cleared");
+                            self.emit_voice_profile("Voice calibration cleared.");
+                        }
+                        _ => {
+                            let target = msg.get("samples").and_then(Value::as_u64).unwrap_or(3).clamp(1, 5) as usize;
+                            self.enroll_target = target;
+                            self.enroll_remaining = target as u8;
+                            self.voice_profile.start_enrollment();
+                            if !self.wake_on {
+                                self.set_wake(true);
+                            }
+                            log(&format!("voice profile enrollment started ({target} samples)"));
+                            self.emit_voice_profile("Say \"Hey JARVIS\" 3 times clearly into your mic…");
+                        }
+                    }
+                }
                 Some("chord") => {
                     let mods: Vec<String> = msg.get("mods").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
                     self.set_chord(&mods);
@@ -1617,16 +1746,23 @@ impl Voice {
             Ev::Level(v) => self.on_level(v),
             Ev::AudioChunk { level, samples } => self.on_audio_chunk(level, &samples),
             Ev::AudioFailed(e) => {
+                let device_invalidated = e.detail.contains("-2004287484") || e.detail.contains("88890004");
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
                 if self.phase == Phase::Wake {
-                    // Wake listening never bothers the user: it tries again later.
                     self.stop_wake();
                     let now = self.now();
-                    self.back_off_wake(now);
+                    if device_invalidated {
+                        // Windows Intel Smart Sound / Bluetooth headset renegotiation: fast silent 300 ms reopen.
+                        self.wake_retry_at = now + 0.30;
+                    } else {
+                        self.back_off_wake(now);
+                    }
                 } else if self.phase == Phase::Speaking {
                     self.stop_speaking(false);
                 } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
-                    emit(mic_error(&e));
+                    if !device_invalidated {
+                        emit(mic_error(&e));
+                    }
                     self.cancel();
                 }
             }
@@ -1670,6 +1806,7 @@ fn main() {
     }
     let model = arg(&args, "--model").map(PathBuf::from);
     let wake_models = arg(&args, "--wake-models").map(PathBuf::from);
+    let voice_profile = arg(&args, "--voice-profile").map(PathBuf::from);
     let no_model = args.iter().any(|a| a == "--no-model");
     // Cursor positions and captures in real pixels on every monitor (ink.rs turns them into screen points).
     #[cfg(windows)]
@@ -1707,6 +1844,9 @@ fn main() {
     let mut voice = Voice::new(engine, arg(&args, "--test-audio").map(PathBuf::from), tx.clone());
     if let Some(ref wdir) = wake_models {
         voice.load_wake_models(wdir);
+    }
+    if let Some(vp_path) = voice_profile {
+        voice.load_voice_profile(vp_path);
     }
     if no_model || args.iter().any(|a| a == "--cloud-stt") {
         voice.cloud_stt = true;

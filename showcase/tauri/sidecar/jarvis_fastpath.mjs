@@ -6,7 +6,12 @@ const SYDNEY_TZ = 'Australia/Sydney';
 
 const QUICK_OPENS = {
   edge: { target: 'msedge', label: 'Microsoft Edge' },
+  'ms edge': { target: 'msedge', label: 'Microsoft Edge' },
   'microsoft edge': { target: 'msedge', label: 'Microsoft Edge' },
+  'edge browser': { target: 'msedge', label: 'Microsoft Edge' },
+  browser: { target: 'msedge', label: 'Microsoft Edge' },
+  chrome: { target: 'chrome', label: 'Google Chrome' },
+  'google chrome': { target: 'chrome', label: 'Google Chrome' },
   word: { target: 'winword', label: 'Microsoft Word' },
   'microsoft word': { target: 'winword', label: 'Microsoft Word' },
   excel: { target: 'excel', label: 'Microsoft Excel' },
@@ -21,6 +26,8 @@ const QUICK_OPENS = {
   'task manager': { target: 'taskmgr', label: 'Task Manager' },
   explorer: { target: 'explorer', label: 'File Explorer' },
   'file explorer': { target: 'explorer', label: 'File Explorer' },
+  files: { target: 'explorer', label: 'File Explorer' },
+  'this pc': { target: 'explorer', label: 'File Explorer' },
   settings: { target: 'ms-settings:', label: 'Windows Settings' },
   'windows settings': { target: 'ms-settings:', label: 'Windows Settings' },
   terminal: { target: 'wt', label: 'Windows Terminal' },
@@ -34,6 +41,7 @@ const QUICK_OPENS = {
   'google calendar': { target: 'https://calendar.google.com', label: 'Google Calendar' },
   calendar: { target: 'https://calendar.google.com', label: 'Google Calendar' },
   youtube: { target: 'https://www.youtube.com', label: 'YouTube' },
+  yt: { target: 'https://www.youtube.com', label: 'YouTube' },
   'youtube music': { target: 'https://music.youtube.com', label: 'YouTube Music' },
   github: { target: 'https://github.com', label: 'GitHub' },
   chatgpt: { target: 'https://chatgpt.com', label: 'ChatGPT' },
@@ -41,6 +49,7 @@ const QUICK_OPENS = {
   google: { target: 'https://www.google.com', label: 'Google' },
   whatsapp: { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
   'whatsapp web': { target: 'https://web.whatsapp.com', label: 'WhatsApp Web' },
+  telegram: { target: 'https://web.telegram.org', label: 'Telegram Web' },
   instagram: { target: 'https://www.instagram.com', label: 'Instagram' },
   spotify: { target: 'https://open.spotify.com', label: 'Spotify' },
   netflix: { target: 'https://www.netflix.com', label: 'Netflix' },
@@ -51,6 +60,10 @@ const QUICK_OPENS = {
   teams: { target: 'https://teams.microsoft.com', label: 'Microsoft Teams' },
   'vs code': { target: 'code', label: 'VS Code' },
   vscode: { target: 'code', label: 'VS Code' },
+  cursor: { target: 'cursor', label: 'Cursor' },
+  vlc: { target: 'vlc', label: 'VLC Media Player' },
+  obs: { target: 'obs64', label: 'OBS Studio' },
+  steam: { target: 'steam', label: 'Steam' },
   // Windows 11 quick folders & built-in utilities
   downloads: { target: '%USERPROFILE%\\Downloads', label: 'Downloads' },
   desktop: { target: '%USERPROFILE%\\Desktop', label: 'Desktop' },
@@ -137,6 +150,7 @@ export function matchFastCommand(rawText, now = new Date()) {
   const t = clean(rawText)
     .replace(/^(?:(?:hey|hi|ok|okay|yo)\s+)?(?:jarvis|jervis|jarviss|jarvas|jarviz|charvis|javis|jaris)\s+/, '')
     .replace(/^(?:please\s+|can you\s+|could you\s+)+/, '')
+    .replace(/(?:\s+(?:for me|please|right now|now|jarvis|thanks|thank you))+$/, '')
     .trim();
   if (!t || t.length > 96) return null;
 
@@ -286,12 +300,49 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'rag_search', query: ragQuick[1].trim(), reply: `Searching your local KOI notes for ${ragQuick[1].trim()}.` };
   }
 
-  const openMatch = /^(?:open|launch|start)\s+(.+)$/.exec(t);
+  // Instant "play <query> on youtube" (Edge extension 1-click play or instant YouTube search in MS Edge)
+  const ytPlay = /^(?:play|put on|watch)\s+(.+?)\s+(?:on|in)\s+(?:youtube|yt)$/.exec(t);
+  if (ytPlay && ytPlay[1]?.trim() && !/^(?:the\s+)?video$/.test(ytPlay[1].trim())) {
+    const q = ytPlay[1].trim();
+    return {
+      kind: 'youtube_play',
+      query: q,
+      target: `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`,
+      label: `YouTube: ${q}`,
+      reply: `Playing ${q} on YouTube.`,
+    };
+  }
+
+  // "open <site> in ms edge / edge"
+  const openInEdge = /^(?:open|launch|start|go to)\s+(.+?)\s+(?:in|on|with)\s+(?:ms\s+edge|microsoft\s+edge|edge(?:\s+browser)?)$/.exec(t);
+  if (openInEdge) {
+    const key = openInEdge[1].replace(/^the\s+/, '').trim();
+    const item = QUICK_OPENS[key];
+    if (item && !isFastpathUrlBlocked(item.target)) {
+      return { kind: 'open', target: item.target, app: 'msedge', label: `${item.label} in Microsoft Edge`, reply: `Opening ${item.label} in Microsoft Edge.` };
+    }
+    const domain = key.replace(/\s+dot\s+/g, '.').replace(/\s+/g, '');
+    if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(domain)) {
+      const url = `https://${domain}`;
+      if (!isFastpathUrlBlocked(url)) {
+        return { kind: 'open', target: url, app: 'msedge', label: domain, reply: `Opening ${domain} in Microsoft Edge.` };
+      }
+    }
+  }
+
+  const openMatch = /^(?:open|launch|start|go to)\s+(.+)$/.exec(t);
   if (openMatch) {
     const key = openMatch[1].replace(/^the\s+/, '').trim();
     const item = QUICK_OPENS[key];
     if (item && !isFastpathUrlBlocked(item.target)) {
       return { kind: 'open', target: item.target, label: item.label, reply: `Opening ${item.label}.` };
+    }
+    const domain = key.replace(/\s+dot\s+/g, '.').replace(/\s+/g, '');
+    if (/^(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|ai|dev|app|co|au|uk|gg|tv|me)(?:\.[a-z]{2})?$/i.test(domain)) {
+      const url = `https://${domain}`;
+      if (!isFastpathUrlBlocked(url)) {
+        return { kind: 'open', target: url, label: domain, reply: `Opening ${domain}.` };
+      }
     }
   }
 

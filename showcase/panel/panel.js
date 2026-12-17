@@ -831,14 +831,30 @@
           }, { kind: 'primary mini', k: `save:${ADD}` })),
         toggle('Models can see images', 'Check if your local server supports vision.', ui.add.images, () => { ui.add.images = !ui.add.images; render(`img:${ADD}`); }, `img:${ADD}`)) : null);
 
-    const localCard = group('Local AI Servers & Ollama Vulkan (G: Drive)', 'Run private offline models on your Intel Arc iGPU with automatic 2m VRAM unload.', servers.filter((s) => s.on).length || null,
+    const le = j10().localEngines ?? null;
+    const hybridMode = j10().hybridMode || 'auto_hybrid';
+    const localCard = group('Hybrid Local + Cloud Foundation (Ollama / LM Studio / llama.cpp)', 'Prepare for seamless local + cloud execution on your Intel Core Ultra 5 125H & G: drive.', servers.filter((s) => s.on).length || null,
+      el('p', { className: 'sub', textContent: 'Hybrid execution policy' }),
+      picks('Hybrid policy', [
+        ['auto_hybrid', 'Auto Hybrid'],
+        ['local_first', 'Local First'],
+        ['cloud_first', 'Cloud First'],
+        ['local_only', 'Local Only'],
+      ], hybridMode, (m) => jact('hybrid_mode', { mode: m }), 'hybrid-mode'),
+      el('div', { className: 'badge-row' },
+        ...(le?.engines?.length
+          ? le.engines.map((e) => pill(`${e.name}: ${e.online ? `ONLINE (${e.models.length})` : 'OFFLINE'}`, e.online ? 'ok' : ''))
+          : [pill('CLICK SCAN TO PROBE LOCAL PORTS', '')]),
+        le ? pill(`FREE RAM: ${(le.freeRamMb / 1024).toFixed(1)} GB`, le.ramReadyText ? 'cyan' : 'warn') : null),
+      el('div', { className: 'form-row' },
+        btn('Scan Local Servers', () => jact('local_probe'), { kind: 'ghost mini', k: 'local-probe' })),
       el('ul', { className: 'list', 'aria-label': 'Local servers' }, ...servers.map(serverRow), addRow),
       el('p', { className: 'sub', textContent: 'Ollama Vulkan Defaults (Intel Core Ultra 5 125H / 16 GB RAM)' }),
       el('div', { className: 'form-grid' },
         inputBox({ id: 'ol-dir', value: oc.modelsDir, placeholder: 'G:\\OllamaModels', 'aria-label': 'Ollama models folder', on: { input: (e) => { oc.modelsDir = e.target.value; } } }),
         inputBox({ id: 'ol-keep', value: oc.keepAlive, placeholder: '2m', 'aria-label': 'Keep alive duration', on: { input: (e) => { oc.keepAlive = e.target.value; } } }),
         inputBox({ id: 'ol-fast', value: oc.fastModel, placeholder: 'qwen3:4b', 'aria-label': 'Preferred fast model', on: { input: (e) => { oc.fastModel = e.target.value; } } }),
-        inputBox({ id: 'ol-vis', value: oc.visionModel, placeholder: 'qwen2.5vl:3b', 'aria-label': 'Preferred vision model', on: { input: (e) => { oc.visionModel = e.target.value; } } })),
+        inputBox({ id: 'ol-vis', value: oc.visionModel, placeholder: 'gemma4:e2b', 'aria-label': 'Preferred vision model', on: { input: (e) => { oc.visionModel = e.target.value; } } })),
       el('div', { className: 'form-row' },
         btn('Save Ollama Defaults', () => jact('ollama_config', oc), { kind: 'primary mini', k: 'ol-save' })));
 
@@ -1191,6 +1207,18 @@
         el('span', {}, 'Instant Neural Wake Pack (~4 MB)', el('small', { className: 'wrap', textContent: wakeDesc })),
         liveOnnx ? pill('ONNX ACTIVE', 'ok')
           : link(busyDl ? 'Downloading…' : corruptList.length ? 'Repair' : wp.installed ? 'Activate' : 'Download', () => { if (!busyDl) act('download_wake_pack'); }, { k: 'download_wake_pack' })) : null,
+      v.wake && !v.mac ? (() => {
+        const vp = j10().voiceProfile ?? { enrolled: false, enrolling: false, samples: 0, targetSamples: 3, strictness: 0.74, note: '' };
+        return el('div', { className: 'setting' },
+          el('span', {}, 'My Voice Calibration (Ignore TV / Other Voices)',
+            el('small', { className: 'wrap', textContent: vp.enrolling ? (vp.note || `Say "Hey JARVIS" (${vp.samples}/${vp.targetSamples})…`) : vp.enrolled ? `Calibrated to your voice (${Math.round((vp.strictness || 0.74) * 100)}% strictness) + 85 Hz fan filter active.` : 'Optional: record 3x "Hey JARVIS" so only your voice wakes JARVIS.' })),
+          el('span', { className: 'row-btns' },
+            vp.enrolled ? pill('CALIBRATED', 'ok') : null,
+            btn(vp.enrolling ? 'Restart' : vp.enrolled ? 'Recalibrate' : 'Calibrate My Voice', () => jact('voice_enroll_start'), { kind: 'primary mini', k: 'voice-enroll' }),
+            vp.enrolled ? btn('Clear', () => jact('voice_enroll_clear'), { kind: 'ghost mini', k: 'voice-enroll-clr' }) : null));
+      })() : null,
+      v.wake && !v.mac ? el('p', { className: 'sub', textContent: 'Owner voice match strictness' }) : null,
+      v.wake && !v.mac ? picks('Voice strictness', [['0.68', 'Relaxed (68%)'], ['0.74', 'Balanced (74%)'], ['0.82', 'Strict (82%)']], String(j10().voiceStrictness ?? 0.74), (val) => jact('voice_strictness', { value: Number(val) }), 'voice-strictness') : null,
       !v.mac ? toggle('Speaker Barge-In (AEC)', 'Interrupt JARVIS mid-sentence even over speakers (loopback AEC activates ONLY while speaking).', v3.voiceBargeIn !== false, () => act('voice_barge_in'), 'voice_barge_in') : null,
       !v.mac ? el('p', { className: 'sub', textContent: 'Barge-in interrupt mode' }) : null,
       !v.mac ? picks('Barge-in interrupt mode', [['wake', 'Wake Word Only'], ['voice', 'Any Voice'], ['off', 'Off']], String(state.bargeInMode || 'wake'), (x) => act(`barge_in_mode:${x}`), 'barge_in_mode') : null,
@@ -1378,6 +1406,7 @@
         el('span', {}, 'Active Edge Tab', el('small', { textContent: eb.activeTab?.title ? `${eb.activeTab.title} (${eb.activeTab.url || ''})` : 'Open Edge with the Pradip JARVIS extension to pair.' })),
         el('span', { className: 'row-btns' },
           btn('Copy Edge Token', () => act('copy_edge_token'), { kind: 'primary mini', k: 'sec-edge-tok' }),
+          btn('Open Extension Folder', () => jact('edge_open_folder'), { kind: 'ghost mini', k: 'sec-edge-dir' }),
           eb.connected ? btn(eb.paused ? 'Resume Bridge' : 'Pause Bridge', () => jact('edge_toggle_pause'), { kind: 'ghost mini', k: 'sec-edge-pause' }) : null)));
 
     const shieldCard = group('Sacred Rule 4 Firewall & Independent Security Architecture', 'Hardcoded protections that cannot be overridden by prompts, webpages, or AI models.', null,

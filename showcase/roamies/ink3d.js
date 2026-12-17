@@ -30,15 +30,15 @@
   }
   const TAU = Math.PI * 2;
   const SHAPES = {
-    sphere: () => mesh((u, v) => { const t = u * TAU, f = v * Math.PI, n = [Math.sin(f) * Math.cos(t), Math.cos(f), Math.sin(f) * Math.sin(t)]; return [n.map((x) => x * 0.5), n]; }, 32, 18),
-    torus: () => mesh((u, v) => { const t = u * TAU, f = v * TAU, R0 = 0.36, r = 0.14, c = [Math.cos(t), 0, Math.sin(t)], n = [Math.cos(f) * c[0], Math.sin(f), Math.cos(f) * c[2]]; return [[c[0] * R0 + n[0] * r, n[1] * r, c[2] * R0 + n[2] * r], n]; }, 36, 16),
+    sphere: () => mesh((u, v) => { const t = u * TAU, f = v * Math.PI, n = [Math.sin(f) * Math.cos(t), Math.cos(f), Math.sin(f) * Math.sin(t)]; return [n.map((x) => x * 0.5), n]; }, 48, 24),
+    torus: () => mesh((u, v) => { const t = u * TAU, f = v * TAU, R0 = 0.36, r = 0.14, c = [Math.cos(t), 0, Math.sin(t)], n = [Math.cos(f) * c[0], Math.sin(f), Math.cos(f) * c[2]]; return [[c[0] * R0 + n[0] * r, n[1] * r, c[2] * R0 + n[2] * r], n]; }, 48, 20),
     // Sides plus caps: cone is a cylinder whose top radius is 0.
     cylinder: (top = 0.5) => {
-      const side = mesh((u, v) => { const t = u * TAU, rr = 0.5 + (top - 0.5) * v, k = 0.5 - top, n = [Math.cos(t), k, Math.sin(t)], l = Math.hypot(...n); return [[Math.cos(t) * rr, v - 0.5, Math.sin(t) * rr], n.map((x) => x / l)]; }, 32, 1);
+      const side = mesh((u, v) => { const t = u * TAU, rr = 0.5 + (top - 0.5) * v, k = 0.5 - top, n = [Math.cos(t), k, Math.sin(t)], l = Math.hypot(...n); return [[Math.cos(t) * rr, v - 0.5, Math.sin(t) * rr], n.map((x) => x / l)]; }, 40, 1);
       const pos = [...side[0]], nor = [...side[1]];
       for (const [y, r, ny] of [[-0.5, 0.5, -1], [0.5, top, 1]]) {
         if (r <= 0) continue;
-        for (let i = 0; i < 32; i++) { const a = (i / 32) * TAU, b = ((i + 1) / 32) * TAU; pos.push(0, y, 0, Math.cos(a) * r, y, Math.sin(a) * r, Math.cos(b) * r, y, Math.sin(b) * r); nor.push(0, ny, 0, 0, ny, 0, 0, ny, 0); }
+        for (let i = 0; i < 40; i++) { const a = (i / 40) * TAU, b = ((i + 1) / 40) * TAU; pos.push(0, y, 0, Math.cos(a) * r, y, Math.sin(a) * r, Math.cos(b) * r, y, Math.sin(b) * r); nor.push(0, ny, 0, 0, ny, 0, 0, ny, 0); }
       }
       return [pos, nor];
     },
@@ -65,19 +65,24 @@
 
   const VS = `attribute vec3 p; attribute vec3 n; uniform mat4 mvp; uniform mat4 model; varying vec3 vn; varying vec3 vp;
     void main(){ vec4 w = model * vec4(p, 1.0); vp = w.xyz; vn = (model * vec4(n, 0.0)).xyz; gl_Position = mvp * vec4(p, 1.0); }`;
-  // HUD v4 smooth Fresnel + Lambert + specular holographic shader (zero Bayer quantization, translucent glass casings).
+  // HUD v4.1 3-point studio Fresnel + Lambert + dual-rim specular holographic shader (zero Bayer quantization).
   const FS = `precision mediump float; varying vec3 vn; varying vec3 vp; uniform float k; uniform vec3 col; uniform vec3 eye; uniform float glass;
     void main(){
       vec3 N = normalize(vn);
-      vec3 L = normalize(vec3(-0.45, 0.78, 0.58));
+      vec3 L1 = normalize(vec3(-0.48, 0.82, 0.56));
+      vec3 L2 = normalize(vec3(0.68, -0.25, -0.45));
       vec3 Vd = normalize(eye - vp);
-      vec3 H = normalize(L + Vd);
-      float lam = max(dot(N, L), 0.0);
-      float rim = pow(1.0 - max(dot(N, Vd), 0.0), 2.1);
-      float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.45;
-      float shade = clamp((0.22 + 0.66 * lam + 0.52 * rim) * k, 0.0, 1.15);
-      vec3 rgb = clamp(col * shade + vec3(0.75, 0.96, 1.0) * (rim * 0.35 + spec), 0.0, 1.0);
-      float alpha = glass > 0.5 ? clamp(0.22 + rim * 0.55, 0.2, 0.78) : 0.96;
+      vec3 H1 = normalize(L1 + Vd);
+      float lam1 = max(dot(N, L1), 0.0);
+      float lam2 = max(dot(N, L2), 0.0);
+      float hemi = 0.5 + 0.5 * N.y;
+      float rim = pow(1.0 - max(dot(N, Vd), 0.0), 2.3);
+      float spec = pow(max(dot(N, H1), 0.0), 36.0) * 0.58;
+      float shade = clamp((0.18 + 0.14 * hemi + 0.68 * lam1 + 0.22 * lam2 + 0.44 * rim) * k, 0.0, 1.22);
+      vec3 warmRim = vec3(1.0, 0.72, 0.34) * (lam2 * rim * 0.32);
+      vec3 coolRim = vec3(0.55, 0.94, 1.0) * (rim * 0.38 + spec);
+      vec3 rgb = clamp(col * shade + warmRim + coolRim, 0.0, 1.0);
+      float alpha = glass > 0.5 ? clamp(0.18 + rim * 0.62, 0.18, 0.80) : 0.97;
       gl_FragColor = vec4(rgb * alpha, alpha);
     }`;
 

@@ -76,7 +76,28 @@ function catalog(all) {
     },
   });
   const base = tools.length;
-  return { tools, reset: () => { tools.length = base; } };
+  const preloadFor = (content) => {
+    const raw = typeof content === 'string'
+      ? content
+      : Array.isArray(content) ? content.map((p) => (p?.type === 'text' ? p.text : '')).join(' ') : '';
+    const s = String(raw || '').toLowerCase();
+    if (!s) return;
+    const want = [];
+    if (/\b(?:draw|illustrate|diagram|flowchart|chart|graph|visuali[sz]e|sketch|map|3d|black hole|molecule|timeline|explain visually|highlight|circle)\b/.test(s)) {
+      want.push('draw');
+    }
+    if (/\b(?:edge|youtube|moodle|browser|tab|tabs|webpage|website|video|bookmark|download|click on|play .* on youtube)\b/.test(s)) {
+      want.push('edge_list_tabs', 'edge_manage_tabs', 'edge_read_page', 'edge_act', 'edge_media');
+    }
+    if (/\b(?:snap|tile|monitor|screen|window|workspace|virtual desktop|minimize|maximize)\b/.test(s)) {
+      want.push('window_control');
+    }
+    for (const name of want) {
+      const tool = extra.get(name);
+      if (tool && !tools.includes(tool)) tools.push(tool);
+    }
+  };
+  return { tools, reset: () => { tools.length = base; }, preloadFor };
 }
 
 function withoutLookups(messages) {
@@ -113,6 +134,7 @@ export class ApiChat extends Agent {
     if (this.running) throw new Error('Agent is already running');
     this.#before = [...forDisk(this.getMessages()), { role: 'user', content }];
     this.#menu?.reset();
+    this.#menu?.preloadFor?.(content);
     return super.prompt(content);
   }
   getMessages() {

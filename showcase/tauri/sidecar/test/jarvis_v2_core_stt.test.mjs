@@ -318,7 +318,7 @@ import { createEdgeBrowserTools } from '../jarvis_browser_tools.mjs';
   assert.equal(events[0].method, 'act');
   assert.equal(events[0].params.action, 'locate');
   assert.equal(events[1].method, 'glide');
-  assert.deepEqual(events[1].pos, { x: 640, y: 420, ripple: true });
+  assert.deepEqual(events[1].pos, { x: 640, y: 420, ripple: true, label: 'CLICK: Submit', action: 'click' });
   assert.equal(events[2].method, 'act');
   assert.equal(events[2].params.action, 'click');
 }

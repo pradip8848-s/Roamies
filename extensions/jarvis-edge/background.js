@@ -469,6 +469,38 @@ async function handleRpc(method, params) {
     };
   }
 
+  if (method === 'youtube_play') {
+    const query = String(params.query || '').trim();
+    if (!query) throw new Error('Specify a query to play on YouTube.');
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+    const tab = await chrome.tabs.create({ url: searchUrl, active: true });
+    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    await waitForTabComplete(tab.id, 9000);
+    // Wait up to 4.5s for YouTube SPA search result video title links to render, then click first result.
+    let clicked = null;
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline && !clicked) {
+      const res = await sendToTabContent(tab, {
+        type: 'jarvis_act',
+        params: { action: 'click', selector: 'ytd-video-renderer a#video-title' },
+      }, { write: true }).catch(() => null);
+      if (res?.ok) {
+        clicked = res;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 280));
+    }
+    const updated = await chrome.tabs.get(tab.id).catch(() => tab);
+    addLog('youtube_play', clicked ? `Playing "${clicked.clicked || query}"` : `Opened YouTube search "${query}"`);
+    return {
+      ok: true,
+      tabId: tab.id,
+      played: !!clicked,
+      title: clicked?.clicked || updated.title || query,
+      url: updated.url || searchUrl,
+    };
+  }
+
   if (method === 'screenshot') {
     const tab = await resolveTab(params.tabId);
     const check = safety.checkUrlAccess(tab.url || '', cfg.siteRules);
@@ -888,7 +920,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ---------- MV3 Lifecycle & Keepalive Hooks ----------
 function ensureKeepaliveAlarm() {
-  chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -907,7 +939,7 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      wsSend({ type: 'pong', t: Date.now() });
+      wsSend({ type: 'ping', t: Date.now() });
     } else {
       connectBridge();
     }
@@ -926,6 +958,7 @@ function scheduleTabPush() {
 }
 chrome.tabs.onActivated.addListener(scheduleTabPush);
 chrome.tabs.onCreated.addListener(scheduleTabPush);
+chrome.windows?.onFocusChanged?.addListener(() => scheduleTabPush());
 chrome.tabs.onRemoved.addListener((tabId) => {
   injectedTabs.delete(tabId);
   scheduleTabPush();

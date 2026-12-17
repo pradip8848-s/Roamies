@@ -2941,12 +2941,22 @@ fn handle_sidecar(app: &AppHandle, msg: Value) {
                         "wait": msg.get("listenSecs").and_then(Value::as_f64),
                     }));
                 }
+                if let Some(strict) = msg.get("voiceStrictness").and_then(Value::as_f64) {
+                    to_voice(app, &json!({ "cmd": "voice_strictness", "value": strict }));
+                }
                 // The language takes are recognised in ("auto": the Mac's own language list). macOS helper only.
                 let lang = msg.get("lang").and_then(Value::as_str).unwrap_or("auto");
                 to_voice(app, &json!({ "cmd": "lang", "id": lang }));
             } else {
                 stop_voice(app);
             }
+        }
+        Some("voice_enroll") => {
+            to_voice(app, &json!({
+                "cmd": "voice_enroll",
+                "action": msg.get("action").and_then(Value::as_str).unwrap_or("start"),
+                "samples": msg.get("samples").and_then(Value::as_u64).unwrap_or(3),
+            }));
         }
         Some("overlays") => {
             let ids: Vec<String> = msg.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();

@@ -83,12 +83,43 @@ export async function searchText(pattern, dir, runner = run) {
 // Start-Process only finds programs on PATH or in App Paths; Store apps and per-user installs (Spotify, Roblox, #81)
 // are found by their Start menu name and started through shell:AppsFolder.
 const WIN_OPEN = "try { if ($env:ROAMIES_OPEN_APP) { Start-Process -FilePath $env:ROAMIES_OPEN_APP -ArgumentList ('\"' + $env:ROAMIES_OPEN + '\"') -ErrorAction Stop } else { Start-Process -FilePath $env:ROAMIES_OPEN -ErrorAction Stop } } catch { $e = $_; $n = $env:ROAMIES_OPEN; $a = $null; if (-not $env:ROAMIES_OPEN_APP -and $n -notmatch '[\\\\/:]') { $w = [WildcardPattern]::Escape($n); $all = @(Get-StartApps -ErrorAction SilentlyContinue); $a = $all | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if (-not $a) { $a = $all | Where-Object { $_.Name -like ($w + '*') } | Select-Object -First 1 }; if (-not $a) { $a = $all | Where-Object { $_.Name -like ('*' + $w + '*') } | Select-Object -First 1 } }; if ($a) { Start-Process -FilePath ('shell:AppsFolder\\' + $a.AppID) } else { [Console]::Error.WriteLine('Unable to find application: ' + $e.Exception.Message); exit 1 } }";
+export const WIN_APP_ALIASES = {
+  'microsoft edge': 'msedge',
+  'ms edge': 'msedge',
+  edge: 'msedge',
+  'edge browser': 'msedge',
+  'google chrome': 'chrome',
+  chrome: 'chrome',
+  'vs code': 'code',
+  'visual studio code': 'code',
+  'file explorer': 'explorer',
+  'windows explorer': 'explorer',
+  'windows terminal': 'wt',
+  terminal: 'wt',
+  'microsoft word': 'winword',
+  word: 'winword',
+  'microsoft excel': 'excel',
+  excel: 'excel',
+  'microsoft powerpoint': 'powerpnt',
+  powerpoint: 'powerpnt',
+  notepad: 'notepad',
+  calculator: 'calc',
+  'task manager': 'taskmgr',
+};
+export function normalizeWinApp(name) {
+  const s = String(name || '').trim();
+  if (!s) return '';
+  return WIN_APP_ALIASES[s.toLowerCase()] || s;
+}
 export async function winOpen(target, app = '') {
-  if (process.platform === 'win32' && !app && CAN_RUN) {
-    const r = await callHandsDaemon(['launch', String(target)], 4000).catch(() => null);
+  const normApp = normalizeWinApp(app);
+  const normTarget = !normApp && !/[/\\:]/.test(String(target || '')) ? normalizeWinApp(target) : String(target || '');
+  if (process.platform === 'win32' && CAN_RUN) {
+    const args = normApp ? ['launch', normApp, normTarget] : ['launch', normTarget];
+    const r = await callHandsDaemon(args, 4000).catch(() => null);
     if (r?.ok) return { stdout: '', stderr: '', err: null };
   }
-  return run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, ROAMIES_OPEN: target, ROAMIES_OPEN_APP: app } });
+  return run('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_OPEN], { env: { ...process.env, ROAMIES_OPEN: normTarget, ROAMIES_OPEN_APP: normApp } });
 }
 // run_command's shell. Windows: cmd /d /s /c "…" passed as is (what Node's shell: true does); handed over as a plain
 // argument, Node escaped its quotes as \" which cmd doesn't read, so any command with quotes in it broke.
@@ -1243,7 +1274,10 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           const spec = t === 'front' || t.startsWith('window:') ? t : `app:${t}`;
           const live = steps.slice(0, upTo).some((s) => s.id != null) ? await liveControls(spec) : null;
           // A point from an old screenshot can be in the wrong window: take a fresh one when it may not match.
-          const wantsPoint = steps.some((s) => (s.do === 'click_at' || s.do === 'hover') && s.x != null && s.y != null);
+          const wantsPoint = steps.some((s) => (
+            (['click_at', 'hover', 'right_click_at', 'double_click_at'].includes(s.do) && s.x != null && s.y != null)
+            || (s.do === 'drag_px' && s.x1 != null && s.y1 != null && s.x2 != null && s.y2 != null)
+          ));
           if (wantsPoint) {
             let targetWin = null;
             if (t.startsWith('window:')) targetWin = t.slice(7);
@@ -1259,8 +1293,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           }
           const mapped = [];
           for (const [i, s] of steps.entries()) {
-            if ((s.do === 'click_at' || s.do === 'hover') && s.x != null && s.y != null) { const [x, y] = await shotPoint(s.x, s.y); mapped.push({ ...s, x, y, global: true, rel: [s.x, s.y] }); }
-            else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label }); }
+            if (['click_at', 'hover', 'right_click_at', 'double_click_at'].includes(s.do) && s.x != null && s.y != null) {
+              const [x, y] = await shotPoint(s.x, s.y);
+              mapped.push({ ...s, x, y, global: true, rel: [s.x, s.y] });
+            } else if (s.do === 'drag_px' && s.x1 != null && s.y1 != null && s.x2 != null && s.y2 != null) {
+              const [x1, y1] = await shotPoint(s.x1, s.y1);
+              const [x2, y2] = await shotPoint(s.x2, s.y2);
+              mapped.push({ ...s, x1, y1, x2, y2, global: true });
+            } else if (live && i < upTo && s.id != null) { const c = live(s.id); mapped.push({ ...s, id: c.id, label: c.label }); }
             else mapped.push(s);
           }
           // Delete, pay, send, sign out: ask first, whatever the request was. The helper refuses these clicks without it.
@@ -1469,6 +1509,26 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         if (r.err && /Unable to find application/i.test(r.stderr)) throw new Error(`There's no app called "${inApp.length ? app : t}" on ${THIS_COMPUTER} (not installed, or it has another name). Don't look for it another way; tell ${userName} and carry on with the rest.`);
         if (r.err) throw new Error(r.stderr.trim() || `Couldn't open ${t}.`);
         if (lastShot) lastShot.used = true;
+        if (process.platform === 'win32' && jarvis?.onVisibleTarget) {
+          const hint = app ? normalizeWinApp(app) : (isUrl ? 'msedge' : normalizeWinApp(t));
+          const label = `OPEN: ${String(app || t).replace(/^https?:\/\//i, '').slice(0, 28)}`;
+          setTimeout(() => {
+            hands('locate', `app:${hint}`).catch(() => hands('locate', 'front')).then((loc) => {
+              const b = loc?.window?.boundsPx || loc?.window?.bounds;
+              if (Array.isArray(b) && b.length === 4) {
+                jarvis.onVisibleTarget({
+                  x: Math.round(b[0] + b[2] * 0.5),
+                  y: Math.round(b[1] + Math.min(90, b[3] * 0.18)),
+                  px: !!loc?.window?.boundsPx,
+                  ripple: true,
+                  label,
+                  action: 'open',
+                  bounds: [Math.round(b[0] + b[2] * 0.38), Math.round(b[1] + Math.min(40, b[3] * 0.08)), Math.round(Math.min(260, b[2] * 0.24)), 48],
+                });
+              }
+            }).catch(() => {});
+          }, 320);
+        }
         return `Opened ${t}${inApp.length ? ` in ${app}` : ''}.`;
       },
     },

@@ -84,7 +84,7 @@ import { createUsageLog } from './usage.mjs';
 import { checkWakeModels, downloadWakeModels } from './jarvis_wake_models.mjs';
 import { createVoiceTurnFsm, VOICE_STATES } from './jarvis_voice_fsm.mjs';
 import { createJarvisAuthVault } from './jarvis_auth.mjs';
-import { createJarvisRouter, classifySensitivity, classifyTier, PRIVACY_CLASS } from './jarvis_router.mjs';
+import { createJarvisRouter, classifySensitivity, classifyTier, PRIVACY_CLASS, HYBRID_MODES, probeLocalServers } from './jarvis_router.mjs';
 import { z } from 'zod';
 
 process.stdout.on('error', (e) => { if (e?.code === 'EPIPE') process.exit(0); });
@@ -176,6 +176,8 @@ const DEFAULTS = {
   visibleCursor: true, // Smooth visible JARVIS cursor glide & click ripple instead of invisible clicking
   pauseSecs: 1.0, // Snappier default silence pause before sending speech (was 1.5 s)
   hybridCascade: true, // Build #10: Smart Hybrid Free/Local cascade & automatic privacy failover
+  hybridMode: 'auto_hybrid', // Build #11: auto_hybrid | local_first | cloud_first | local_only
+  voiceStrictness: 0.74, // Build #11: Speaker voiceprint cosine similarity gate (0.60-0.88)
   allowZdrForSensitive: true, // Allow Zero-Data-Retention cloud APIs on private turns if local Ollama is offline
   allowPaidBurst: true, // Allow paid tier fallback if free hops hit rate limit
   koiGroundedOnly: false, // Force KOI answers strictly from local RAG notes with Harvard citations
@@ -263,6 +265,7 @@ let shellInfo = null; // resolves the shell's reply to it: screens, tray, panel,
   }
 }
 process.env.ROAMIES_VISIBLE_CLICK = config.visibleCursor === false ? '0' : '1';
+process.env.ROAMIES_BG = config.visibleCursor === false ? '1' : '0';
 // Hybrid models (route.mjs): while a heavy job runs on its own model, config.provider and config.model hold that model
 // and `defaultPick` holds the user's default. Only the default is ever saved.
 let routed = null, defaultPick = null;
@@ -767,7 +770,8 @@ async function refreshRouterVaultCache() {
 refreshRouterVaultCache().catch(() => {});
 const jarvisRouter = createJarvisRouter({
   getKey: async (secretName) => (await secrets.get(secretName).catch(() => null)) || jarvisAuthVault.get(secretName) || null,
-  isOllamaReachable: async () => !!local.status.get(OLLAMA.id)?.ok,
+  isOllamaReachable: async () => !!local.status.get(OLLAMA.id)?.ok || !!(localEnginesCache?.anyOnline),
+  getHybridMode: () => config.hybridMode || 'auto_hybrid',
   allowZdrCloudForSensitive: () => config.allowZdrForSensitive !== false,
   allowPaidBurst: () => config.allowPaidBurst !== false,
 });
@@ -790,6 +794,20 @@ let drawInFlight = false;
 let sttInFlight = false;
 let voiceCaps = { sileroVad: false, openWakeWord: false };
 let wakePackState = { status: 'idle', note: '' };
+let voiceProfileState = {
+  enrolled: existsSync(path.join(DATA_DIR, 'voice-profile.json')),
+  enrolling: false,
+  samples: 0,
+  targetSamples: 3,
+  strictness: typeof config.voiceStrictness === 'number' ? config.voiceStrictness : 0.74,
+  note: '',
+};
+let localEnginesCache = null;
+async function refreshLocalEngines() {
+  localEnginesCache = await probeLocalServers().catch(() => localEnginesCache);
+  return localEnginesCache;
+}
+refreshLocalEngines().catch(() => {});
 
 function emitVoiceState(snap) {
   ui({
@@ -808,7 +826,17 @@ const voiceFsm = createVoiceTurnFsm({
     logLine('fsm_watchdog', { state: ev.state, turnId: ev.turnId, rid: ev.rid || null });
     if (ev.state === VOICE_STATES.SPEAK || ev.state === VOICE_STATES.DRAW_SPEAK) {
       if (ev.rid) jarvisTts.markWebAudioEnded(ev.rid);
-      finishSapiSpeech(speechSeq, { reason: 'watchdog', drawBeat: ev.drawBeat });
+      if (sapiSpeaking) {
+        finishSapiSpeech(speechSeq, { reason: 'watchdog', drawBeat: ev.drawBeat });
+      } else {
+        holdWake(false);
+        sendHud({ kind: 'voice_status', mode: 'standby' });
+        if (autoTurn != null && !busy && (autoListenOn() || snoozeListenOn() || live.on)) {
+          voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'paid_tts_watchdog_cooldown' });
+        } else {
+          voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'paid_tts_watchdog' });
+        }
+      }
       return;
     }
     if (ev.state === VOICE_STATES.COOLDOWN) {
@@ -1167,6 +1195,18 @@ const taintGuard = {
 let sessionPrivacyLatch = false;
 // Tier-0 foreground window state pushed in 0 ms by Windows SetWinEventHook (win_foreground.rs).
 let liveFront = null;
+let visibleCursorTimer = null;
+function triggerVisibleTarget({ x, y, ripple = true, px = false, label = '', action = 'click', bounds = null }) {
+  if (config.visibleCursor === false) return;
+  send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
+  if (Number.isFinite(x) && Number.isFinite(y)) {
+    const b = Array.isArray(bounds) && bounds.length === 4 ? bounds : [Math.round(x - 42), Math.round(y - 18), 84, 36];
+    ui({ kind: 'hands', on: true });
+    ui({ kind: 'hands', step: { ...(px ? { boundsPx: b } : { bounds: b }), label: label || 'JARVIS', do: action || 'click' } });
+    clearTimeout(visibleCursorTimer);
+    visibleCursorTimer = setTimeout(() => { ui({ kind: 'hands', on: false }); }, 1450);
+  }
+}
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, killHandsDaemon } = createTools({
   taint: taintGuard,
   jarvis: {
@@ -1181,8 +1221,16 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
     },
     edgeBridge,
     getWorkspacePresets: () => config.workspacePresets || {},
-    onVisibleTarget: ({ x, y, ripple = true, px = false }) => {
-      if (config.visibleCursor !== false) send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
+    onVisibleTarget: ({ x, y, ripple = true, px = false, label = '', action = 'click', bounds = null }) => {
+      if (config.visibleCursor === false) return;
+      send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const b = Array.isArray(bounds) && bounds.length === 4 ? bounds : [Math.round(x - 42), Math.round(y - 18), 84, 36];
+        ui({ kind: 'hands', on: true });
+        ui({ kind: 'hands', step: { ...(px ? { boundsPx: b } : { bounds: b }), label: label || 'JARVIS', do: action || 'click' } });
+        clearTimeout(visibleCursorTimer);
+        visibleCursorTimer = setTimeout(() => { ui({ kind: 'hands', on: false }); }, 1450);
+      }
     },
   },
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
@@ -2489,11 +2537,23 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     clearDrawHoldTimer();
     watch?.stop();
     busy = false; turnVoice = null; turnImage = null;
+    const paidSpeechPlaying = !!(voice && !controller.signal.aborted && !stalled && !retryNext);
     if (controller.signal.aborted) {
       holdWake(false); // stopped: let go of the wake hold now, not when the reply would have ended
-      if (voiceFsm.state === VOICE_STATES.THINK) voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'aborted' });
+      if (voiceFsm.state === VOICE_STATES.THINK || voiceFsm.state === VOICE_STATES.SPEAK) {
+        voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'aborted' });
+      }
     } else if (!sapiSpeaking && pendingAutoListen) {
       finishSapiSpeech();
+    } else if (paidSpeechPlaying && voiceFsm.state === VOICE_STATES.THINK) {
+      // Paid TTS (Fish Audio / Gemini / VoiceStudio) is streaming/playing in WebView2 voice-out.js.
+      // NEVER enter the 1.8 s COOLDOWN fallback yet (that cut JARVIS off mid-sentence!).
+      // Wait cleanly for overlay `auto_listen` / `reply_said` / `speech_ended` with a full speech-length watchdog.
+      voiceFsm.transition(VOICE_STATES.SPEAK, {
+        reason: 'paid_tts_playing',
+        rid: voice.id,
+        chars: Math.max(120, lastReply.length),
+      });
     } else if (!sapiSpeaking && !drawInFlight && voiceFsm.state === VOICE_STATES.THINK) {
       if (autoTurn != null && (autoListenOn() || snoozeListenOn() || live.on)) {
         voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'silent_reply_cooldown' });
@@ -3300,6 +3360,12 @@ function panelState() {
       const mu = process.memoryUsage();
       return {
         hybridCascade: config.hybridCascade !== false,
+        hybridMode: config.hybridMode || 'auto_hybrid',
+        hybridModes: HYBRID_MODES,
+        localEngines: localEnginesCache,
+        voiceProfile: voiceProfileState,
+        voiceStrictness: typeof config.voiceStrictness === 'number' ? config.voiceStrictness : 0.74,
+        extensionDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'extensions', 'jarvis-edge'),
         allowZdrForSensitive: config.allowZdrForSensitive !== false,
         allowPaidBurst: config.allowPaidBurst !== false,
         sessionPrivacyLatch,
@@ -3309,7 +3375,7 @@ function panelState() {
           modelsDir: config.ollamaModelsDir || 'G:\\OllamaModels',
           keepAlive: config.ollamaKeepAlive || '2m',
           fastModel: config.ollamaFastModel || 'qwen3:4b',
-          visionModel: config.ollamaVisionModel || 'qwen2.5vl:3b',
+          visionModel: config.ollamaVisionModel || 'gemma4:e2b',
         },
         routerKeys: ROUTER_VAULT_KEYS.map((k) => ({ id: k.id, label: k.label, hasKey: !!routerVaultCache.get(k.id) })),
         vault: jarvisAuthVault.getVaultStatus(),
@@ -3361,6 +3427,7 @@ const voiceConfig = () => {
   const owwSupportsName = wn.toLowerCase() === 'jarvis';
   const wakeAllowed = WAKE_OK && !!config.wakeWord && (!lowRam || (hasOwwReady && owwSupportsName));
   const bargeInMode = config.voiceBargeIn === false ? 'off' : (config.bargeInMode || 'wake');
+  const voiceStrictness = typeof config.voiceStrictness === 'number' ? Math.max(0.60, Math.min(0.88, config.voiceStrictness)) : 0.74;
   send({
     type: 'voice_config',
     enabled: VOICE_OK && config.voice && voiceReady(),
@@ -3375,6 +3442,7 @@ const voiceConfig = () => {
     cloudStt: cloudActive,
     lowRamVoice: lowRam,
     bargeInMode,
+    voiceStrictness,
     ...(NEEDS_MODEL ? { model: MODEL_DIR } : {}),
   });
   // The native listening pill beside the cursor stays hidden while the notch capsule is where I appear.
@@ -3475,6 +3543,19 @@ function onVoice(m) {
     if (wakeState === 'listening' && !busy && !sapiSpeaking && !voiceBusy && voiceFsm.state === VOICE_STATES.IDLE) {
       voiceFsm.transition(VOICE_STATES.WAKE, { reason: 'wake_helper_listening' });
     }
+    panel();
+    return;
+  }
+  if (m.type === 'voice_profile') {
+    voiceProfileState = {
+      enrolled: !!m.enrolled,
+      enrolling: !!m.enrolling,
+      samples: Number(m.samples || 0),
+      targetSamples: Number(m.target || 3),
+      strictness: typeof m.strictness === 'number' ? m.strictness : (config.voiceStrictness ?? 0.74),
+      note: String(m.note || ''),
+    };
+    if (m.note) panelNote(String(m.note));
     panel();
     return;
   }
@@ -3889,6 +3970,7 @@ async function onMenu(id, via) {
   else if (id === 'visible_cursor') {
     config.visibleCursor = config.visibleCursor === false;
     process.env.ROAMIES_VISIBLE_CLICK = config.visibleCursor ? '1' : '0';
+    process.env.ROAMIES_BG = config.visibleCursor ? '0' : '1';
     saveConfig();
     syncCoreConfig();
     menu();
@@ -3945,7 +4027,7 @@ async function onMenu(id, via) {
         const rSt = jarvisRouter.status();
         const vSt = jarvisAuthVault.getVaultStatus();
         const parts = [
-          `Pradip JARVIS v3.3.1 (Super Build #10.1) Diagnostics (${new Date().toISOString()})`,
+          `Pradip JARVIS v3.4.0 (Super Build #11) Diagnostics (${new Date().toISOString()})`,
           `Platform: ${process.platform} ${process.arch} | Node ${process.version}`,
           `Memory: sidecarRSS=${Math.round(mu.rss / 1048576)}MB heap=${Math.round(mu.heapUsed / 1048576)}MB systemFree=${Math.round(os.freemem() / 1048576)}MB/${Math.round(os.totalmem() / 1048576)}MB`,
           `Router: hybridCascade=${config.hybridCascade !== false} privacyLatch=${sessionPrivacyLatch} openBreakers=${rSt.openBreakers.length} lastRoute=${JSON.stringify(rSt.lastRoute || null)}`,
@@ -4153,15 +4235,84 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
         speakLine(`This session used ${totK}K tokens with ${h.fastPathCount || 0} zero-cost local commands and a ${cachePct} percent prompt cache hit rate.`, 'happy');
         return;
       }
+      if (fast.kind === 'youtube_play') {
+        if (edgeBridge.status().connected && !edgeBridge.status().paused) {
+          try {
+            const r = await edgeBridge.call('youtube_play', { query: fast.query }, { timeoutMs: 14000 });
+            edgeBridge.notify(`Playing ${r?.title || fast.query}`, 'fast');
+            if (process.platform === 'win32' && config.visibleCursor !== false) {
+              hands('locate', 'app:msedge').then((loc) => {
+                const b = loc?.window?.boundsPx || loc?.window?.bounds;
+                if (Array.isArray(b) && b.length === 4) {
+                  triggerVisibleTarget({
+                    x: Math.round(b[0] + b[2] * 0.45),
+                    y: Math.round(b[1] + b[3] * 0.32),
+                    px: !!loc?.window?.boundsPx,
+                    label: `PLAY: ${String(fast.query).slice(0, 22)}`,
+                    action: 'click',
+                  });
+                }
+              }).catch(() => {});
+            }
+            speakLine(r?.title ? `Playing ${r.title} on YouTube.` : fast.reply, 'happy');
+            return;
+          } catch {
+            // Fall back to direct YouTube search in Microsoft Edge
+          }
+        }
+        if (process.platform === 'win32') {
+          winOpen(fast.target, 'msedge').catch(() => openUrl(fast.target));
+        } else {
+          openUrl(fast.target);
+        }
+        if (process.platform === 'win32' && config.visibleCursor !== false) {
+          setTimeout(() => {
+            hands('locate', 'app:msedge').catch(() => hands('locate', 'front')).then((loc) => {
+              const b = loc?.window?.boundsPx || loc?.window?.bounds;
+              if (Array.isArray(b) && b.length === 4) {
+                triggerVisibleTarget({
+                  x: Math.round(b[0] + b[2] * 0.5),
+                  y: Math.round(b[1] + Math.min(110, b[3] * 0.2)),
+                  px: !!loc?.window?.boundsPx,
+                  label: `YOUTUBE: ${String(fast.query).slice(0, 20)}`,
+                  action: 'open',
+                });
+              }
+            }).catch(() => {});
+          }, 360);
+        }
+        speakLine(`Opened YouTube search for ${fast.query}.`, 'happy');
+        return;
+      }
       if (fast.kind === 'open') {
         if (isFastpathUrlBlocked(fast.target)) {
           speakLine('Blocked by Sacred Rule 4 — please open banking or password vault pages manually.', 'concerned');
           return;
         }
         if (/^https?:\/\//i.test(fast.target) && edgeBridge.status().connected && !edgeBridge.status().paused) {
-          edgeBridge.call('manage_tabs', { op: 'open', url: fast.target }).catch(() => openUrl(fast.target));
+          edgeBridge.call('manage_tabs', { op: 'open', url: fast.target }).catch(() => (process.platform === 'win32' ? winOpen(fast.target, fast.app || 'msedge') : openUrl(fast.target)));
+        } else if (process.platform === 'win32') {
+          winOpen(fast.target, fast.app || '').catch(() => openUrl(fast.target));
         } else {
           openUrl(fast.target);
+        }
+        if (process.platform === 'win32' && config.visibleCursor !== false) {
+          const hint = fast.app || (/^https?:\/\//i.test(fast.target) ? 'msedge' : fast.target);
+          setTimeout(() => {
+            hands('locate', `app:${hint}`).catch(() => hands('locate', 'front')).then((loc) => {
+              const b = loc?.window?.boundsPx || loc?.window?.bounds;
+              if (Array.isArray(b) && b.length === 4) {
+                triggerVisibleTarget({
+                  x: Math.round(b[0] + b[2] * 0.5),
+                  y: Math.round(b[1] + Math.min(90, b[3] * 0.18)),
+                  px: !!loc?.window?.boundsPx,
+                  label: `OPEN: ${String(fast.label || fast.target).slice(0, 24)}`,
+                  action: 'open',
+                  bounds: [Math.round(b[0] + b[2] * 0.38), Math.round(b[1] + Math.min(40, b[3] * 0.08)), Math.round(Math.min(260, b[2] * 0.24)), 48],
+                });
+              }
+            }).catch(() => {});
+          }, 340);
         }
       }
       else if (fast.kind === 'media') winSapi.sendMediaKey(MEDIA_VK[fast.action], fast.repeat);
@@ -4630,12 +4781,65 @@ async function handlePanelJarvis(m) {
       jarvisTts.resetBreaker();
       panelNote('Edge Neural voice breaker reset.');
       panel();
+    } else if (act === 'hybrid_mode') {
+      const mode = String(m.mode || '').trim();
+      if (HYBRID_MODES.includes(mode)) {
+        config.hybridMode = mode;
+        saveConfig();
+        panelNote(`Hybrid AI policy set to ${mode.replace('_', ' ')}.`);
+        panel();
+      }
+    } else if (act === 'local_probe') {
+      const res = await refreshLocalEngines();
+      const up = (res?.engines || []).filter((e) => e.online).map((e) => `${e.name} (${e.models.length} models)`);
+      panelNote(up.length ? `Local engines detected: ${up.join(', ')}.` : `No local engine running on ports 11434/1234/8080 (free RAM: ${res?.freeRamMb ?? 0} MB).`);
+      panel();
+    } else if (act === 'edge_open_folder') {
+      const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'extensions', 'jarvis-edge');
+      if (existsSync(extDir)) {
+        if (process.platform === 'win32') winOpen(extDir).catch(() => openUrl(extDir));
+        else openUrl(extDir);
+        panelNote(`Opened Edge Extension folder: ${extDir}`);
+      } else {
+        panelNote(`Extension folder not found at ${extDir} — load extensions\\jarvis-edge from your Pradip-JARVIS repo.`, true);
+      }
+    } else if (act === 'edge_copy_token') {
+      const tok = edgeBridge.status().token || '';
+      if (tok) {
+        await copyText(tok).catch(() => {});
+        panelNote('Copied Edge Bridge pairing token to clipboard.');
+      } else {
+        panelNote('Edge Bridge token not ready yet.', true);
+      }
+    } else if (act === 'voice_enroll_start') {
+      voiceProfileState = { ...voiceProfileState, enrolling: true, samples: 0, targetSamples: 3, note: 'Say "Hey JARVIS" 3 times clearly…' };
+      send({ type: 'voice_enroll', action: 'start', samples: 3 });
+      panelNote('Voice Calibration started — say "Hey JARVIS" 3 times clearly into your mic.');
+      panel();
+    } else if (act === 'voice_enroll_clear') {
+      voiceProfileState = { ...voiceProfileState, enrolled: false, enrolling: false, samples: 0, note: 'Voice profile cleared.' };
+      send({ type: 'voice_enroll', action: 'clear' });
+      panelNote('Voice Calibration cleared (any speaker can wake JARVIS).');
+      panel();
+    } else if (act === 'voice_strictness') {
+      const val = Number(m.value);
+      if (Number.isFinite(val)) {
+        config.voiceStrictness = Math.max(0.60, Math.min(0.88, Math.round(val * 100) / 100));
+        voiceProfileState = { ...voiceProfileState, strictness: config.voiceStrictness };
+        saveConfig();
+        voiceConfig();
+        panelNote(`Voice recognition strictness set to ${Math.round(config.voiceStrictness * 100)}%.`);
+        panel();
+      }
     } else if (act === 'self_bench') {
+      await refreshLocalEngines().catch(() => {});
       panelNote('Live system health refreshed.');
       panel();
     } else if (act === 'safe_mode_reset') {
       Object.assign(config, {
         hybridCascade: true,
+        hybridMode: 'auto_hybrid',
+        voiceStrictness: 0.74,
         allowZdrForSensitive: true,
         allowPaidBurst: true,
         lowRamVoice: false,
@@ -4648,6 +4852,8 @@ async function handlePanelJarvis(m) {
         visibleCursor: true,
         lite: false,
       });
+      process.env.ROAMIES_VISIBLE_CLICK = '1';
+      process.env.ROAMIES_BG = '0';
       sessionPrivacyLatch = false;
       agentStale = true;
       saveConfig();
@@ -4699,7 +4905,7 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
       }
     }
   }
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (process.platform === 'win32') send({ type: 'panel_pin', pinned: config.panelPinned !== false }); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), refreshRouterVaultCache(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (process.platform === 'win32') send({ type: 'panel_pin', pinned: config.panelPinned !== false }); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), refreshRouterVaultCache(), refreshLocalEngines(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {

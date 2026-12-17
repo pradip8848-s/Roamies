@@ -43,8 +43,8 @@ function scrubJson(value) {
   return value;
 }
 
-const VISIBLE_ACTIONS = new Set(['click', 'double_click', 'hover', 'type', 'select', 'check', 'highlight']);
-const MUTATING_ACTIONS = new Set(['click', 'double_click', 'type', 'clear', 'select', 'check', 'press_key', 'navigate']);
+const VISIBLE_ACTIONS = new Set(['click', 'double_click', 'hover', 'type', 'select', 'check', 'highlight', 'drag']);
+const MUTATING_ACTIONS = new Set(['click', 'double_click', 'type', 'clear', 'select', 'check', 'press_key', 'navigate', 'drag']);
 
 export function wrapUntrustedText(text) {
   const s = String(text ?? '');
@@ -160,13 +160,18 @@ export function createEdgeBrowserTools({
     },
     {
       name: 'edge_act',
-      description: 'Act on an Edge tab: click, double_click, hover, type, clear, select, check, press_key, scroll, wait_for, navigate, go_back, go_forward, highlight. Use edge_read_page first for [ref]. Password fields are blocked; logins stop cleanly for Pradip.',
+      description: 'Act on an Edge tab: click, double_click, hover, drag, type, clear, select, check, press_key, scroll, wait_for, navigate, go_back, go_forward, highlight. Use edge_read_page first for [ref]. Password fields are blocked; logins stop cleanly for Pradip.',
       parameters: z.object({
-        action: z.enum(['click', 'double_click', 'hover', 'type', 'clear', 'select', 'check', 'press_key', 'scroll', 'wait_for', 'navigate', 'go_back', 'go_forward', 'highlight']),
+        action: z.enum(['click', 'double_click', 'hover', 'drag', 'type', 'clear', 'select', 'check', 'press_key', 'scroll', 'wait_for', 'navigate', 'go_back', 'go_forward', 'highlight']),
         tabId: z.number().int().optional(),
         ref: z.number().int().optional(),
+        toRef: z.number().int().optional(),
         text: z.string().optional(),
+        toText: z.string().optional(),
         selector: z.string().optional(),
+        toSelector: z.string().optional(),
+        dx: z.number().optional(),
+        dy: z.number().optional(),
         value: z.string().optional(),
         url: z.string().optional(),
         key: z.string().optional(),
@@ -203,11 +208,14 @@ export function createEdgeBrowserTools({
         }
 
         if (typeof onVisibleTarget === 'function' && VISIBLE_ACTIONS.has(args.action) && (args.ref != null || args.text || args.selector)) {
+          const targetLabel = `${args.action.toUpperCase()}: ${String(args.text || args.selector || (args.ref != null ? `#${args.ref}` : 'Edge')).slice(0, 24)}`;
           if (cached?.screenCenter) {
             onVisibleTarget({
               x: cached.screenCenter.x,
               y: cached.screenCenter.y,
-              ripple: args.action === 'click' || args.action === 'double_click' || args.action === 'check',
+              ripple: args.action === 'click' || args.action === 'double_click' || args.action === 'check' || args.action === 'drag',
+              label: targetLabel,
+              action: args.action,
             });
           } else {
             try {
@@ -222,7 +230,9 @@ export function createEdgeBrowserTools({
                 onVisibleTarget({
                   x: loc.screenCenter.x,
                   y: loc.screenCenter.y,
-                  ripple: args.action === 'click' || args.action === 'double_click' || args.action === 'check',
+                  ripple: args.action === 'click' || args.action === 'double_click' || args.action === 'check' || args.action === 'drag',
+                  label: targetLabel,
+                  action: args.action,
                 });
                 await new Promise((r) => setTimeout(r, 90));
               }
@@ -292,15 +302,20 @@ export function createEdgeBrowserTools({
     },
     {
       name: 'edge_media',
-      description: 'Control HTML5 video/audio in Edge (YouTube, Moodle lectures, Spotify Web): play, pause, toggle, seek, set_speed, mute, unmute, fullscreen, captions, status.',
+      description: 'Control HTML5 video/audio in Edge (YouTube, Moodle lectures, Spotify Web): play, pause, toggle, seek, set_speed, mute, unmute, fullscreen, captions, status, or youtube_play (with query) to search and play in 1 call.',
       parameters: z.object({
-        command: z.enum(['play', 'pause', 'toggle', 'seek', 'set_speed', 'mute', 'unmute', 'fullscreen', 'captions', 'status']),
+        command: z.enum(['play', 'pause', 'toggle', 'seek', 'set_speed', 'mute', 'unmute', 'fullscreen', 'captions', 'status', 'youtube_play']),
         tabId: z.number().int().optional(),
+        query: z.string().optional(),
         speed: z.number().optional(),
         deltaSeconds: z.number().optional(),
         timeSeconds: z.number().optional(),
       }),
       async execute(args) {
+        if (args.command === 'youtube_play' && args.query) {
+          const res = await edgeBridge.call('youtube_play', { query: args.query }, { timeoutMs: 16_000 });
+          return JSON.stringify(scrubJson(res));
+        }
         const res = await edgeBridge.call('media', args);
         return JSON.stringify(scrubJson(res));
       },

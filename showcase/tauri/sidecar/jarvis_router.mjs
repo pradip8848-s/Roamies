@@ -102,6 +102,44 @@ export function classifyTier({ text = '', hasImage = false } = {}) {
   return 'free-fast';
 }
 
+// Hybrid Local + Cloud execution policies (future-proof for local Ollama / LM Studio / llama.cpp).
+export const HYBRID_MODES = ['auto_hybrid', 'local_first', 'cloud_first', 'local_only'];
+
+export const LOCAL_ENGINE_ENDPOINTS = [
+  { id: 'ollama', name: 'Ollama (Vulkan)', baseUrl: 'http://127.0.0.1:11434', probeUrl: 'http://127.0.0.1:11434/api/tags', apiBase: 'http://127.0.0.1:11434/v1' },
+  { id: 'lmstudio', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234', probeUrl: 'http://127.0.0.1:1234/v1/models', apiBase: 'http://127.0.0.1:1234/v1' },
+  { id: 'llamacpp', name: 'llama.cpp Server', baseUrl: 'http://127.0.0.1:8080', probeUrl: 'http://127.0.0.1:8080/v1/models', apiBase: 'http://127.0.0.1:8080/v1' },
+];
+
+/**
+ * Probe local OpenAI-compatible inference engines (Ollama, LM Studio, llama.cpp) in parallel.
+ * Never throws; returns live availability, installed model IDs, and RAM readiness for this PC.
+ */
+export async function probeLocalServers({ fetchImpl = fetch, timeoutMs = 1200, getFreeRamMb = () => Math.round(os.freemem() / (1024 * 1024)) } = {}) {
+  const freeRamMb = getFreeRamMb();
+  const engines = await Promise.all(LOCAL_ENGINE_ENDPOINTS.map(async (eng) => {
+    const t0 = Date.now();
+    try {
+      const res = await fetchImpl(eng.probeUrl, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) return { ...eng, online: false, models: [], latencyMs: Date.now() - t0 };
+      const json = await res.json().catch(() => ({}));
+      const rawList = Array.isArray(json?.models) ? json.models : Array.isArray(json?.data) ? json.data : [];
+      const models = rawList.map((m) => String(m?.name || m?.id || '')).filter(Boolean).slice(0, 24);
+      return { ...eng, online: true, models, latencyMs: Date.now() - t0 };
+    } catch {
+      return { ...eng, online: false, models: [], latencyMs: Date.now() - t0 };
+    }
+  }));
+  return {
+    checkedAt: Date.now(),
+    freeRamMb,
+    ramReadyText: freeRamMb >= LOCAL_VULKAN_DEFAULTS.fastText.minFreeMb,
+    ramReadyVision: freeRamMb >= LOCAL_VULKAN_DEFAULTS.vision.minFreeMb,
+    anyOnline: engines.some((e) => e.online),
+    engines,
+  };
+}
+
 const BACKOFF_LADDER_MS = [30_000, 60_000, 120_000, 300_000, 900_000, 1_800_000];
 
 /**
@@ -109,6 +147,7 @@ const BACKOFF_LADDER_MS = [30_000, 60_000, 120_000, 300_000, 900_000, 1_800_000]
  * Features:
  * - Scoped exponential 429/5xx circuit breakers (model-scoped for 429/404/503, provider-scoped for 401/402/down)
  * - Half-open recovery probes
+ * - Hybrid routing modes: auto_hybrid | local_first | cloud_first | local_only
  * - Pre-flight os.freemem() RAM guard before invoking local Ollama Vulkan on G:
  * - Strict Sacred Rule 4 Privacy Fail-Closed enforcement (zero silent downgrade to NON_ZDR_FREE)
  */
@@ -116,6 +155,7 @@ export function createJarvisRouter({
   getKey = async () => null,
   getFreeRamMb = () => Math.round(os.freemem() / (1024 * 1024)),
   isOllamaReachable = async () => false,
+  getHybridMode = () => 'auto_hybrid',
   allowZdrCloudForSensitive = () => true,
   allowPaidBurst = () => true,
   zdrProviders = new Set(['anthropic', 'openai', 'muse']),
@@ -168,8 +208,8 @@ export function createJarvisRouter({
   }
 
   /**
-   * Pick the best ordered candidate list for a turn, strictly obeying Sacred Rule 4 fail-closed privacy
-   * and hardware free-RAM thresholds.
+   * Pick the best ordered candidate list for a turn, strictly obeying Sacred Rule 4 fail-closed privacy,
+   * hybrid local/cloud mode, and hardware free-RAM thresholds.
    */
   async function selectCandidates({
     text = '',
@@ -177,13 +217,21 @@ export function createJarvisRouter({
     tier = null,
     sensitive = false,
     sessionLatch = false,
+    hybridMode = null,
     paidBurstHops = [],
   } = {}) {
+    const modeRaw = hybridMode || getHybridMode?.() || 'auto_hybrid';
+    const mode = HYBRID_MODES.includes(modeRaw) ? modeRaw : 'auto_hybrid';
     const sens = sensitive || classifySensitivity({ text, sessionLatch }).sensitive;
     const chosenTier = tier || classifyTier({ text, hasImage });
-    const basePool = [...(CASCADE_TIERS[chosenTier] || CASCADE_TIERS['free-fast'])];
+    let basePool = [...(CASCADE_TIERS[chosenTier] || CASCADE_TIERS['free-fast'])];
     if (allowPaidBurst() && Array.isArray(paidBurstHops) && paidBurstHops.length) {
       for (const h of paidBurstHops) basePool.push(h);
+    }
+    if (mode === 'local_first' || (mode === 'auto_hybrid' && sens)) {
+      const locals = basePool.filter((h) => privacyClassOf(h.provider) === PRIVACY_CLASS.LOCAL_ONLY);
+      const clouds = basePool.filter((h) => privacyClassOf(h.provider) !== PRIVACY_CLASS.LOCAL_ONLY);
+      basePool = [...locals, ...clouds];
     }
 
     const freeMb = getFreeRamMb();
@@ -198,6 +246,10 @@ export function createJarvisRouter({
         continue;
       }
       const pClass = privacyClassOf(hop.provider);
+      if (mode === 'local_only' && pClass !== PRIVACY_CLASS.LOCAL_ONLY) {
+        skipped.push({ ...hop, reason: 'local_only_mode' });
+        continue;
+      }
       if (sens) {
         const allowed = pClass === PRIVACY_CLASS.LOCAL_ONLY || (allowZdrCloudForSensitive() && pClass === PRIVACY_CLASS.ZDR_CLOUD);
         if (!allowed) {
@@ -235,13 +287,25 @@ export function createJarvisRouter({
       return {
         ok: false,
         tier: chosenTier,
+        hybridMode: mode,
         sensitive: true,
         eligible: [],
         skipped,
         error: 'Privacy Guard (Sacred Rule 4): This involves private finance/KOI/cleaning data, so I will not send it to a free cloud tier. Start local Ollama (or enable a Zero-Data-Retention API) and try again.',
       };
     }
-    return { ok: eligible.length > 0, tier: chosenTier, sensitive: sens, eligible, skipped };
+    if (mode === 'local_only' && eligible.length === 0) {
+      return {
+        ok: false,
+        tier: chosenTier,
+        hybridMode: mode,
+        sensitive: sens,
+        eligible: [],
+        skipped,
+        error: 'Local-Only Hybrid Mode is active, but no local model server (Ollama / LM Studio / llama.cpp) is online with enough free RAM.',
+      };
+    }
+    return { ok: eligible.length > 0, tier: chosenTier, hybridMode: mode, sensitive: sens, eligible, skipped };
   }
 
   /**

@@ -107,7 +107,10 @@ pub(crate) fn start_voice(app: &AppHandle) {
         cmd.arg("--model").arg(dir);
     }
     if let Some(wake_dir) = wake_models_dir(app) {
-        cmd.arg("--wake-models").arg(wake_dir);
+        cmd.arg("--wake-models").arg(&wake_dir);
+        if let Some(data_dir) = wake_dir.parent().and_then(|p| p.parent()) {
+            cmd.arg("--voice-profile").arg(data_dir.join("voice-profile.json"));
+        }
     }
     // Microsoft's ONNX Runtime, bundled as a resource (fetch-onnxruntime.sh); the helper loads it at run time.
     #[cfg(any(windows, target_os = "linux"))]
@@ -421,6 +424,11 @@ fn handle_voice(app: &AppHandle, msg: Value) {
                 "silero_vad": msg.get("silero_vad").and_then(Value::as_bool).unwrap_or(false),
                 "open_wake_word": msg.get("open_wake_word").and_then(Value::as_bool).unwrap_or(false),
             }));
+        }
+        Some("voice_profile") => {
+            let mut m = msg.clone();
+            m["type"] = json!("voice_profile");
+            to_sidecar(app, &m);
         }
         _ => {}
     }

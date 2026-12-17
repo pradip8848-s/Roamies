@@ -115,7 +115,7 @@ try {
     assert.ok(st.netGuardHosts >= 10);
 
     const conf = JSON.parse(fs.readFileSync(new URL('../../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
-    assert.equal(conf.version, '3.3.1');
+    assert.equal(conf.version, '3.4.0');
     assert.equal(conf.identifier, 'com.pradip.jarvis');
     assert.equal(conf.productName, 'Pradip JARVIS');
   }
@@ -402,7 +402,76 @@ try {
     assert.ok(mainRs.includes('fn normalize_screens('), 'main.rs screens() must canonically sort monitors so watch_screens never loops');
   }
 
-  console.log('jarvis build 10 suite: ALL PASSED');
+  // ---- 10. Build #11 (v3.4.0) Super Build Regression Gates ----
+  {
+    const { matchFastCommand } = await import('../jarvis_fastpath.mjs');
+    const { createJarvisRouter, HYBRID_MODES, probeLocalServers } = await import('../jarvis_router.mjs');
+
+    // Fast-path: MS Edge, polite suffixes, open-in-Edge, and 1-command YouTube play
+    const fEdge = matchFastCommand('Hey JARVIS open MS Edge for me please');
+    assert.equal(fEdge?.kind, 'open');
+    assert.equal(fEdge?.target, 'msedge');
+    const fYtInEdge = matchFastCommand('open youtube in ms edge');
+    assert.equal(fYtInEdge?.kind, 'open');
+    assert.equal(fYtInEdge?.app, 'msedge');
+    assert.ok(String(fYtInEdge?.target || '').includes('youtube.com'));
+    const fYtPlay = matchFastCommand('play lo-fi study beats on youtube');
+    assert.equal(fYtPlay?.kind, 'youtube_play');
+    assert.equal(fYtPlay?.query, 'lo fi study beats');
+    // Sacred Rule 4: banking domains must remain blocked even on go-to fast-path
+    assert.equal(matchFastCommand('go to commbank.com.au'), null);
+
+    // Hybrid Local + Cloud Router modes & non-throwing local server discovery
+    assert.deepEqual(HYBRID_MODES, ['auto_hybrid', 'local_first', 'cloud_first', 'local_only']);
+    const routerLocal = createJarvisRouter({
+      getKey: async () => 'gsk_test_key',
+      getFreeRamMb: () => 5200,
+      isOllamaReachable: async () => true,
+      getHybridMode: () => 'local_first',
+    });
+    const lf = await routerLocal.selectCandidates({ text: 'hello world' });
+    assert.equal(lf.ok, true);
+    assert.equal(lf.eligible[0].provider, 'local', 'local_first must place local Ollama first when reachable & RAM ready');
+    const lo = await routerLocal.selectCandidates({ text: 'hello world', hybridMode: 'local_only' });
+    assert.equal(lo.ok, true);
+    assert.ok(lo.eligible.every((h) => h.provider === 'local'), 'local_only must strictly exclude cloud hops');
+    const probed = await probeLocalServers({
+      fetchImpl: async (url) => ({
+        ok: url.includes('11434'),
+        json: async () => ({ models: [{ name: 'qwen3:4b' }] }),
+      }),
+      getFreeRamMb: () => 4096,
+    });
+    assert.equal(probed.anyOnline, true);
+    assert.equal(probed.ramReadyText, true);
+    assert.equal(probed.engines.find((e) => e.id === 'ollama')?.models[0], 'qwen3:4b');
+
+    // Mid-sentence Fish/Gemini speech cutoff fix + ROAMIES_BG=0 visible cursor
+    const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+    assert.ok(sidekickSrc.includes("reason: 'paid_tts_playing'"), 'paid TTS must transition THINK -> SPEAK instead of 1.8s COOLDOWN');
+    assert.ok(sidekickSrc.includes("process.env.ROAMIES_BG = config.visibleCursor === false ? '1' : '0'"), 'visibleCursor must set ROAMIES_BG=0 so hands-win glides visibly');
+    assert.ok(sidekickSrc.includes("act === 'voice_enroll_start'"), 'sidekick must handle voice enrollment calibration');
+    assert.ok(sidekickSrc.includes("act === 'hybrid_mode'"), 'sidekick must handle hybrid_mode updates');
+
+    // Iron Man Mark-85 suit head inside big round Stark orb + zero shadowBlur
+    const holoSrc = fs.readFileSync(new URL('../../../roamies/jarvis-holo.js', import.meta.url), 'utf8');
+    assert.ok(holoSrc.includes('drawSuitOuter') && holoSrc.includes('drawFaceplate'), 'big round JARVIS orb must render sculpted Iron Man Mark-85 suit head');
+    assert.ok(!/\bshadowBlur\s*=/.test(holoSrc), 'jarvis-holo.js must never assign shadowBlur');
+
+    // Edge extension youtube_play, drag, and MV3 keepalive
+    const edgeBgSrc = fs.readFileSync(new URL('../../../../extensions/jarvis-edge/background.js', import.meta.url), 'utf8');
+    const edgeCtSrc = fs.readFileSync(new URL('../../../../extensions/jarvis-edge/content.js', import.meta.url), 'utf8');
+    assert.ok(edgeBgSrc.includes("method === 'youtube_play'"), 'Edge background.js must support 1-call youtube_play');
+    assert.ok(edgeCtSrc.includes("action === 'drag'"), 'Edge content.js must support smooth pointer drag');
+
+    // Rust voice-win HighPass85 + VoiceProfile + AUDCLNT fast recovery
+    const nvadSrc = fs.readFileSync(new URL('../../src-tauri/voice-win/src/neural_vad.rs', import.meta.url), 'utf8');
+    const vmainSrc = fs.readFileSync(new URL('../../src-tauri/voice-win/src/main.rs', import.meta.url), 'utf8');
+    assert.ok(nvadSrc.includes('pub struct HighPass85') && nvadSrc.includes('pub struct VoiceProfile'), 'voice-win must include HighPass85 fan filter and VoiceProfile speaker gate');
+    assert.ok(vmainSrc.includes('-2004287484') && vmainSrc.includes('voice_enroll'), 'voice-win must handle AUDCLNT_E_DEVICE_INVALIDATED and voice_enroll');
+  }
+
+  console.log('jarvis build 10 + 11 suite: ALL PASSED');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

@@ -1,6 +1,17 @@
 {
   "updates": [
     {
+      "version": "3.4.0",
+      "date": "2026-12-17",
+      "items": [
+        { "kind": "fixed", "title": "Full spoken replies", "text": "Fixed the 1.8 second watchdog that cut off Fish and Gemini speech mid-sentence." },
+        { "kind": "improved", "title": "Instant Edge and YouTube", "text": "Open MS Edge, play YouTube, and preload tools run in milliseconds with zero retries." },
+        { "kind": "new", "title": "Iron Man orb and cursor", "text": "The big orb now houses a Mark-85 suit head, and actions glide a visible robot cursor." },
+        { "kind": "new", "title": "Personal voice calibration", "text": "Calibrate 3x Hey JARVIS samples plus an 85 Hz fan filter to ignore TV and noise." },
+        { "kind": "new", "title": "Hybrid local AI foundation", "text": "Switch Auto Hybrid, Local First, or Local Only and scan Ollama or LM Studio live." }
+      ]
+    },
+    {
       "version": "3.3.1",
       "date": "2026-12-17",
       "items": [

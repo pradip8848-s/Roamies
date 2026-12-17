@@ -155,32 +155,160 @@
     }
     ctx.restore();
 
-    // 6. Central Arc-Reactor plasma core + iris blink
-    const open = clamp(st.open ?? 1, 0.08, 1);
-    const coreR = r * (sleepy ? 0.14 : 0.24 + v * 0.08);
-    const hx = (st.look?.[0] || 0) * r * 0.14;
-    const hy = (st.look?.[1] || 0) * r * 0.11;
+    // 6. Sculpted Iron Man Mark-85 Suit Head inside the round Stark holographic orb (zero shadowBlur!)
+    const open = clamp(st.open ?? 1, 0.12, 1);
+    const hx = (st.look?.[0] || 0) * r * 0.11;
+    const hy = (st.look?.[1] || 0) * r * 0.08;
+    const headScale = (r / 27) * (sleepy ? 0.88 : 1.0 + v * 0.035);
+    const headTilt = clamp((st.look?.[0] || 0) * 0.16, -0.2, 0.2);
+
     ctx.save();
     ctx.translate(hx, hy);
-    ctx.scale(1, open);
+    ctx.rotate(headTilt);
+    ctx.scale(headScale, headScale);
+
+    // Subtle Arc-Reactor backing halo directly behind helmet
+    ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const core = ctx.createRadialGradient(0, 0, 0, 0, 0, coreR * 1.9);
-    core.addColorStop(0, '#ffffff');
-    core.addColorStop(0.32, pal.bright);
-    core.addColorStop(0.68, pal.main);
-    core.addColorStop(1, 'rgba(0, 229, 255, 0)');
-    ctx.fillStyle = core;
+    const reactor = ctx.createRadialGradient(0, -1, 1, 0, 0, 21);
+    reactor.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+    reactor.addColorStop(0.35, 'rgba(0, 229, 255, 0.28)');
+    reactor.addColorStop(0.75, 'rgba(255, 165, 32, 0.10)');
+    reactor.addColorStop(1, 'rgba(0, 229, 255, 0)');
+    ctx.fillStyle = reactor;
     ctx.beginPath();
-    ctx.arc(0, 0, coreR * 1.9, 0, TAU);
+    ctx.arc(0, 0, 21, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+
+    // Outer Mark-85 Crimson-Alloy Helmet Shell
+    const drawSuitOuter = () => {
+      ctx.beginPath();
+      ctx.moveTo(0, -17.5);      // crown center
+      ctx.lineTo(10.2, -14.2);   // upper right brow bevel
+      ctx.lineTo(14.0, -5.8);    // right temple
+      ctx.lineTo(13.0, 4.6);     // right cheekbone
+      ctx.lineTo(8.0, 13.6);     // right jaw
+      ctx.lineTo(3.5, 16.8);     // right chin corner
+      ctx.lineTo(-3.5, 16.8);    // left chin corner
+      ctx.lineTo(-8.0, 13.6);    // left jaw
+      ctx.lineTo(-13.0, 4.6);    // left cheekbone
+      ctx.lineTo(-14.0, -5.8);   // left temple
+      ctx.lineTo(-10.2, -14.2);  // upper left brow bevel
+      ctx.closePath();
+    };
+    const armorGrad = ctx.createLinearGradient
+      ? ctx.createLinearGradient(-12, -16, 12, 16)
+      : ctx.createRadialGradient(0, -4, 1, 0, 2, 18);
+    armorGrad.addColorStop(0, 'rgba(182, 32, 42, 0.90)');
+    armorGrad.addColorStop(0.45, 'rgba(116, 18, 28, 0.92)');
+    armorGrad.addColorStop(1, 'rgba(54, 12, 22, 0.94)');
+    drawSuitOuter();
+    ctx.fillStyle = armorGrad;
     ctx.fill();
 
-    // Inner precision Stark aperture ring
-    ctx.strokeStyle = '#ffffff';
-    ctx.globalAlpha = 0.85;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.arc(0, 0, coreR * 0.72, 0, TAU);
+    // Gold-Titanium Sculpted Faceplate Mask (iconic Iron Man center plate)
+    const drawFaceplate = () => {
+      ctx.beginPath();
+      ctx.moveTo(-4.8, -14.6);
+      ctx.lineTo(-3.5, -7.8);
+      ctx.lineTo(3.5, -7.8);
+      ctx.lineTo(4.8, -14.6);
+      ctx.lineTo(9.4, -11.4);
+      ctx.lineTo(11.4, -4.4);
+      ctx.lineTo(9.2, 3.6);
+      ctx.lineTo(6.2, 11.4);
+      ctx.lineTo(2.8, 13.6);
+      ctx.lineTo(-2.8, 13.6);
+      ctx.lineTo(-6.2, 11.4);
+      ctx.lineTo(-9.2, 3.6);
+      ctx.lineTo(-11.4, -4.4);
+      ctx.lineTo(-9.4, -11.4);
+      ctx.closePath();
+    };
+    const goldGrad = ctx.createLinearGradient
+      ? ctx.createLinearGradient(0, -14, 0, 14)
+      : ctx.createRadialGradient(0, -4, 1, 0, 2, 15);
+    goldGrad.addColorStop(0, 'rgba(255, 214, 102, 0.92)');
+    goldGrad.addColorStop(0.5, 'rgba(218, 152, 42, 0.90)');
+    goldGrad.addColorStop(1, 'rgba(148, 92, 22, 0.92)');
+    drawFaceplate();
+    ctx.fillStyle = goldGrad;
+    ctx.fill();
+
+    // Crisp holographic cyan rim + faceplate armor seams
+    ctx.strokeStyle = pal.main;
+    ctx.lineWidth = 1.45;
+    ctx.globalAlpha = 0.92;
+    drawSuitOuter();
     ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(24, 14, 12, 0.65)';
+    ctx.lineWidth = 0.85;
+    drawFaceplate();
+    ctx.stroke();
+
+    // Chin mouth-slit & cheek armor contours
+    ctx.strokeStyle = 'rgba(18, 12, 14, 0.72)';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(-5.2, 8.6);
+    ctx.lineTo(-2.8, 10.2);
+    ctx.lineTo(2.8, 10.2);
+    ctx.lineTo(5.2, 8.6);
+    ctx.moveTo(-10.4, 1.2);
+    ctx.lineTo(-6.6, 4.4);
+    ctx.moveTo(10.4, 1.2);
+    ctx.lineTo(6.6, 4.4);
+    ctx.stroke();
+
+    // Dual Glowing Stark Optical Visor Eyes (track cursor, blink, flare when speaking)
+    const eyeSlant = st.mode === 'think' ? 1.5 : st.act === 'upset' ? 2.1 : 0.95;
+    const gazeX = clamp((st.look?.[0] || 0) * 1.1, -1.2, 1.2);
+    const gazeY = clamp((st.look?.[1] || 0) * 0.7, -0.8, 0.8);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const side of [-1, 1]) {
+      const ex = side * 5.2 + gazeX;
+      const ey = -2.0 + gazeY;
+      const eg = ctx.createRadialGradient(ex, ey, 0.4, ex, ey, 6.2);
+      eg.addColorStop(0, '#ffffff');
+      eg.addColorStop(0.42, pal.main);
+      eg.addColorStop(1, 'rgba(0, 229, 255, 0)');
+      ctx.globalAlpha = 0.76 + v * 0.24;
+      ctx.fillStyle = eg;
+      ctx.beginPath();
+      ctx.arc(ex, ey, 6.2, 0, TAU);
+      ctx.fill();
+
+      const eh = 1.95 * open;
+      ctx.fillStyle = '#ffffff';
+      ctx.globalAlpha = 0.98;
+      ctx.beginPath();
+      ctx.moveTo(ex - side * 3.5, ey - eh + eyeSlant * 0.42);
+      ctx.lineTo(ex + side * 3.2, ey - eh - eyeSlant * 0.42);
+      ctx.lineTo(ex + side * 2.5, ey + eh - eyeSlant * 0.25);
+      ctx.lineTo(ex - side * 2.9, ey + eh + eyeSlant * 0.25);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Voice-reactive Arc-Light Chin Acoustic Equalizer (pulses cleanly when JARVIS talks/listens)
+    if (st.mode === 'talk' || st.mode === 'listen' || v > 0.24) {
+      for (let i = 0; i < 5; i++) {
+        const ox = (i - 2) * 1.9;
+        const wave = 0.35 + 0.65 * Math.abs(Math.sin(t * (st.mode === 'talk' ? 16 : 7) + i * 1.1));
+        const bh = 0.8 + v * 2.8 * wave * (1 - Math.abs(i - 2) * 0.16);
+        ctx.strokeStyle = i === 2 ? '#ffffff' : pal.main;
+        ctx.globalAlpha = 0.55 + v * 0.42;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.moveTo(ox, 12.2 - bh * 0.5);
+        ctx.lineTo(ox, 12.2 + bh * 0.5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
     ctx.restore();
 
     // 7. Thinking orbital scanner beam (layered additive glow — zero GPU shadowBlur stall!)

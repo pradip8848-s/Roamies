@@ -642,6 +642,38 @@
       return { ok: true, selected: opt.text.trim() };
     }
 
+    if (action === 'drag') {
+      const x1 = Math.round(rect.left + rect.width / 2);
+      const y1 = Math.round(rect.top + rect.height / 2);
+      let x2 = x1 + (Number(step.dx) || 0);
+      let y2 = y1 + (Number(step.dy) || 0);
+      if (step.toRef != null || step.toSelector || step.toText) {
+        const dest = findElement({ ref: step.toRef, selector: step.toSelector, text: step.toText });
+        if (dest) {
+          const dr = dest.getBoundingClientRect();
+          x2 = Math.round(dr.left + dr.width / 2);
+          y2 = Math.round(dr.top + dr.height / 2);
+        }
+      }
+      showHudPill(`DRAG ${desc.label || desc.tag}`);
+      const stepsN = Math.max(6, Math.min(24, Number(step.steps) || 12));
+      const basePtr = { bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1 };
+      try { el.dispatchEvent(new PointerEvent('pointerdown', { ...basePtr, clientX: x1, clientY: y1 })); } catch {}
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, clientX: x1, clientY: y1, button: 0, buttons: 1 }));
+      for (let i = 1; i <= stepsN; i++) {
+        const u = i / stepsN;
+        const cx = Math.round(x1 + (x2 - x1) * u);
+        const cy = Math.round(y1 + (y2 - y1) * u);
+        try { document.dispatchEvent(new PointerEvent('pointermove', { ...basePtr, clientX: cx, clientY: cy })); } catch {}
+        document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, buttons: 1 }));
+        await new Promise((r) => setTimeout(r, 14));
+      }
+      const dropEl = document.elementFromPoint(x2, y2) || el;
+      try { dropEl.dispatchEvent(new PointerEvent('pointerup', { ...basePtr, buttons: 0, clientX: x2, clientY: y2 })); } catch {}
+      dropEl.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, clientX: x2, clientY: y2, button: 0, buttons: 0 }));
+      return { ok: true, dragged: desc.label || desc.tag, from: [x1, y1], to: [x2, y2] };
+    }
+
     if (action === 'check') {
       const want = step.checked !== false;
       if (!!el.checked !== want) el.click();

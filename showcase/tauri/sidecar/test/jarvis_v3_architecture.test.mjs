@@ -297,7 +297,7 @@ try {
     assert.equal(okRes.ok, true);
     assert.equal(calls.length, 1, 'Cached ref skips redundant locate RPC (single RTT)');
     assert.equal(calls[0].params.domGen, 4, 'Passes cached domGen for stale-ref validation');
-    assert.deepEqual(glides[0], { x: 800, y: 450, ripple: true });
+    assert.deepEqual(glides[0], { x: 800, y: 450, ripple: true, label: 'CLICK: #3', action: 'click' });
   }
 
   // 7. Expanded 35+ fast-path commands + draw protection + v3 Control Center invariants
