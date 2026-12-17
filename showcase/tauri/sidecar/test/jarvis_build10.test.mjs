@@ -385,7 +385,7 @@ try {
 
     const hostSrc = fs.readFileSync(new URL('../../../roamies/host.js', import.meta.url), 'utf8');
     assert.ok(hostSrc.includes("if (m.kind === 'greet') { if (!monActive) return;"), 'dormant monitor overlays must not greet');
-    assert.ok(hostSrc.includes("if (!monActive) {\n        if (a.visible) a.hide({ instant: true });"), 'dormant monitor overlays must never show on summon');
+    assert.match(hostSrc, /if \(!monActive\) \{\s+if \(a\.visible\) a\.hide\(\{ instant: true \}\);/, 'dormant monitor overlays must never show on summon');
     assert.ok(hostSrc.includes("invoke('set_avatar_visible', { on: false })"), 'summon hide must sync SIDEKICK_VISIBLE immediately');
 
     const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
