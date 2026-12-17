@@ -1779,7 +1779,7 @@ impl Voice {
                         self.stop_audio();
                         if self.open_audio().is_ok() {
                             log("audio stream: reopened active take after device invalidation");
-                            return;
+                            return false;
                         }
                     }
                     if !device_invalidated {
