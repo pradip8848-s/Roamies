@@ -143,9 +143,10 @@
     const c = reach.reduce((a, qs) => a.map((v, i) => v + qs.reduce((s2, q) => s2 + q[i], 0) / qs.length / items.length), [0, 0, 0]);
     const rad = Math.max(0.3, ...items.flatMap((it, n) => reach[n].map((q) => Math.hypot(...q.map((v, i) => v - c[i])) + it.r * 0.6)));
     const fit = mul(S(1 / rad, 1 / rad, 1 / rad), T(-c[0], -c[1], -c[2]));
-    const px = classic ? new Uint8Array(gw * SS * gh * SS * 4) : null;
-    const lv = classic ? new Uint8Array(gw * gh) : null;
-    let lastT = -1, disposed = false, out = { canvas: cv, w, h, gw, gh, lv, labels: [], smooth: !classic };
+    let isClassic = classic;
+    let px = isClassic ? new Uint8Array(gw * SS * gh * SS * 4) : null;
+    let lv = isClassic ? new Uint8Array(gw * gh) : null;
+    let lastT = -1, disposed = false, out = { canvas: cv, w, h, gw, gh, lv, labels: [], smooth: !isClassic };
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -153,12 +154,22 @@
     return {
       frame(t) {
         if (disposed) return out;
+        const wantClassic = !!R.classicDither;
+        if (wantClassic !== isClassic) {
+          isClassic = wantClassic;
+          if (isClassic && !px) { px = new Uint8Array(gw * SS * gh * SS * 4); lv = new Uint8Array(gw * gh); }
+          const ncw = isClassic ? gw * SS : Math.round(w * dpr);
+          const nch = isClassic ? gh * SS : Math.round(h * dpr);
+          cv.width = ncw; cv.height = nch;
+          gl.viewport(0, 0, ncw, nch);
+          lastT = -1;
+        }
         if (lastT >= 0 && Math.abs(t - lastT) < 1 / 30) return out;
         lastT = t;
-        const aspect = cw / Math.max(1, ch);
+        const aspect = cv.width / Math.max(1, cv.height);
         const view = mul(T(0, 0, -3.4), mul(RX(0.38), RY(t * 0.45 + 0.6))), proj = persp(0.62, aspect, 0.1, 20), vp = mul(proj, view);
         gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        gl.uniform3fv(loc.eye, [0, 0, 3.4]);
+        gl.uniform3fv(loc.eye, [0, 0, 0]);
         const now = items.map((it) => moved(it, t));
         // Draw opaque parts first, translucent glass casings second for clean alpha blending
         const order = [...items.keys()].sort((a, b) => Number(items[a].glass) - Number(items[b].glass));
@@ -176,12 +187,12 @@
           gl.drawArrays(gl.TRIANGLES, 0, it.g.count);
         }
         gl.depthMask(true);
-        if (classic && px && lv) {
+        if (isClassic && px && lv) {
           gl.readPixels(0, 0, gw * SS, gh * SS, gl.RGBA, gl.UNSIGNED_BYTE, px);
           const W2 = gw * SS;
           for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
             let v = 0, a = 0;
-            for (let j = 0; j < SS; j++) for (let i = 0; i < SS; i++) { const o = (((gh - 1 - gy) * SS + j) * W2 + gx * SS + i) * 4; v += px[o]; a += px[o + 3]; }
+            for (let j = 0; j < SS; j++) for (let i = 0; i < SS; i++) { const o = (((gh - 1 - gy) * SS + j) * W2 + gx * SS + i) * 4; v += 0.2126 * px[o] + 0.7152 * px[o + 1] + 0.0722 * px[o + 2]; a += px[o + 3]; }
             if (a < 255 * SS * SS * 0.4) { lv[gy * gw + gx] = 0; continue; }
             const lum = v / (255 * SS * SS) + (B4[(gy % 4) * 4 + (gx % 4)] / 16 - 0.5) * 0.24;
             lv[gy * gw + gx] = Math.max(1, Math.min(4, Math.floor(lum * 4.999)));
@@ -194,7 +205,7 @@
           if (q[3] <= 0) continue;
           labels.push({ x: ((q[0] / q[3]) * 0.5 + 0.5) * w, y: (1 - ((q[1] / q[3]) * 0.5 + 0.5)) * h, text: it.label });
         }
-        out = { canvas: cv, w, h, gw, gh, lv, labels, smooth: !classic };
+        out = { canvas: cv, w, h, gw, gh, lv: isClassic ? lv : null, labels, smooth: !isClassic };
         return out;
       },
       dispose() {

@@ -868,7 +868,15 @@ extern "system" {
 pub fn shell_launch(target: &str, params: Option<&str>) -> Result<(), String> {
     let op = wide("open");
     let file = wide(target);
-    let parms = params.map(wide);
+    let quoted_params = params.map(|p| {
+        let trimmed = p.trim();
+        if trimmed.contains(' ') && !(trimmed.starts_with('"') && trimmed.ends_with('"')) {
+            format!("\"{}\"", trimmed.replace('"', "\\\""))
+        } else {
+            trimmed.to_string()
+        }
+    });
+    let parms = quoted_params.as_deref().map(wide);
     let p_ptr = parms.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
     let rc = unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), p_ptr, std::ptr::null(), 1) };
     if rc > 32 {

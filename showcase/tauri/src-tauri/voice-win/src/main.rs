@@ -31,7 +31,7 @@ mod wake;
 
 use aec::EchoCanceller;
 use audio::{AudioHealth, MicError, Sink, Source};
-use neural_vad::{HighPass85, OpenWakeWord, SileroVad, VoiceProfile};
+use neural_vad::{OpenWakeWord, SileroVad, VoiceProfile};
 use parakeet_rs::{ExecutionConfig, ParakeetTDT, Transcriber};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -348,8 +348,6 @@ struct Voice {
     aec_active: Arc<AtomicBool>,
     /// Hangover timestamp for the -52 dBFS RMS pre-gate before Silero/OWW ONNX inferences during quiet Wake.
     neural_gate_until: f64,
-    hp: HighPass85,
-    hp_buf: Vec<f32>,
     silero_recent_until: f64,
     voice_profile: VoiceProfile,
     voice_profile_path: Option<PathBuf>,
@@ -434,8 +432,6 @@ impl Voice {
             aec: Arc::new(Mutex::new(EchoCanceller::new())),
             aec_active: Arc::new(AtomicBool::new(false)),
             neural_gate_until: 0.0,
-            hp: HighPass85::new(),
-            hp_buf: Vec::with_capacity(2048),
             silero_recent_until: 0.0,
             voice_profile: VoiceProfile::new(),
             voice_profile_path: None,
@@ -874,9 +870,8 @@ impl Voice {
 
     fn on_audio_chunk(&mut self, v: f64, samples: &[f32]) {
         let now = self.now();
-        // 85 Hz high-pass filter removes laptop fan hum, AC rumble, and desk thuds before neural VAD/wake.
-        self.hp.filter_into(samples, &mut self.hp_buf);
-        let filtered: &[f32] = if self.hp_buf.is_empty() { samples } else { &self.hp_buf };
+        // Sink::feed already applies an 80 Hz HPF on incoming mic frames; avoid cascading a second HPF that attenuates low voice fundamentals.
+        let filtered: &[f32] = samples;
         // -52 dBFS RMS pre-gate with 500 ms hangover: skips ~69 ONNX inferences/sec in dead silence
         // while keeping instant wake/speech onset sensitivity when someone begins speaking.
         let chunk_rms = if filtered.is_empty() {
@@ -956,6 +951,7 @@ impl Voice {
                                 sim.unwrap_or(0.0),
                                 self.voice_profile.strictness()
                             ));
+                            self.level_reading_with_vad(v, now, silero_prob);
                             return;
                         }
                         log(&format!(
@@ -1475,7 +1471,6 @@ impl Voice {
         if self.phase != Phase::Wake {
             return;
         }
-        self.hp.reset();
         self.stop_audio();
         self.buf.lock().unwrap().clear();
         self.phase = Phase::Idle;
@@ -1539,7 +1534,8 @@ impl Voice {
         }
         // Read and not the phrase (or nothing being said): trim old audio without shredding active unprobed speech.
         if self.utter.is_none() || (self.utter_read && !self.wake_reading) {
-            let keep = (WAKE_KEEP * RATE as f64) as usize;
+            let keep_secs = if self.oww.is_some() { WAKE_KEEP.max(1.30) } else { WAKE_KEEP };
+            let keep = (keep_secs * RATE as f64) as usize;
             let mut buf = self.buf.lock().unwrap();
             if buf.len() > keep + RATE as usize / 10 {
                 let cut = buf.len() - keep;
@@ -1723,15 +1719,21 @@ impl Voice {
                             self.emit_voice_profile("Voice calibration cleared.");
                         }
                         _ => {
-                            let target = msg.get("samples").and_then(Value::as_u64).unwrap_or(3).clamp(1, 5) as usize;
-                            self.enroll_target = target;
-                            self.enroll_remaining = target as u8;
-                            self.voice_profile.start_enrollment();
-                            if !self.wake_on {
-                                self.set_wake(true);
+                            if self.oww.is_none() {
+                                self.enroll_remaining = 0;
+                                log("voice profile enrollment skipped: Neural Wake Pack (openWakeWord) not loaded");
+                                self.emit_voice_profile("Install and activate the Neural Wake Pack first to calibrate your voice.");
+                            } else {
+                                let target = msg.get("samples").and_then(Value::as_u64).unwrap_or(3).clamp(1, 5) as usize;
+                                self.enroll_target = target;
+                                self.enroll_remaining = target as u8;
+                                self.voice_profile.start_enrollment();
+                                if !self.wake_on {
+                                    self.set_wake(true);
+                                }
+                                log(&format!("voice profile enrollment started ({target} samples)"));
+                                self.emit_voice_profile(&format!("Say \"Hey JARVIS\" {target} times clearly into your mic…"));
                             }
-                            log(&format!("voice profile enrollment started ({target} samples)"));
-                            self.emit_voice_profile("Say \"Hey JARVIS\" 3 times clearly into your mic…");
                         }
                     }
                 }
@@ -1746,20 +1748,40 @@ impl Voice {
             Ev::Level(v) => self.on_level(v),
             Ev::AudioChunk { level, samples } => self.on_audio_chunk(level, &samples),
             Ev::AudioFailed(e) => {
-                let device_invalidated = e.detail.contains("-2004287484") || e.detail.contains("88890004");
+                let device_invalidated = e.reason == "lost"
+                    || e.detail.contains("-2004287484")
+                    || e.detail.to_ascii_lowercase().contains("88890004");
                 log(&format!("audio stream: {} ({})", e.detail, e.reason));
                 if self.phase == Phase::Wake {
                     self.stop_wake();
                     let now = self.now();
-                    if device_invalidated {
-                        // Windows Intel Smart Sound / Bluetooth headset renegotiation: fast silent 300 ms reopen.
+                    if device_invalidated && self.wake_drops < 3 {
+                        // Windows Intel Smart Sound / Bluetooth headset renegotiation: fast silent 300 ms reopen (capped at 3).
+                        self.wake_drops = self.wake_drops.saturating_add(1);
                         self.wake_retry_at = now + 0.30;
                     } else {
                         self.back_off_wake(now);
                     }
                 } else if self.phase == Phase::Speaking {
-                    self.stop_speaking(false);
+                    let now = self.now();
+                    if device_invalidated {
+                        self.stop_audio();
+                        if self.open_audio().is_err() {
+                            self.stop_speaking(false);
+                            self.wake_cooldown_until = now + 2.0;
+                        }
+                    } else {
+                        self.stop_speaking(false);
+                        self.wake_cooldown_until = now + 2.0;
+                    }
                 } else if matches!(self.phase, Phase::Armed | Phase::Holding | Phase::HandsFree) {
+                    if device_invalidated {
+                        self.stop_audio();
+                        if self.open_audio().is_ok() {
+                            log("audio stream: reopened active take after device invalidation");
+                            return;
+                        }
+                    }
                     if !device_invalidated {
                         emit(mic_error(&e));
                     }
@@ -1847,6 +1869,7 @@ fn main() {
     }
     if let Some(vp_path) = voice_profile {
         voice.load_voice_profile(vp_path);
+        voice.emit_voice_profile("");
     }
     if no_model || args.iter().any(|a| a == "--cloud-stt") {
         voice.cloud_stt = true;

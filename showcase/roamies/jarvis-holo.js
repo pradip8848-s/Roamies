@@ -243,6 +243,8 @@
     drawSuitOuter();
     ctx.stroke();
 
+    ctx.globalAlpha = 1;
+    ctx.lineJoin = 'round';
     ctx.strokeStyle = 'rgba(24, 14, 12, 0.65)';
     ctx.lineWidth = 0.85;
     drawFaceplate();
@@ -678,11 +680,17 @@
   }
 
   R.jarvisHolo = {
-    draw(ctx, opts) {
-      const { bx, by, R: rad, form, hx, hy, st } = opts;
-      const dt = st?.dt || 0.016;
+    drawOverlay(ctx, dt = 0.016) {
       drawRipples(ctx, dt);
       drawReticle(ctx, dt);
+    },
+    draw(ctx, opts) {
+      const { bx, by, R: rad, form, hx, hy, st, skipOverlay } = opts;
+      const dt = st?.dt || 0.016;
+      if (!skipOverlay) {
+        drawRipples(ctx, dt);
+        drawReticle(ctx, dt);
+      }
       if (form === 'cursor') {
         drawCursorHead(ctx, bx, by, hx ?? bx - 16, hy ?? by - 16, st);
       } else {

@@ -655,7 +655,20 @@ function routeForTurn(text) {
     }
   }
   if (want) want.slot = want.slot ?? slotOf(want.spec);
-  const { pick, skipped } = firstFree([want, ...chainOrder()], limits);
+  let pool = [want, ...chainOrder()];
+  const hMode = config.hybridMode || 'auto_hybrid';
+  if (hMode === 'local_only') {
+    pool = pool.filter((p) => p && p.provider === 'local');
+  } else if (hMode === 'local_first') {
+    const locals = pool.filter((p) => p && p.provider === 'local');
+    const others = pool.filter((p) => p && p.provider !== 'local');
+    pool = [...locals, ...others];
+  } else if (hMode === 'cloud_first') {
+    const clouds = pool.filter((p) => p && p.provider !== 'local');
+    const locals = pool.filter((p) => p && p.provider === 'local');
+    pool = [...clouds, ...locals];
+  }
+  const { pick, skipped } = firstFree(pool, limits);
   if (!pick) { routeBack(); return null; } // everything is at its limit: the default will say so when it fails
   const wanted = !!want && pick.spec === want.spec;
   if (wanted && pick.spec !== dflt.spec) { stickyPick = { ...pick, why }; stickyUntil = Date.now() + STICKY_MS; routeTo(pick); armRestore(); }
@@ -768,9 +781,17 @@ async function refreshRouterVaultCache() {
   }
 }
 refreshRouterVaultCache().catch(() => {});
+function getActiveLocalEngine() {
+  if (local.status.get(OLLAMA.id)?.ok) {
+    return { id: 'ollama', online: true, apiBase: 'http://127.0.0.1:11434/v1', models: local.models.get(OLLAMA.id) || [] };
+  }
+  const eng = (localEnginesCache?.engines || []).find((e) => e.online);
+  return eng ? { id: eng.id, online: true, apiBase: eng.apiBase, models: eng.models || [] } : null;
+}
 const jarvisRouter = createJarvisRouter({
   getKey: async (secretName) => (await secrets.get(secretName).catch(() => null)) || jarvisAuthVault.get(secretName) || null,
-  isOllamaReachable: async () => !!local.status.get(OLLAMA.id)?.ok || !!(localEnginesCache?.anyOnline),
+  isOllamaReachable: async () => !!getActiveLocalEngine(),
+  getActiveLocalEngine,
   getHybridMode: () => config.hybridMode || 'auto_hybrid',
   allowZdrCloudForSensitive: () => config.allowZdrForSensitive !== false,
   allowPaidBurst: () => config.allowPaidBurst !== false,
@@ -802,6 +823,16 @@ let voiceProfileState = {
   strictness: typeof config.voiceStrictness === 'number' ? config.voiceStrictness : 0.74,
   note: '',
 };
+function resolveEdgeExtensionDir() {
+  const sidecarDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(sidecarDir, '..', 'extensions', 'jarvis-edge'),
+    path.resolve(sidecarDir, 'extensions', 'jarvis-edge'),
+    path.resolve(sidecarDir, '..', '..', '..', 'extensions', 'jarvis-edge'),
+    path.join(os.homedir(), 'Pradip-JARVIS', 'extensions', 'jarvis-edge'),
+  ];
+  return candidates.find((p) => existsSync(p)) || candidates[0];
+}
 let localEnginesCache = null;
 async function refreshLocalEngines() {
   localEnginesCache = await probeLocalServers().catch(() => localEnginesCache);
@@ -896,8 +927,17 @@ function onSpeechEnded(id, reason = 'ended') {
   jarvisTts.markWebAudioEnded(id);
   const res = voiceFsm.completeSpeech({ rid: id || null, reason });
   if (!res.accepted) return;
-  if (!sapiSpeaking) return;
-  finishSapiSpeech(speechSeq, { reason, drawBeat: res.drawBeat });
+  if (sapiSpeaking) {
+    finishSapiSpeech(speechSeq, { reason, drawBeat: res.drawBeat });
+    return;
+  }
+  holdWake(false);
+  if (!busy && !voiceBusy) sendHud({ kind: 'voice_status', mode: 'standby' });
+  if (!busy && autoTurn != null && !drawInFlight && (autoListenOn() || snoozeListenOn() || live.on)) {
+    voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'paid_tts_ended_cooldown' });
+  } else if (!busy) {
+    voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'paid_tts_ended' });
+  }
 }
 
 function stopSapi({ keepFsm = false } = {}) {
@@ -1196,6 +1236,7 @@ let sessionPrivacyLatch = false;
 // Tier-0 foreground window state pushed in 0 ms by Windows SetWinEventHook (win_foreground.rs).
 let liveFront = null;
 let visibleCursorTimer = null;
+let activeHandsDepth = 0;
 function triggerVisibleTarget({ x, y, ripple = true, px = false, label = '', action = 'click', bounds = null }) {
   if (config.visibleCursor === false) return;
   send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
@@ -1204,7 +1245,9 @@ function triggerVisibleTarget({ x, y, ripple = true, px = false, label = '', act
     ui({ kind: 'hands', on: true });
     ui({ kind: 'hands', step: { ...(px ? { boundsPx: b } : { bounds: b }), label: label || 'JARVIS', do: action || 'click' } });
     clearTimeout(visibleCursorTimer);
-    visibleCursorTimer = setTimeout(() => { ui({ kind: 'hands', on: false }); }, 1450);
+    visibleCursorTimer = setTimeout(() => {
+      if (activeHandsDepth <= 0) ui({ kind: 'hands', on: false });
+    }, 2200);
   }
 }
 const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn, killHandsDaemon } = createTools({
@@ -1221,21 +1264,11 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn,
     },
     edgeBridge,
     getWorkspacePresets: () => config.workspacePresets || {},
-    onVisibleTarget: ({ x, y, ripple = true, px = false, label = '', action = 'click', bounds = null }) => {
-      if (config.visibleCursor === false) return;
-      send({ type: 'jarvis_glide', x, y, ripple, ...(px ? { px: true } : {}) });
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        const b = Array.isArray(bounds) && bounds.length === 4 ? bounds : [Math.round(x - 42), Math.round(y - 18), 84, 36];
-        ui({ kind: 'hands', on: true });
-        ui({ kind: 'hands', step: { ...(px ? { boundsPx: b } : { bounds: b }), label: label || 'JARVIS', do: action || 'click' } });
-        clearTimeout(visibleCursorTimer);
-        visibleCursorTimer = setTimeout(() => { ui({ kind: 'hands', on: false }); }, 1450);
-      }
-    },
+    onVisibleTarget: (opts) => triggerVisibleTarget(opts),
   },
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
-  allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow && !turnTainted, ui, ask, openUrl, userName,
+  allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow && !turnTainted, ui: (m) => { if (m?.kind === 'hands' && typeof m.on === 'boolean') { if (m.on) { activeHandsDepth++; clearTimeout(visibleCursorTimer); } else { activeHandsDepth = Math.max(0, activeHandsDepth - 1); } } ui(m); }, ask, openUrl, userName,
   speak: (line) => { if (!turnVoice) return false; turnVoice.say(line); return true; },
   beatSpeakReady: () => !VOICE_ON() && process.platform === 'win32' && config.freeWindowsVoice !== false,
   preloadSpeech: (line) => jarvisTts.preload(line),
@@ -2537,7 +2570,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     clearDrawHoldTimer();
     watch?.stop();
     busy = false; turnVoice = null; turnImage = null;
-    const paidSpeechPlaying = !!(voice && !controller.signal.aborted && !stalled && !retryNext);
+    const paidSpeechPlaying = !!(voice && !controller.signal.aborted && !stalled && !retryNext && !lastFailed && String(lastReply || '').trim().length > 0);
     if (controller.signal.aborted) {
       holdWake(false); // stopped: let go of the wake hold now, not when the reply would have ended
       if (voiceFsm.state === VOICE_STATES.THINK || voiceFsm.state === VOICE_STATES.SPEAK) {
@@ -2781,7 +2814,7 @@ function speakLine(text, mood = 'happy') {
   sendHud({ kind: 'voice_status', mode: 'speaking', transcript: text });
   const v = config.replies === 'voice' ? speech.start() : null;
   if (v && onboarding) guideVoices.add(v.id); // heard in the setup guide, where it was switched on
-  if (v) { v.say(text); v.end(); }
+  if (v) { holdWake(true); voiceFsm.transition(VOICE_STATES.SPEAK, { reason: 'speak_line_paid', rid: v.id, chars: text.length }); v.say(text); v.end(); }
   else if (process.platform === 'win32' && config.freeWindowsVoice !== false) {
     let seq = null;
     jarvisTts.speak(text, {
@@ -3365,7 +3398,7 @@ function panelState() {
         localEngines: localEnginesCache,
         voiceProfile: voiceProfileState,
         voiceStrictness: typeof config.voiceStrictness === 'number' ? config.voiceStrictness : 0.74,
-        extensionDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'extensions', 'jarvis-edge'),
+        extensionDir: resolveEdgeExtensionDir(),
         allowZdrForSensitive: config.allowZdrForSensitive !== false,
         allowPaidBurst: config.allowPaidBurst !== false,
         sessionPrivacyLatch,
@@ -3971,6 +4004,7 @@ async function onMenu(id, via) {
     config.visibleCursor = config.visibleCursor === false;
     process.env.ROAMIES_VISIBLE_CLICK = config.visibleCursor ? '1' : '0';
     process.env.ROAMIES_BG = config.visibleCursor ? '0' : '1';
+    killHandsDaemon?.();
     saveConfig();
     syncCoreConfig();
     menu();
@@ -4238,7 +4272,7 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
       if (fast.kind === 'youtube_play') {
         if (edgeBridge.status().connected && !edgeBridge.status().paused) {
           try {
-            const r = await edgeBridge.call('youtube_play', { query: fast.query }, { timeoutMs: 14000 });
+            const r = await edgeBridge.call('youtube_play', { query: fast.query }, { timeoutMs: 16000 });
             edgeBridge.notify(`Playing ${r?.title || fast.query}`, 'fast');
             if (process.platform === 'win32' && config.visibleCursor !== false) {
               hands('locate', 'app:msedge').then((loc) => {
@@ -4261,7 +4295,7 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
           }
         }
         if (process.platform === 'win32') {
-          winOpen(fast.target, 'msedge').catch(() => openUrl(fast.target));
+          winOpen(fast.target, 'msedge').then((r) => { if (r?.err) openUrl(fast.target); }).catch(() => openUrl(fast.target));
         } else {
           openUrl(fast.target);
         }
@@ -4290,9 +4324,9 @@ async function onSpoken(text, area, { byVoice = true } = {}) {
           return;
         }
         if (/^https?:\/\//i.test(fast.target) && edgeBridge.status().connected && !edgeBridge.status().paused) {
-          edgeBridge.call('manage_tabs', { op: 'open', url: fast.target }).catch(() => (process.platform === 'win32' ? winOpen(fast.target, fast.app || 'msedge') : openUrl(fast.target)));
+          edgeBridge.call('manage_tabs', { op: 'open', url: fast.target }).catch(() => (process.platform === 'win32' ? winOpen(fast.target, fast.app || 'msedge').then((r) => { if (r?.err) openUrl(fast.target); }) : openUrl(fast.target)));
         } else if (process.platform === 'win32') {
-          winOpen(fast.target, fast.app || '').catch(() => openUrl(fast.target));
+          winOpen(fast.target, fast.app || '').then((r) => { if (r?.err) openUrl(fast.target); }).catch(() => openUrl(fast.target));
         } else {
           openUrl(fast.target);
         }
@@ -4748,7 +4782,7 @@ async function handlePanelJarvis(m) {
     } else if (act === 'clipboard_copy') {
       const item = clipboardRing.find((c) => c.id === m.id);
       if (!item) return;
-      await copyText(item.text);
+      await copyText(item.text, shellCall);
       panelNote('Copied snippet back to clipboard.');
     } else if (act === 'clipboard_clear') {
       clipboardRing.length = 0;
@@ -4756,8 +4790,12 @@ async function handlePanelJarvis(m) {
       panel();
     } else if (act === 'edge_toggle_pause') {
       if (!edgeBridge.status().connected) { panelNote('Microsoft Edge extension is not connected.', true); return; }
-      await edgeBridge.call('toggle_pause', {}, { timeoutMs: 5000 }).catch(() => {});
-      panelNote('Toggled Edge Command Bridge pause state.');
+      try {
+        const res = await edgeBridge.call('toggle_pause', {}, { timeoutMs: 5000 });
+        panelNote(res?.paused ? 'Edge Command Bridge paused.' : 'Edge Command Bridge resumed.');
+      } catch (e) {
+        panelNote(`Could not toggle Edge Bridge: ${String(e?.message || e)}`, true);
+      }
       panel();
     } else if (act === 'classic_dither_toggle') {
       config.classicDither = !config.classicDither;
@@ -4795,18 +4833,18 @@ async function handlePanelJarvis(m) {
       panelNote(up.length ? `Local engines detected: ${up.join(', ')}.` : `No local engine running on ports 11434/1234/8080 (free RAM: ${res?.freeRamMb ?? 0} MB).`);
       panel();
     } else if (act === 'edge_open_folder') {
-      const extDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'extensions', 'jarvis-edge');
-      if (existsSync(extDir)) {
-        if (process.platform === 'win32') winOpen(extDir).catch(() => openUrl(extDir));
+      const extDir = resolveEdgeExtensionDir();
+      if (extDir && existsSync(extDir)) {
+        if (process.platform === 'win32') winOpen(extDir).then((r) => { if (r?.err) openUrl(extDir); }).catch(() => openUrl(extDir));
         else openUrl(extDir);
         panelNote(`Opened Edge Extension folder: ${extDir}`);
       } else {
-        panelNote(`Extension folder not found at ${extDir} — load extensions\\jarvis-edge from your Pradip-JARVIS repo.`, true);
+        panelNote('Extension folder not found — load extensions\\jarvis-edge from your Pradip-JARVIS repo.', true);
       }
     } else if (act === 'edge_copy_token') {
-      const tok = edgeBridge.status().token || '';
+      const tok = edgeBridge.token || '';
       if (tok) {
-        await copyText(tok).catch(() => {});
+        await copyText(tok, shellCall).catch(() => {});
         panelNote('Copied Edge Bridge pairing token to clipboard.');
       } else {
         panelNote('Edge Bridge token not ready yet.', true);
@@ -4854,6 +4892,7 @@ async function handlePanelJarvis(m) {
       });
       process.env.ROAMIES_VISIBLE_CLICK = '1';
       process.env.ROAMIES_BG = '0';
+      killHandsDaemon?.();
       sessionPrivacyLatch = false;
       agentStale = true;
       saveConfig();
@@ -5005,7 +5044,7 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'draw_done') {
     drawInFlight = false;
     if (String(m.id) === showcase?.id) showcaseDrawn();
-    if (!busy && !sapiSpeaking) {
+    if (!busy && !sapiSpeaking && !voiceFsm.speaking) {
       if (autoTurn != null && (autoListenOn() || snoozeListenOn() || live.on)) {
         voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'draw_done_await_auto_listen' });
       } else if (voiceFsm.state === VOICE_STATES.THINK) {

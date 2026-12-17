@@ -1139,22 +1139,28 @@
         }
         // Labels follow their parts as it turns; one that would land on another this frame waits its turn.
         if (u >= 1) {
+          b.save();
           const took = [];
           for (const lab of f.labels) {
-            const lx = x + 12 + lab.x, ly = y + 6 + lab.y, tw = textW(lab.text, `600 10px ${MONO}`);
-            const r = [lx - 2, ly - 15, tw + 14, 17];
+            const lx = clamp(x + 12 + lab.x, x + 10, x + w - 10);
+            const ly = clamp(y + 6 + lab.y, y + 18, y + vh - 6);
+            const tw = textW(lab.text, `600 10px ${MONO}`);
+            const px = clamp(lx + 4, x + 8, x + w - tw - 16);
+            const py = clamp(ly - 14, y + 4, y + vh - 18);
+            const r = [px - 2, py - 1, tw + 12, 17];
             if (took.some((q) => overlap(q, r) > 0)) continue;
             took.push(r);
             if (f.smooth) {
               b.fillStyle = 'rgba(4, 16, 28, 0.82)';
-              b.fillRect(lx + 4, ly - 14, tw + 8, 15);
+              b.fillRect(px, py, tw + 8, 15);
               b.strokeStyle = 'rgba(0, 229, 255, 0.48)';
               b.lineWidth = 0.85;
-              b.strokeRect(lx + 4.5, ly - 13.5, tw + 7, 14);
+              b.strokeRect(px + 0.5, py + 0.5, tw + 7, 14);
             }
             b.fillStyle = ACC; b.beginPath(); b.arc(lx, ly, 2.4, 0, Math.PI * 2); b.fill();
-            typed(b, lab.text, lx + 8, ly - 4, `600 10px ${MONO}`, TEXT, 1, { rim: f.smooth ? 0 : 3 });
+            typed(b, lab.text, px + 4, py + 10, `600 10px ${MONO}`, TEXT, 1, { rim: f.smooth ? 0 : 3 });
           }
+          b.restore();
         }
       }, { title: m.title || m.label || 'model', live: () => !!view3d && !reduced() });
       if (c && view3d?.dispose) {

@@ -295,6 +295,7 @@
         materialize: { in: 0.72, out: 0.8, sIn: 'materialize', sOut: 'dematerialize' },
         crt: { in: 0.56, out: 0.55, sIn: 'crt_on', sOut: 'crt_off' },
         drop: { in: 0.62, out: 0.66, sIn: 'drop', sOut: null },
+        pop: { in: 0.16, out: 0.16, sIn: null, sOut: null },
       };
       const smooth = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
       const teleport = (x, y) => {
@@ -969,7 +970,7 @@
           }
           if (!holoOnly && (!crt || crt.sx > 0.01)) ctx.drawImage(off, sx, sy, sw, sh, X, Y, DW, DH);
           if (holoOnly && (!crt || crt.sx > 0.01)) {
-            window.Roamie.jarvisHolo.draw(ctx, { bx, by, R, form, hx: bx - AX * P, hy: by - AY * P, st: jst });
+            window.Roamie.jarvisHolo.draw(ctx, { bx, by, R, form, hx: bx - AX * P, hy: by - AY * P, st: jst, skipOverlay: true });
           }
           if (!holoOnly && crt && crt.flash > 0.01 && crt.sx > 0.01) {
             // over-exposed tube warming up / cooling down
@@ -1005,6 +1006,7 @@
             }
             ctx.restore();
           }
+          if (holoOnly) window.Roamie.jarvisHolo?.drawOverlay?.(ctx, jst?.dt || 0.016);
           // Text and anything else drawn over the grid sits where the grid had it (snapped), then slides with it.
           const sn = glideSnap();
           if (sn) shiftAll(sn.dx, sn.dy);

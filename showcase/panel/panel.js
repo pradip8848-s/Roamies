@@ -800,7 +800,7 @@
 
     const servers = state.localServers ?? [];
     if (ui.addSent != null && servers.length > ui.addSent) { ui.addSent = null; ui.add = { label: '', url: '', key: '', images: false }; if (ui.key === 'local-add') ui.key = null; }
-    const oc = ui.ollamaForm ?? { ...(j10().ollamaConfig ?? { modelsDir: 'G:\\OllamaModels', keepAlive: '2m', fastModel: 'qwen3:4b', visionModel: 'qwen2.5vl:3b' }) };
+    const oc = ui.ollamaForm ?? { ...(j10().ollamaConfig ?? { modelsDir: 'G:\\OllamaModels', keepAlive: '2m', fastModel: 'qwen3:4b', visionModel: 'gemma4:e2b' }) };
     ui.ollamaForm = oc;
 
     const serverRow = (x) => {
@@ -1215,7 +1215,7 @@
           el('span', { className: 'row-btns' },
             vp.enrolled ? pill('CALIBRATED', 'ok') : null,
             btn(vp.enrolling ? 'Restart' : vp.enrolled ? 'Recalibrate' : 'Calibrate My Voice', () => jact('voice_enroll_start'), { kind: 'primary mini', k: 'voice-enroll' }),
-            vp.enrolled ? btn('Clear', () => jact('voice_enroll_clear'), { kind: 'ghost mini', k: 'voice-enroll-clr' }) : null));
+            (vp.enrolled || vp.enrolling) ? btn(vp.enrolling ? 'Cancel' : 'Clear', () => jact('voice_enroll_clear'), { kind: 'ghost mini', k: 'voice-enroll-clr' }) : null));
       })() : null,
       v.wake && !v.mac ? el('p', { className: 'sub', textContent: 'Owner voice match strictness' }) : null,
       v.wake && !v.mac ? picks('Voice strictness', [['0.68', 'Relaxed (68%)'], ['0.74', 'Balanced (74%)'], ['0.82', 'Strict (82%)']], String(j10().voiceStrictness ?? 0.74), (val) => jact('voice_strictness', { value: Number(val) }), 'voice-strictness') : null,
@@ -1678,7 +1678,7 @@
     document.title = 'Pradip JARVIS v3.3.0 — Control Center (Preview)';
     const at = Date.now();
     const s = {
-      version: '3.3.0', os: 'win', snap: true,
+      version: '3.4.0', os: 'win', snap: true,
       status: { state: 'ready', text: 'Ready' }, busy: false, canNew: true,
       model: { provider: 'anthropic', id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', providerLabel: 'Anthropic' },
       providers: [
@@ -1714,7 +1714,7 @@
       jarvisV3: { edgeNeuralVoice: true, ttsStatus: { circuitOpen: false }, fsmState: 'IDLE', voiceBargeIn: true, sileroVad: true, openWakeWord: true, wakePack: { installed: true, missing: [], corrupt: [] }, panelPinned: true, tainted: false, edgeBridge: { connected: true, paused: false, tabCount: 4, activeTab: { title: 'KOI Moodle', url: 'https://moodle.koi.edu.au' } }, liveFront: { app: 'Code', title: 'Roamies' }, cacheHitPct: 85 },
       jarvis10: {
         hybridCascade: true, allowZdrForSensitive: true, allowPaidBurst: true, sessionPrivacyLatch: false, koiGroundedOnly: false, classicDither: false,
-        ollamaConfig: { modelsDir: 'G:\\OllamaModels', keepAlive: '2m', fastModel: 'qwen3:4b', visionModel: 'qwen2.5vl:3b' },
+        ollamaConfig: { modelsDir: 'G:\\OllamaModels', keepAlive: '2m', fastModel: 'qwen3:4b', visionModel: 'gemma4:e2b' },
         routerKeys: [{ id: 'groq', label: 'Groq (Free Fast LLM + Whisper STT)', hasKey: true }, { id: 'nvidia', label: 'NVIDIA NIM', hasKey: false }],
         vault: { brand: 'Pradip-JARVIS-v3.3', dpapiActive: true, keyCount: 2, netGuardHosts: 14 },
         rag: { docCount: 3, chunkCount: 42, bySubject: [{ subject: 'ICT301', docs: 3 }], docs: [{ id: 'd1', subject: 'ICT301', title: 'Week 6 Cloud Architecture.pdf', chunks: 14, kind: 'lecture' }] },

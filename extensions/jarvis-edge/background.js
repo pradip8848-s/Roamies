@@ -305,7 +305,7 @@ async function sendToTabContent(tab, msg, { write = false } = {}) {
 
 // ---------- RPC Command Handlers ----------
 async function handleRpc(method, params) {
-  if (cfg.paused && method !== 'get_status') {
+  if (cfg.paused && method !== 'get_status' && method !== 'toggle_pause') {
     throw new Error('JARVIS Edge control is paused. Click Resume in the Edge sidebar.');
   }
 
@@ -469,20 +469,30 @@ async function handleRpc(method, params) {
     };
   }
 
+  if (method === 'toggle_pause') {
+    cfg.paused = typeof params.paused === 'boolean' ? params.paused : !cfg.paused;
+    await saveConfig();
+    addLog('toggle_pause', cfg.paused ? 'Paused Edge Command Bridge' : 'Resumed Edge Command Bridge');
+    pushBridgeStatus('status');
+    return { ok: true, paused: cfg.paused };
+  }
+
   if (method === 'youtube_play') {
     const query = String(params.query || '').trim();
     if (!query) throw new Error('Specify a query to play on YouTube.');
     const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+    const check = safety.checkUrlAccess(searchUrl, cfg.siteRules);
+    if (!check.allowed) throw new Error(check.reason);
     const tab = await chrome.tabs.create({ url: searchUrl, active: true });
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    await waitForTabComplete(tab.id, 9000);
-    // Wait up to 4.5s for YouTube SPA search result video title links to render, then click first result.
+    const loadedTab = await waitForTabComplete(tab.id, 8000).catch(() => tab);
+    // Wait up to 4.5s for YouTube SPA search result video title links to render (skip Shorts), then click first watch result.
     let clicked = null;
     const deadline = Date.now() + 4500;
     while (Date.now() < deadline && !clicked) {
-      const res = await sendToTabContent(tab, {
+      const res = await sendToTabContent(loadedTab, {
         type: 'jarvis_act',
-        params: { action: 'click', selector: 'ytd-video-renderer a#video-title' },
+        params: { action: 'click', selector: 'ytd-video-renderer a#video-title[href^="/watch"]' },
       }, { write: true }).catch(() => null);
       if (res?.ok) {
         clicked = res;
@@ -490,7 +500,7 @@ async function handleRpc(method, params) {
       }
       await new Promise((r) => setTimeout(r, 280));
     }
-    const updated = await chrome.tabs.get(tab.id).catch(() => tab);
+    const updated = await chrome.tabs.get(tab.id).catch(() => loadedTab);
     addLog('youtube_play', clicked ? `Playing "${clicked.clicked || query}"` : `Opened YouTube search "${query}"`);
     return {
       ok: true,
@@ -920,7 +930,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ---------- MV3 Lifecycle & Keepalive Hooks ----------
 function ensureKeepaliveAlarm() {
-  chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+  chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -958,7 +968,7 @@ function scheduleTabPush() {
 }
 chrome.tabs.onActivated.addListener(scheduleTabPush);
 chrome.tabs.onCreated.addListener(scheduleTabPush);
-chrome.windows?.onFocusChanged?.addListener(() => scheduleTabPush());
+chrome.windows?.onFocusChanged?.addListener((windowId) => { if (windowId !== chrome.windows?.WINDOW_ID_NONE) scheduleTabPush(); });
 chrome.tabs.onRemoved.addListener((tabId) => {
   injectedTabs.delete(tabId);
   scheduleTabPush();

@@ -998,10 +998,19 @@ impl Ctx {
                     return Err(format!("Step {n}: drag_px needs x1, y1, x2, y2"));
                 };
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
-                let (px1, py1, px2, py2) = if global {
-                    (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                let is_px = s.get("px").and_then(Value::as_bool) == Some(true);
+                let (px1, py1, px2, py2) = if is_px {
+                    if global {
+                        (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                    } else {
+                        (self.w.px[0] + x1.round() as i32, self.w.px[1] + y1.round() as i32, self.w.px[0] + x2.round() as i32, self.w.px[1] + y2.round() as i32)
+                    }
                 } else {
-                    (self.w.px[0] + x1.round() as i32, self.w.px[1] + y1.round() as i32, self.w.px[0] + x2.round() as i32, self.w.px[1] + y2.round() as i32)
+                    let (gx1, gy1) = if global { (x1, y1) } else { (self.w.r.x + x1, self.w.r.y + y1) };
+                    let (gx2, gy2) = if global { (x2, y2) } else { (self.w.r.x + x2, self.w.r.y + y2) };
+                    let (p1x, p1y) = pt_to_px(gx1, gy1);
+                    let (p2x, p2y) = pt_to_px(gx2, gy2);
+                    (p1x, p1y, p2x, p2y)
                 };
                 let scale = scale_at_px(px1, py1);
                 self.emit_step("drag_px", None, Some((px1 as f64 / scale, py1 as f64 / scale)), "", None);
@@ -1238,10 +1247,19 @@ pub fn run_act(arg: &str) -> Value {
                 s.get("y2").and_then(Value::as_f64),
             ) {
                 let global = s.get("global").and_then(Value::as_bool) == Some(true);
-                let (px1, py1, px2, py2) = if global {
-                    (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                let is_px = s.get("px").and_then(Value::as_bool) == Some(true);
+                let (px1, py1, px2, py2) = if is_px {
+                    if global {
+                        (x1.round() as i32, y1.round() as i32, x2.round() as i32, y2.round() as i32)
+                    } else {
+                        (c.w.px[0] + x1.round() as i32, c.w.px[1] + y1.round() as i32, c.w.px[0] + x2.round() as i32, c.w.px[1] + y2.round() as i32)
+                    }
                 } else {
-                    (c.w.px[0] + x1.round() as i32, c.w.px[1] + y1.round() as i32, c.w.px[0] + x2.round() as i32, c.w.px[1] + y2.round() as i32)
+                    let (gx1, gy1) = if global { (x1, y1) } else { (c.w.r.x + x1, c.w.r.y + y1) };
+                    let (gx2, gy2) = if global { (x2, y2) } else { (c.w.r.x + x2, c.w.r.y + y2) };
+                    let (p1x, p1y) = pt_to_px(gx1, gy1);
+                    let (p2x, p2y) = pt_to_px(gx2, gy2);
+                    (p1x, p1y, p2x, p2y)
                 };
                 if let Some(name) = window_at_px(px1, py1).or_else(|| window_at_px(px2, py2)).and_then(|u| hands_off(&u.exe)) {
                     return c.fail_val(format!("Blocked for safety: that spot is on {name}, and I never click in it."));

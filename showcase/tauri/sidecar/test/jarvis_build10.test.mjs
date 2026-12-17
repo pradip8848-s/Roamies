@@ -407,7 +407,7 @@ try {
     const { matchFastCommand } = await import('../jarvis_fastpath.mjs');
     const { createJarvisRouter, HYBRID_MODES, probeLocalServers } = await import('../jarvis_router.mjs');
 
-    // Fast-path: MS Edge, polite suffixes, open-in-Edge, and 1-command YouTube play
+    // Fast-path: MS Edge, polite suffixes, open-in-Edge, typed domains, and 1-command YouTube play
     const fEdge = matchFastCommand('Hey JARVIS open MS Edge for me please');
     assert.equal(fEdge?.kind, 'open');
     assert.equal(fEdge?.target, 'msedge');
@@ -415,10 +415,19 @@ try {
     assert.equal(fYtInEdge?.kind, 'open');
     assert.equal(fYtInEdge?.app, 'msedge');
     assert.ok(String(fYtInEdge?.target || '').includes('youtube.com'));
+    const fDomain = matchFastCommand('open github.com');
+    assert.equal(fDomain?.kind, 'open');
+    assert.equal(fDomain?.target, 'https://github.com');
+    const fKoiEdge = matchFastCommand('go to koi.edu.au in ms edge');
+    assert.equal(fKoiEdge?.kind, 'open');
+    assert.equal(fKoiEdge?.app, 'msedge');
+    assert.equal(fKoiEdge?.target, 'https://koi.edu.au');
     const fYtPlay = matchFastCommand('play lo-fi study beats on youtube');
     assert.equal(fYtPlay?.kind, 'youtube_play');
-    assert.equal(fYtPlay?.query, 'lo fi study beats');
-    // Sacred Rule 4: banking domains must remain blocked even on go-to fast-path
+    assert.equal(fYtPlay?.query, 'lo-fi study beats');
+    assert.equal(matchFastCommand('play the next video on youtube'), null);
+    assert.equal(matchFastCommand('switch to dark mode'), null);
+    // Sacred Rule 4: banking domains must remain blocked even on go-to fast-path (with dots preserved!)
     assert.equal(matchFastCommand('go to commbank.com.au'), null);
 
     // Hybrid Local + Cloud Router modes & non-throwing local server discovery
@@ -458,11 +467,17 @@ try {
     assert.ok(holoSrc.includes('drawSuitOuter') && holoSrc.includes('drawFaceplate'), 'big round JARVIS orb must render sculpted Iron Man Mark-85 suit head');
     assert.ok(!/\bshadowBlur\s*=/.test(holoSrc), 'jarvis-holo.js must never assign shadowBlur');
 
-    // Edge extension youtube_play, drag, and MV3 keepalive
+    // Edge extension youtube_play, toggle_pause, drag (using resolveTarget, never undefined findElement), and MV3 keepalive >= 0.5
     const edgeBgSrc = fs.readFileSync(new URL('../../../../extensions/jarvis-edge/background.js', import.meta.url), 'utf8');
     const edgeCtSrc = fs.readFileSync(new URL('../../../../extensions/jarvis-edge/content.js', import.meta.url), 'utf8');
     assert.ok(edgeBgSrc.includes("method === 'youtube_play'"), 'Edge background.js must support 1-call youtube_play');
+    assert.ok(edgeBgSrc.includes("method === 'toggle_pause'"), 'Edge background.js must support toggle_pause RPC');
+    assert.ok(edgeBgSrc.includes('periodInMinutes: 0.5'), 'MV3 keepalive alarm must obey >= 0.5 min floor');
     assert.ok(edgeCtSrc.includes("action === 'drag'"), 'Edge content.js must support smooth pointer drag');
+    assert.ok(!edgeCtSrc.includes('findElement('), 'content.js drag must use resolveTarget(), never undefined findElement()');
+    // Paid TTS multi-monitor & draw_done regression guards
+    assert.ok(sidekickSrc.includes("reason: 'paid_tts_ended_cooldown'"), 'onSpeechEnded must handle Paid TTS completion across monitors');
+    assert.ok(sidekickSrc.includes('!busy && !sapiSpeaking && !voiceFsm.speaking'), 'draw_done must not cut off active Paid TTS');
 
     // Rust voice-win HighPass85 + VoiceProfile + AUDCLNT fast recovery
     const nvadSrc = fs.readFileSync(new URL('../../src-tauri/voice-win/src/neural_vad.rs', import.meta.url), 'utf8');

@@ -1699,22 +1699,24 @@ fn jarvis_glide_cursor(app: AppHandle, tx_in: f64, ty_in: f64, ripple: bool, is_
             }
         }
 
-        if ripple {
+        {
             let app2 = app.clone();
             let (fx, fy) = (tx as f64, ty as f64);
             let _ = app.run_on_main_thread(move || {
                 follow_sidekick_smooth(&app2, fx, fy);
-                if let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() {
-                    if let Some(w) = app2.get_webview_window(&label) {
-                        if let (Ok(pos), Ok(scale)) = (w.inner_position(), w.scale_factor()) {
-                            #[cfg(target_os = "macos")]
-                            let (lx, ly) = {
-                                let o = pos.to_logical::<f64>(scale);
-                                (fx - o.x, fy - o.y)
-                            };
-                            #[cfg(not(target_os = "macos"))]
-                            let (lx, ly) = ((fx - pos.x as f64) / scale, (fy - pos.y as f64) / scale);
-                            let _ = w.eval(format!("window.__jarvisClickRipple&&__jarvisClickRipple({lx:.1},{ly:.1})"));
+                if ripple {
+                    if let Some(label) = SIDEKICK_OVERLAY.lock().unwrap().clone() {
+                        if let Some(w) = app2.get_webview_window(&label) {
+                            if let (Ok(pos), Ok(scale)) = (w.inner_position(), w.scale_factor()) {
+                                #[cfg(target_os = "macos")]
+                                let (lx, ly) = {
+                                    let o = pos.to_logical::<f64>(scale);
+                                    (fx - o.x, fy - o.y)
+                                };
+                                #[cfg(not(target_os = "macos"))]
+                                let (lx, ly) = ((fx - pos.x as f64) / scale, (fy - pos.y as f64) / scale);
+                                let _ = w.eval(format!("window.__jarvisClickRipple&&__jarvisClickRipple({lx:.1},{ly:.1})"));
+                            }
                         }
                     }
                 }

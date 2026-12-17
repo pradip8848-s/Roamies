@@ -172,6 +172,7 @@ export function createEdgeBrowserTools({
         toSelector: z.string().optional(),
         dx: z.number().optional(),
         dy: z.number().optional(),
+        steps: z.number().int().min(1).max(30).optional(),
         value: z.string().optional(),
         url: z.string().optional(),
         key: z.string().optional(),
@@ -312,8 +313,17 @@ export function createEdgeBrowserTools({
         timeSeconds: z.number().optional(),
       }),
       async execute(args) {
-        if (args.command === 'youtube_play' && args.query) {
-          const res = await edgeBridge.call('youtube_play', { query: args.query }, { timeoutMs: 16_000 });
+        if (args.command === 'youtube_play') {
+          const q = String(args.query || '').trim();
+          if (!q) return JSON.stringify({ ok: false, error: 'youtube_play requires a non-empty query.' });
+          if (typeof requireTaintApproval === 'function' && requireTaintApproval(args)) {
+            const ok = await ask(
+              `Prompt-Injection Shield: Confirm playing "${q.slice(0, 60)}" on YouTube in Edge after reading external webpage text?`,
+              { action: 'edge_media:youtube_play', query: q },
+            );
+            if (!ok) return JSON.stringify({ ok: false, blocked: true, reason: 'Cancelled by Pradip.' });
+          }
+          const res = await edgeBridge.call('youtube_play', { query: q }, { timeoutMs: 16_000 });
           return JSON.stringify(scrubJson(res));
         }
         const res = await edgeBridge.call('media', args);

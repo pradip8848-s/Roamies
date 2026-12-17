@@ -85,12 +85,18 @@ function catalog(all) {
     const want = [];
     if (/\b(?:draw|illustrate|diagram|flowchart|chart|graph|visuali[sz]e|sketch|map|3d|black hole|molecule|timeline|explain visually|highlight|circle)\b/.test(s)) {
       want.push('draw');
+      if (/\b(?:photo|image|picture|label|diagram|screenshot)\b/.test(s)) want.push('see_photo');
     }
-    if (/\b(?:edge|youtube|moodle|browser|tab|tabs|webpage|website|video|bookmark|download|click on|play .* on youtube)\b/.test(s)) {
+    if (/\b(?:edge|youtube|moodle|browser|tab|tabs|webpage|website|video|bookmark|history|download|workflow|click on|play .* on youtube)\b/.test(s)) {
       want.push('edge_list_tabs', 'edge_manage_tabs', 'edge_read_page', 'edge_act', 'edge_media');
+      if (/\b(?:bookmark|bookmarks|history|downloads?)\b/.test(s)) want.push('edge_history_bookmarks');
+      if (/\b(?:moodle|workflow|download|batch|slides|notes|week)\b/.test(s)) want.push('edge_workflow');
     }
     if (/\b(?:snap|tile|monitor|screen|window|workspace|virtual desktop|minimize|maximize)\b/.test(s)) {
       want.push('window_control');
+    }
+    if (/\b(?:cmd|command|terminal|powershell|shell|git|npm|cargo|python|node|script|run\s+command)\b/.test(s)) {
+      want.push('run_command');
     }
     for (const name of want) {
       const tool = extra.get(name);

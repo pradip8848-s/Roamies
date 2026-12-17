@@ -748,8 +748,8 @@
   window.__roamieMonActive = (on, x, y, show) => {
     monActive = !!on;
     Roamie.monActive = monActive;
-    Roamie.jarvisHolo?.clearTrail?.();
     const a = getAgent();
+    if (!handsBusy && !a?.pen?.held) Roamie.jarvisHolo?.clearTrail?.();
     if (!monActive) {
       setHot(false);
       captionBar.hide();
@@ -757,6 +757,10 @@
       return;
     }
     Roamie.wake?.();
+    if (handsBusy || a?.pen?.held) {
+      if (Number.isFinite(x) && Number.isFinite(y)) window.__roamiePtr?.(x, y, performance.now());
+      return;
+    }
     if (pinAsk) {
       pinAt(pinAsk);
       if (show && !a?.visible) a?.show?.();

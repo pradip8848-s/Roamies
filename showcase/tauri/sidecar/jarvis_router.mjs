@@ -155,6 +155,7 @@ export function createJarvisRouter({
   getKey = async () => null,
   getFreeRamMb = () => Math.round(os.freemem() / (1024 * 1024)),
   isOllamaReachable = async () => false,
+  getActiveLocalEngine = null,
   getHybridMode = () => 'auto_hybrid',
   allowZdrCloudForSensitive = () => true,
   allowPaidBurst = () => true,
@@ -235,7 +236,10 @@ export function createJarvisRouter({
     }
 
     const freeMb = getFreeRamMb();
-    const ollamaUp = await isOllamaReachable().catch(() => false);
+    const activeLocal = typeof getActiveLocalEngine === 'function'
+      ? await Promise.resolve(getActiveLocalEngine()).catch(() => null)
+      : null;
+    const ollamaUp = activeLocal ? !!activeLocal.online : await isOllamaReachable().catch(() => false);
     const eligible = [];
     const skipped = [];
 
@@ -260,6 +264,18 @@ export function createJarvisRouter({
       if (hop.provider === 'local') {
         if (!ollamaUp) {
           skipped.push({ ...hop, reason: 'ollama_offline' });
+          continue;
+        }
+        if (activeLocal?.apiBase) {
+          const pickedModel = (Array.isArray(activeLocal.models) && activeLocal.models.length)
+            ? (activeLocal.models.includes(hop.model) ? hop.model : activeLocal.models[0])
+            : hop.model;
+          eligible.push({
+            ...hop,
+            model: pickedModel,
+            endpoint: `${String(activeLocal.apiBase).replace(/\/$/, '')}/chat/completions`,
+            localEngineId: activeLocal.id || 'ollama',
+          });
           continue;
         }
         const need = hop.minFreeMb || 2600;
@@ -332,7 +348,7 @@ export function createJarvisRouter({
         const body = {
           model: hop.model,
           max_tokens: 600,
-          ...(hop.provider === 'local' ? { keep_alive: LOCAL_VULKAN_DEFAULTS.keepAlive } : {}),
+          ...(hop.provider === 'local' && (!hop.localEngineId || hop.localEngineId === 'ollama') ? { keep_alive: LOCAL_VULKAN_DEFAULTS.keepAlive } : {}),
           messages: [{
             role: 'user',
             content: [

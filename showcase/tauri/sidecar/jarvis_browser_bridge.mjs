@@ -401,7 +401,7 @@ export function createEdgeBrowserBridge({
     if (!state.connected || !clientSocket || clientSocket.destroyed) {
       return Promise.reject(new Error('Microsoft Edge extension is not connected. Open Edge and ensure the Pradip JARVIS extension is paired and enabled.'));
     }
-    if (state.paused && method !== 'get_status') {
+    if (state.paused && method !== 'get_status' && method !== 'toggle_pause') {
       return Promise.reject(new Error('JARVIS Edge control is currently paused in the Edge sidebar. Resume it to continue.'));
     }
     const id = reqSeq++;

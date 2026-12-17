@@ -112,8 +112,10 @@ export function normalizeWinApp(name) {
   return WIN_APP_ALIASES[s.toLowerCase()] || s;
 }
 export async function winOpen(target, app = '') {
+  const expandWinEnv = (s) => String(s || '').replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => process.env[k] || m);
   const normApp = normalizeWinApp(app);
-  const normTarget = !normApp && !/[/\\:]/.test(String(target || '')) ? normalizeWinApp(target) : String(target || '');
+  const rawTarget = expandWinEnv(target);
+  const normTarget = !normApp && !/[/\\:]/.test(rawTarget) ? normalizeWinApp(rawTarget) : rawTarget;
   if (process.platform === 'win32' && CAN_RUN) {
     const args = normApp ? ['launch', normApp, normTarget] : ['launch', normTarget];
     const r = await callHandsDaemon(args, 4000).catch(() => null);
@@ -124,7 +126,7 @@ export async function winOpen(target, app = '') {
 // run_command's shell. Windows: cmd /d /s /c "…" passed as is (what Node's shell: true does); handed over as a plain
 // argument, Node escaped its quotes as \" which cmd doesn't read, so any command with quotes in it broke.
 export const shellFor = (command, platform = process.platform, env = process.env) => (platform === 'win32'
-  ? ['cmd.exe', ['/d', '/s', '/c', `"${command}"`], { windowsVerbatimArguments: true }]
+  ? ['cmd.exe', ['/d', '/s', '/c', `"${String(command ?? '').replace(/\r\n|\r|\n/g, ' && ').trim()}"`], { windowsVerbatimArguments: true }]
   : [env.SHELL || (platform === 'linux' ? '/bin/bash' : '/bin/zsh'), ['-lc', command], {}]);
 const THIS_COMPUTER = process.platform === 'darwin' ? 'this Mac' : 'this computer';
 const LINUX = process.platform === 'linux';
@@ -1439,7 +1441,7 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         if (!allowActions()) throw new Error(actionsOff);
         const cmdTrim = String(command || '').trim();
         // Prevent weird terminal attempts to open websites or log in via cmd/PowerShell/curl!
-        if (/^(?:start|cmd\s+\/c\s+start|explorer|msedge|chrome|Start-Process)\s+["']?https?:\/\//i.test(cmdTrim)
+        if (/(?:^|[;&|]\s*)(?:start(?:\s+""\s*|\s+)|cmd\s+\/c\s+(?:start|msedge|chrome|explorer)\s+|explorer\s+|msedge\s+|chrome\s+|start-process\s+|powershell\b[^\n]*start-process\s+)["']?https?:\/\//i.test(cmdTrim)
           || /\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b[\s\S]*\b(?:login|signin|sign-in|auth|password|oauth)\b/i.test(cmdTrim)) {
           throw new Error('Do not use terminal/cmd for websites or logins. Use edge_manage_tabs / open to open the page in Microsoft Edge, then let the user sign in directly.');
         }
@@ -1453,7 +1455,10 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         const [sh, shArgs, shOpts] = shellFor(command);
         const r = await run(sh, shArgs, { ...shOpts, cwd: workdir, env: { ...process.env, ...GIT_SAFE } });
         const out = clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : '')).trim() || '(no output)', 12_000);
-        if (r.err && r.err.code !== 0) throw new Error(`Exit ${r.err.code ?? r.err.signal}\n${out}`);
+        if (r.err && r.err.code !== 0) {
+          const why = r.err.killed ? 'Command timed out (60s)' : `Exit ${r.err.code ?? r.err.signal ?? 'error'}`;
+          throw new Error(`${why}\n${out}`);
+        }
         return out;
       },
     },

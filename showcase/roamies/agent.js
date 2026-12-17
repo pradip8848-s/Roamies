@@ -812,7 +812,8 @@
         } else if (hand.want && hand.next && handHolds()) {
           const [x, y, tap] = hand.next;
           hand.next = null;
-          await api.pen.jump(x, y);
+          if (k.look === 'jarvis') await api.pen.move(x, y, 220);
+          else await api.pen.jump(x, y);
           if (tap && handHolds()) await api.pen.tap(x, y);
         } else if (!hand.want && handHolds()) {
           const [hx, hy] = penHome(), [ox, oy] = tipOff();

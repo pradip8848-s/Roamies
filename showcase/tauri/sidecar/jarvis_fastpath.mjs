@@ -119,8 +119,9 @@ export const MEDIA_VK = {
 const clean = (t) => String(t ?? '')
   .toLowerCase()
   .replace(/[’']/g, "'")
-  .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
+  .replace(/[^\p{L}\p{N}'.\- ]+/gu, ' ')
   .replace(/\s+/g, ' ')
+  .replace(/[.!?]+$/g, '')
   .trim();
 
 export function formatSydneyTime(now = new Date()) {
@@ -252,7 +253,7 @@ export function matchFastCommand(rawText, now = new Date()) {
     return { kind: 'wm', params: { action: 'close', window: 'front' }, reply: 'Closed window.' };
   }
   const focusAppMatch = /^(?:focus|switch\s+to|bring\s+up)\s+([a-z0-9 .+-]{2,32})$/.exec(t);
-  if (focusAppMatch && !/\btab\b/.test(focusAppMatch[1]) && !/\bdesktop\b/.test(focusAppMatch[1])) {
+  if (focusAppMatch && !/\b(?:tab|desktop|mode|model|voice|claude|gemini|gpt|ollama|local|cloud|notes|settings|hybrid)\b/.test(focusAppMatch[1])) {
     const app = focusAppMatch[1].trim();
     return { kind: 'wm', params: { action: 'focus', window: app }, reply: `Focusing ${app}.` };
   }
@@ -302,7 +303,7 @@ export function matchFastCommand(rawText, now = new Date()) {
 
   // Instant "play <query> on youtube" (Edge extension 1-click play or instant YouTube search in MS Edge)
   const ytPlay = /^(?:play|put on|watch)\s+(.+?)\s+(?:on|in)\s+(?:youtube|yt)$/.exec(t);
-  if (ytPlay && ytPlay[1]?.trim() && !/^(?:the\s+)?video$/.test(ytPlay[1].trim())) {
+  if (ytPlay && ytPlay[1]?.trim() && !/^(?:the\s+)?(?:next|previous|last|this|that)?\s*video$/.test(ytPlay[1].trim())) {
     const q = ytPlay[1].trim();
     return {
       kind: 'youtube_play',
@@ -322,7 +323,7 @@ export function matchFastCommand(rawText, now = new Date()) {
       return { kind: 'open', target: item.target, app: 'msedge', label: `${item.label} in Microsoft Edge`, reply: `Opening ${item.label} in Microsoft Edge.` };
     }
     const domain = key.replace(/\s+dot\s+/g, '.').replace(/\s+/g, '');
-    if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(domain)) {
+    if (/^(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|ai|dev|app|co|au|uk|gg|tv|me)(?:\.[a-z]{2})?$/i.test(domain)) {
       const url = `https://${domain}`;
       if (!isFastpathUrlBlocked(url)) {
         return { kind: 'open', target: url, app: 'msedge', label: domain, reply: `Opening ${domain} in Microsoft Edge.` };
@@ -446,7 +447,7 @@ export function matchFastCommand(rawText, now = new Date()) {
   if (/^(?:normal|regular)\s+(?:video\s+)?speed$/.test(t)) {
     return { kind: 'edge', method: 'media', params: { command: 'set_speed', speed: 1 }, reply: 'Video speed set to 1x.' };
   }
-  const speedMatch = /^(?:set\s+)?(?:video\s+|playback\s+)?speed(?:\s+to)?\s+(\d)(?:\s+(\d{1,2}))?\s*x?$/.exec(t);
+  const speedMatch = /^(?:set\s+)?(?:video\s+|playback\s+)?speed(?:\s+to)?\s+(\d)(?:(?:\.|\s+|\s+point\s+)(\d{1,2}))?\s*x?$/.exec(t);
   if (speedMatch) {
     const speed = speedMatch[2] ? Number(`${speedMatch[1]}.${speedMatch[2]}`) : Number(speedMatch[1]);
     if (speed >= 0.25 && speed <= 4) {

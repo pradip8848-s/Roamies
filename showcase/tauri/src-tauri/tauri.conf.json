@@ -25,7 +25,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../sidecar/dist/": "sidecar/"
+      "../sidecar/dist/": "sidecar/",
+      "../../../extensions/jarvis-edge/": "extensions/jarvis-edge/"
     },
     "macOS": {
       "minimumSystemVersion": "13.5"
