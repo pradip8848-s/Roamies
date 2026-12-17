@@ -1,6 +1,16 @@
 {
   "updates": [
     {
+      "version": "3.3.1",
+      "date": "2026-12-17",
+      "items": [
+        { "kind": "fixed", "title": "3-monitor overlay loop", "text": "Fixed a 3-second overlay rebuild loop that caused lag, beeps, and cut off drawings." },
+        { "kind": "fixed", "title": "Neural Wake Pack loading", "text": "Silero VAD and Hey JARVIS now load from ~/Roamies/Data using one shared ONNX engine." },
+        { "kind": "fixed", "title": "Instant Groq voice lookup", "text": "Saved Groq keys now load from cache and the encrypted vault with zero delay." },
+        { "kind": "fixed", "title": "Ctrl+Shift+S hide and FSM", "text": "Ctrl+Shift+S hides cleanly on all monitors, and voice state resets after drawings." }
+      ]
+    },
+    {
       "version": "3.3.0",
       "date": "2026-12-16",
       "items": [

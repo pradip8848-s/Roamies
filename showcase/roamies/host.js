@@ -753,10 +753,16 @@
     if (!monActive) {
       setHot(false);
       captionBar.hide();
-      if (a?.visible && !a.pinned) a.hide({ instant: true });
+      if (a?.visible) a.hide({ instant: true });
       return;
     }
     Roamie.wake?.();
+    if (pinAsk) {
+      pinAt(pinAsk);
+      if (show && !a?.visible) a?.show?.();
+      if (Number.isFinite(x) && Number.isFinite(y)) window.__roamiePtr?.(x, y, performance.now());
+      return;
+    }
     if (Number.isFinite(x) && Number.isFinite(y)) {
       a?.teleport?.(x, y, !!show);
       window.__roamiePtr?.(x, y, performance.now());
@@ -878,13 +884,14 @@
       return;
     }
     // Launch (and the relaunch after an update): the capsule says hi when it's on, else the Roamie waves by the cursor.
-    if (m.kind === 'greet') { if (notchOn()) N().hello(); else getAgent().act('wave'); return; }
-    if (m.kind === 'intro') { if (capR()) N().say(m.text); else getAgent().intro(m.x, m.text); return; }
+    if (m.kind === 'greet') { if (!monActive) return; if (notchOn()) N().hello(); else getAgent().act('wave'); return; }
+    if (m.kind === 'intro') { if (!monActive) return; if (capR()) N().say(m.text); else getAgent().intro(m.x, m.text); return; }
     if (m.kind === 'esc') { onEsc(); return; }
     if (m.kind === 'summon') {
-      // ⌃⌥S toggles; the menu's Show Sidekick only ever shows. With the capsule on, it's the capsule that comes out.
+      // ⌃⌥S / Ctrl+Shift+S toggles; the menu's Show Sidekick only ever shows. With the capsule on, it's the capsule that comes out.
       if (notchOn()) {
         sendRoamieAway();
+        if (!monActive) { N().close(); return; }
         if (!N().active) N().hello();
         else if (!m.show) {
           if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { if (responding) cancelled = true; send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
@@ -893,18 +900,30 @@
         return;
       }
       const a = getAgent();
-      if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); Roamie.agentHome?.show?.(); }
-      else {
+      if (!monActive) {
+        if (a.visible) a.hide({ instant: true });
+        Roamie.agentHome?.hide?.();
+        return;
+      }
+      if (m.show || !a.visible) {
+        if (a.show({ summoned: true })) a.act('wave');
+        Roamie.agentHome?.show?.();
+        visUp = true;
+        invoke('set_avatar_visible', { on: true }).catch(() => {});
+      } else {
         // Sent away mid-answer: it stops talking too, like Esc (#108).
         if (responding || externalSpeaking || Roamie.voiceOut?.playing()) { if (responding) cancelled = true; send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
         a.hide();
         // The agents' corner is part of the same summon: it leaves too, and comes back with the next one.
         Roamie.agentHome?.hide?.();
+        visUp = false;
+        invoke('set_avatar_visible', { on: false }).catch(() => {});
       }
       return;
     }
     if (m.kind === 'say') {
-      if (monActive && m.text) captionBar.setBot(m.text);
+      if (!monActive) return;
+      if (m.text) captionBar.setBot(m.text);
       if (!ask || ask.bar) { if (capR()) N().say(m.text); else getAgent().say(m.text, { mood: m.mood ?? null }); }
     } // the field leaves the bubble free
     else if (m.kind === 'ask') openAsk(m);

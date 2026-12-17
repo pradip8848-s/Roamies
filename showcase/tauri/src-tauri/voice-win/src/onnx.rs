@@ -4,7 +4,7 @@
 use parakeet_rs::ort::{self, environment::Environment, session::Session, value::Tensor};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[cfg(windows)]
@@ -15,6 +15,7 @@ const LIB: &str = "libonnxruntime.dylib";
 const LIB: &str = "libonnxruntime.so";
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
+static ENV: Mutex<Option<Environment>> = Mutex::new(None);
 
 /// The library to load: --ort, else ORT_DYLIB_PATH (dev and tests), else the one beside this helper.
 pub fn set_path(path: Option<PathBuf>) {
@@ -22,12 +23,20 @@ pub fn set_path(path: Option<PathBuf>) {
     let _ = PATH.set(path);
 }
 
-/// Loads ONNX Runtime (once) and makes an environment; an error, not a crash, when the library is missing or wrong.
+/// Loads ONNX Runtime (once) and returns a shared handle to the single process-wide environment.
+/// Safe to call from Parakeet, Silero VAD, openWakeWord, and runtime `load_wake_models` reloads
+/// without hitting ONNX Runtime's "only one environment is allowed per process" error.
 pub fn environment() -> Result<Environment, String> {
+    let mut slot = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = slot.as_ref() {
+        return Ok(env.clone());
+    }
     let path = PATH.get().cloned().unwrap_or_else(|| PathBuf::from(LIB));
     // A relative path is looked for beside this helper first (ort's own rule).
     let builder = ort::init_from(&path).map_err(|e| format!("ONNX Runtime didn't load: {e}"))?;
-    builder.with_name("roamies-voice").build().map_err(|e| e.to_string())
+    let env = builder.with_name("roamies-voice").build().map_err(|e| e.to_string())?;
+    *slot = Some(env.clone());
+    Ok(env)
 }
 
 /// --test-ort: load ONNX Runtime and multiply two matrices with it, without the speech model. CI runs it on CPUs

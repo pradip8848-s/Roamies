@@ -31,6 +31,7 @@ export function buildSapiEncodedCommand(text, { rate = 1 } = {}) {
   const b64Text = Buffer.from(clean, 'utf8').toString('base64');
   const clampedRate = Math.max(-5, Math.min(5, Math.round(Number(rate) || 0)));
   const ps = [
+    "$ProgressPreference = 'SilentlyContinue'",
     'Add-Type -AssemblyName System.Speech',
     '$s = New-Object System.Speech.Synthesis.SpeechSynthesizer',
     `$s.Rate = ${clampedRate}`,
@@ -153,6 +154,7 @@ public static class JarvisSapiWorker {
 `.trim();
 
   const ps = [
+    "$ProgressPreference = 'SilentlyContinue'",
     'Add-Type -AssemblyName System.Speech',
     `$code = @'\n${cs}\n'@`,
     'Add-Type -TypeDefinition $code -ReferencedAssemblies System.Speech',
@@ -295,7 +297,10 @@ export function createWindowsSapiSpeaker({
       });
       child.stderr?.on('data', (chunk) => {
         const msg = chunk.toString('utf8').trim();
-        if (msg) log(`worker stderr: ${msg.slice(0, 240)}`);
+        if (!msg) return;
+        // PowerShell emits benign #< CLIXML progress records ("Preparing modules for first use.") on stderr.
+        if (/^#<\s*CLIXML\b/i.test(msg) || (/<Objs\b/i.test(msg) && /S="progress"/i.test(msg) && !/S="Error"/i.test(msg))) return;
+        log(`worker stderr: ${msg.slice(0, 240)}`);
       });
       const onExit = (code) => {
         if (worker === child) {

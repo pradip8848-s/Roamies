@@ -34,6 +34,61 @@ pub(crate) fn voice_binary() -> Option<PathBuf> {
     helper_binary("roamies-voice")
 }
 
+/// Resolve the Neural Wake Pack directory matching sidecar `datadir.mjs` (`~/Roamies/Data/models/vad-wake`)
+/// first, falling back to Tauri `app_data_dir()/models/vad-wake`. Migrates any files from app_data_dir or
+/// legacy `com.kenkai.roamies` if the primary folder doesn't have `silero_vad.onnx` yet.
+pub(crate) fn resolve_wake_models_dir(
+    env_data_dir: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let primary = if let Some(d) = env_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+        d.join("models").join("vad-wake")
+    } else if let Some(h) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+        h.join("Roamies").join("Data").join("models").join("vad-wake")
+    } else if let Some(ad) = app_data_dir.clone() {
+        ad.join("models").join("vad-wake")
+    } else {
+        return None;
+    };
+    if !primary.join("silero_vad.onnx").is_file() {
+        let mut fallbacks: Vec<PathBuf> = Vec::new();
+        if let Some(ad) = app_data_dir {
+            fallbacks.push(ad.join("models").join("vad-wake"));
+            if let Some(parent) = ad.parent() {
+                fallbacks.push(parent.join("com.kenkai.roamies").join("models").join("vad-wake"));
+            }
+        }
+        for src_dir in fallbacks {
+            if src_dir == primary || !src_dir.is_dir() {
+                continue;
+            }
+            if src_dir.join("silero_vad.onnx").is_file() || src_dir.join("hey_jarvis_v0.1.onnx").is_file() {
+                if std::fs::create_dir_all(&primary).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&src_dir) {
+                        for ent in entries.flatten() {
+                            let src = ent.path();
+                            let dst = primary.join(ent.file_name());
+                            if src.is_file() && !dst.exists() {
+                                let _ = std::fs::copy(&src, dst);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Some(primary)
+}
+
+pub(crate) fn wake_models_dir(app: &AppHandle) -> Option<PathBuf> {
+    let env_data = std::env::var_os("ROAMIES_DATA_DIR").map(PathBuf::from);
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    let app_data = app.path().app_data_dir().ok();
+    resolve_wake_models_dir(env_data, home, app_data)
+}
+
 pub(crate) fn start_voice(app: &AppHandle) {
     let state = app.state::<Voice>();
     if state.0.lock().unwrap().is_some() {
@@ -51,23 +106,7 @@ pub(crate) fn start_voice(app: &AppHandle) {
     } else if let Some(dir) = app.state::<VoiceModel>().0.lock().unwrap().clone() {
         cmd.arg("--model").arg(dir);
     }
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        let wake_dir = data_dir.join("models").join("vad-wake");
-        if !wake_dir.exists() {
-            if let Some(parent) = data_dir.parent() {
-                let legacy = parent.join("com.kenkai.roamies").join("models").join("vad-wake");
-                if legacy.is_dir() && std::fs::create_dir_all(&wake_dir).is_ok() {
-                    if let Ok(entries) = std::fs::read_dir(&legacy) {
-                        for ent in entries.flatten() {
-                            let src = ent.path();
-                            if src.is_file() {
-                                let _ = std::fs::copy(&src, wake_dir.join(ent.file_name()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(wake_dir) = wake_models_dir(app) {
         cmd.arg("--wake-models").arg(wake_dir);
     }
     // Microsoft's ONNX Runtime, bundled as a resource (fetch-onnxruntime.sh); the helper loads it at run time.

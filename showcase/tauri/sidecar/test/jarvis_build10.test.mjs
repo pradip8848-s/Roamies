@@ -115,7 +115,7 @@ try {
     assert.ok(st.netGuardHosts >= 10);
 
     const conf = JSON.parse(fs.readFileSync(new URL('../../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
-    assert.equal(conf.version, '3.3.0');
+    assert.equal(conf.version, '3.3.1');
     assert.equal(conf.identifier, 'com.pradip.jarvis');
     assert.equal(conf.productName, 'Pradip JARVIS');
   }
@@ -373,6 +373,33 @@ try {
     assert.ok(edgeContentSrc.includes('isVisible') && edgeContentSrc.includes('lastSnapshot'), 'Edge content.js must support visible-only matching and revision diffing');
     const edgeBgSrc = fs.readFileSync(new URL('../../../../extensions/jarvis-edge/background.js', import.meta.url), 'utf8');
     assert.ok(edgeBgSrc.includes('E_TAB_CLOSED') && edgeBgSrc.includes('background === true'), 'Edge background.js must support non-focusing background workflows and lost-tab safety');
+  }
+
+  // ---- 9. Build #10.1 (v3.3.1) Hotfix Regression Gates ----
+  {
+    const { buildPersistentSapiWorkerCommand, buildSapiEncodedCommand } = await import('../jarvis_sapi.mjs');
+    const workerPs = Buffer.from(buildPersistentSapiWorkerCommand(), 'base64').toString('utf16le');
+    const oneShotPs = Buffer.from(buildSapiEncodedCommand('Systems ready'), 'base64').toString('utf16le');
+    assert.ok(workerPs.includes("$ProgressPreference = 'SilentlyContinue'"), 'persistent SAPI worker must silence CLIXML progress');
+    assert.ok(oneShotPs.includes("$ProgressPreference = 'SilentlyContinue'"), 'one-shot SAPI command must silence CLIXML progress');
+
+    const hostSrc = fs.readFileSync(new URL('../../../roamies/host.js', import.meta.url), 'utf8');
+    assert.ok(hostSrc.includes("if (m.kind === 'greet') { if (!monActive) return;"), 'dormant monitor overlays must not greet');
+    assert.ok(hostSrc.includes("if (!monActive) {\n        if (a.visible) a.hide({ instant: true });"), 'dormant monitor overlays must never show on summon');
+    assert.ok(hostSrc.includes("invoke('set_avatar_visible', { on: false })"), 'summon hide must sync SIDEKICK_VISIBLE immediately');
+
+    const sidekickSrc = fs.readFileSync(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+    assert.ok(sidekickSrc.includes('const sttKeyCache = new Map()'), 'sidekick must cache decrypted STT keys in RAM');
+    assert.ok(sidekickSrc.includes('jarvisAuthVault.get(spec.secret)'), 'readSttKey must check jarvisAuthVault');
+    assert.ok(sidekickSrc.includes('if (shuttingDown || process.stdout.destroyed'), 'send() must guard against EPIPE during shutdown');
+    assert.ok(sidekickSrc.includes("reason: 'draw_done'"), 'draw_done must exit THINK when autoTurn is null');
+    assert.ok(sidekickSrc.includes("reason: 'reply_said'"), 'reply_said must exit THINK/SPEAK for paid TTS');
+
+    const onnxSrc = fs.readFileSync(new URL('../../src-tauri/voice-win/src/onnx.rs', import.meta.url), 'utf8');
+    assert.ok(onnxSrc.includes('static ENV: Mutex<Option<Environment>>'), 'voice-win onnx.rs must share one process-wide ORT Environment');
+
+    const mainRs = fs.readFileSync(new URL('../../src-tauri/src/main.rs', import.meta.url), 'utf8');
+    assert.ok(mainRs.includes('fn normalize_screens('), 'main.rs screens() must canonically sort monitors so watch_screens never loops');
   }
 
   console.log('jarvis build 10 suite: ALL PASSED');

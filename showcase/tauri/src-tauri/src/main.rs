@@ -223,7 +223,7 @@ fn to_overlays(app: &AppHandle, msg: &Value) {
         let agent_type = msg.pointer("/e/type").and_then(Value::as_str);
         let broadcast = matches!(
             kind,
-            Some("volume" | "sound" | "keep_replies" | "size" | "look" | "notch" | "hands" | "live" | "front_window" | "tts_state" | "voice_state" | "beat_go" | "cancel_ask" | "esc")
+            Some("volume" | "sound" | "keep_replies" | "classic_dither" | "avatar_pin" | "size" | "look" | "notch" | "hands" | "live" | "front_window" | "tts_state" | "voice_state" | "beat_go" | "cancel_ask" | "esc")
         ) || (kind == Some("speech") && msg.get("stop").and_then(Value::as_bool) == Some(true))
             || (kind == Some("voice") && msg.get("stop").and_then(Value::as_bool) == Some(true))
             || (kind == Some("agent") && matches!(agent_type, Some("ink_clear" | "ink_stale")));
@@ -2368,8 +2368,18 @@ struct Screen {
 /// The screens the overlays were last built for.
 static BUILT_FOR: Mutex<Vec<Screen>> = Mutex::new(Vec::new());
 
+fn normalize_screens(mut list: Vec<Screen>) -> Vec<Screen> {
+    list.sort_by_key(|s| (s.pos.0, s.pos.1, s.size.0, s.size.1));
+    list
+}
+
 fn screens(monitors: &[tauri::Monitor]) -> Vec<Screen> {
-    monitors.iter().map(|m| Screen { pos: (m.position().x, m.position().y), size: (m.size().width, m.size().height), scale: m.scale_factor() }).collect()
+    normalize_screens(
+        monitors
+            .iter()
+            .map(|m| Screen { pos: (m.position().x, m.position().y), size: (m.size().width, m.size().height), scale: m.scale_factor() })
+            .collect(),
+    )
 }
 
 /// Why the overlays need building again, or None. `have` overlays are open and `roster` Roamies want one each, at
@@ -3145,6 +3155,46 @@ mod tests {
         assert_eq!(overlays_stale(&one, &one, 1, 2), None, "two Roamies on one screen: one overlay holds both");
         assert!(overlays_stale(&one, &one, 0, 2).is_some(), "two Roamies on one screen and no overlay: build");
         assert_eq!(overlays_stale(&one, &one, 0, 0), None, "no Roamies: no overlay is missing");
+    }
+
+    #[test]
+    fn unsorted_multi_monitor_order_never_rebuilds_overlays() {
+        let d1 = Screen { pos: (-1920, 0), size: (1920, 1200), scale: 1.5 };
+        let d2 = Screen { pos: (0, 0), size: (2560, 1440), scale: 1.0 };
+        let d3 = Screen { pos: (-3840, 0), size: (1920, 1080), scale: 1.0 };
+        // Exact 3-monitor layout where Windows enumerates [DISPLAY1, DISPLAY2, DISPLAY3] unsorted while build_overlays sorts left-to-right.
+        let built = normalize_screens(vec![d3.clone(), d1.clone(), d2.clone()]);
+        let polled = normalize_screens(vec![d1, d2, d3]);
+        assert_eq!(built, polled, "normalize_screens must be invariant to OS monitor enumeration order");
+        assert_eq!(overlays_stale(&built, &polled, 3, 3), None, "same 3 screens in different OS order must never trigger rebuild");
+    }
+
+    #[test]
+    fn wake_models_dir_prefers_roamies_data_dir_and_migrates_legacy() {
+        let root = std::env::temp_dir().join(format!("jarvis-wake-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let app_data = root.join("roaming").join("com.pradip.jarvis");
+        let legacy = root.join("roaming").join("com.kenkai.roamies").join("models").join("vad-wake");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("silero_vad.onnx"), b"onnx-stub").unwrap();
+        let resolved = voice::resolve_wake_models_dir(None, Some(home.clone()), Some(app_data)).unwrap();
+        assert_eq!(resolved, home.join("Roamies").join("Data").join("models").join("vad-wake"));
+        assert!(resolved.join("silero_vad.onnx").is_file(), "legacy wake pack should migrate to ~/Roamies/Data/models/vad-wake");
+        let custom = root.join("custom-data");
+        assert_eq!(
+            voice::resolve_wake_models_dir(Some(custom.clone()), Some(home), None).unwrap(),
+            custom.join("models").join("vad-wake")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_default_hotkeys_parse_cleanly() {
+        use global_hotkey::hotkey::HotKey;
+        for accel in ["Control+Shift+KeyS", "Control+Shift+KeyA", "Control+Shift+KeyL", "Control+Shift+Space"] {
+            assert!(accel.parse::<HotKey>().is_ok(), "hotkey {accel} must parse cleanly");
+        }
     }
 
     #[test]

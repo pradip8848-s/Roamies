@@ -90,8 +90,9 @@ import { z } from 'zod';
 process.stdout.on('error', (e) => { if (e?.code === 'EPIPE') process.exit(0); });
 process.stderr.on('error', (e) => { if (e?.code === 'EPIPE') process.exit(0); });
 console.log = console.info = (...a) => console.error(...a);
+let shuttingDown = false;
 const send = (o) => {
-  if (process.stdout.destroyed || !process.stdout.writable) return;
+  if (shuttingDown || process.stdout.destroyed || !process.stdout.writable) return;
   try { process.stdout.write(JSON.stringify(o) + '\n'); } catch (e) { if (e?.code !== 'EPIPE') throw e; }
 };
 // While the setup guide is open, Sidekick talks through it instead of the desktop overlay.
@@ -955,13 +956,35 @@ async function downloadWakePack() {
 // ---------- Pradip JARVIS v2 Core Backbone & Multi-Provider Cloud STT ----------
 const jarvisCore = createJarvisCore();
 const STT_ENV_VARS = { groq: 'GROQ_API_KEY', openai: 'OPENAI_API_KEY', deepgram: 'DEEPGRAM_API_KEY' };
-async function readSttKey(id) {
+const sttKeyCache = new Map(); // RAM-only decrypted STT key cache (eliminates 2.5s Windows PowerShell DPAPI stall per utterance!)
+async function readSttKey(id, { bypassCache = false } = {}) {
   const spec = STT_PROVIDERS[id];
   if (!spec?.secret) return null;
-  const envVal = STT_ENV_VARS[id] ? process.env[STT_ENV_VARS[id]] : null;
-  if (LINUX && !config[`stt_${id}_saved`]) return (envVal || '').trim() || null;
-  const saved = await secrets.get(spec.secret).catch(() => null);
-  return (saved || envVal || '').trim() || null;
+  if (!bypassCache && sttKeyCache.has(id)) {
+    const cached = sttKeyCache.get(id);
+    if (cached) return cached;
+  }
+  const envVal = (STT_ENV_VARS[id] ? process.env[STT_ENV_VARS[id]] : '') || '';
+  const vaultVal = String(jarvisAuthVault.get(spec.secret) || '').trim();
+  if (vaultVal) {
+    sttKeyCache.set(id, vaultVal);
+    return vaultVal;
+  }
+  if (LINUX && !config[`stt_${id}_saved`]) {
+    const ev = envVal.trim();
+    if (ev) sttKeyCache.set(id, ev);
+    return ev || null;
+  }
+  const saved = String((await secrets.get(spec.secret).catch(() => null)) || '').trim();
+  const resolved = saved || envVal.trim() || null;
+  if (resolved) {
+    sttKeyCache.set(id, resolved);
+    if (saved) {
+      // Backfill encrypted jarvisAuthVault once so subsequent startups & utterances read in <1 ms.
+      try { jarvisAuthVault.set(spec.secret, saved); } catch {}
+    }
+  }
+  return resolved;
 }
 function syncCoreConfig() {
   jarvisCore.setConfig({
@@ -977,7 +1000,8 @@ const cloudStt = createCloudStt({
 });
 const sttKeysLoaded = retryLoad(async () => {
   for (const id of ['groq', 'openai', 'deepgram']) {
-    sttKeys[id] = !!(await readSttKey(id));
+    const key = await readSttKey(id, { bypassCache: true });
+    sttKeys[id] = !!key;
   }
   syncCoreConfig();
   try { voiceConfig(); menu(); } catch {}
@@ -989,11 +1013,19 @@ async function saveSttKey(providerId, rawKey, note = null) {
     note?.('Paste a valid API key first.', true);
     return;
   }
-  await secrets.set(spec.secret, key);
+  let vaultSaved = false;
+  try { jarvisAuthVault.set(spec.secret, key); vaultSaved = true; } catch {}
+  try {
+    await secrets.set(spec.secret, key);
+  } catch (err) {
+    if (!vaultSaved) throw err;
+  }
+  sttKeyCache.set(providerId, key);
   sttKeys[providerId] = true;
   config[`stt_${providerId}_saved`] = true;
   config.sttProvider = providerId;
   saveConfig();
+  await refreshRouterVaultCache().catch(() => {});
   syncCoreConfig();
   voiceConfig();
   menu();
@@ -1004,9 +1036,12 @@ async function removeSttKey(providerId) {
   const spec = STT_PROVIDERS[providerId];
   if (!spec?.secret) return;
   await secrets.delete(spec.secret).catch(() => {});
+  try { jarvisAuthVault.delete(spec.secret); } catch {}
+  sttKeyCache.delete(providerId);
   sttKeys[providerId] = false;
   delete config[`stt_${providerId}_saved`];
   saveConfig();
+  await refreshRouterVaultCache().catch(() => {});
   syncCoreConfig();
   voiceConfig();
   menu();
@@ -1022,6 +1057,7 @@ const telemetry = createTelemetryCollector();
 const edgeBridge = createEdgeBrowserBridge({
   dataDir: DATA_DIR,
   onStatus: (st) => {
+    if (shuttingDown) return;
     sendHud({ kind: 'edge_status', data: st });
     try { menu(); } catch {}
   },
@@ -3909,7 +3945,7 @@ async function onMenu(id, via) {
         const rSt = jarvisRouter.status();
         const vSt = jarvisAuthVault.getVaultStatus();
         const parts = [
-          `Pradip JARVIS v3.3.0 (Super Build #10) Diagnostics (${new Date().toISOString()})`,
+          `Pradip JARVIS v3.3.1 (Super Build #10.1) Diagnostics (${new Date().toISOString()})`,
           `Platform: ${process.platform} ${process.arch} | Node ${process.version}`,
           `Memory: sidecarRSS=${Math.round(mu.rss / 1048576)}MB heap=${Math.round(mu.heapUsed / 1048576)}MB systemFree=${Math.round(os.freemem() / 1048576)}MB/${Math.round(os.totalmem() / 1048576)}MB`,
           `Router: hybridCascade=${config.hybridCascade !== false} privacyLatch=${sessionPrivacyLatch} openBreakers=${rSt.openBreakers.length} lastRoute=${JSON.stringify(rSt.lastRoute || null)}`,
@@ -4395,7 +4431,11 @@ async function handlePanelJarvis(m) {
       await secrets.set(entry.secret, val).catch(() => {});
       jarvisAuthVault.set(entry.secret, val);
       if (entry.id === 'groq' || entry.id === 'deepgram') {
-        sttKeys[entry.id] = val;
+        sttKeyCache.set(entry.id, val);
+        sttKeys[entry.id] = true;
+        config[`stt_${entry.id}_saved`] = true;
+        saveConfig();
+        syncCoreConfig();
         voiceConfig();
       }
       await refreshRouterVaultCache();
@@ -4407,7 +4447,11 @@ async function handlePanelJarvis(m) {
       await secrets.delete(entry.secret).catch(() => {});
       jarvisAuthVault.delete(entry.secret);
       if (entry.id === 'groq' || entry.id === 'deepgram') {
-        delete sttKeys[entry.id];
+        sttKeyCache.delete(entry.id);
+        sttKeys[entry.id] = false;
+        delete config[`stt_${entry.id}_saved`];
+        saveConfig();
+        syncCoreConfig();
         voiceConfig();
       }
       await refreshRouterVaultCache();
@@ -4618,7 +4662,6 @@ async function handlePanelJarvis(m) {
 }
 
 // ---------- main ----------
-let shuttingDown = false;
 const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
@@ -4715,6 +4758,13 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
       } else if (!sapiSpeaking) {
         holdWake(false);
         sendHud({ kind: 'voice_status', mode: 'standby' });
+        if (voiceFsm.state === VOICE_STATES.THINK || voiceFsm.state === VOICE_STATES.SPEAK) {
+          if (autoTurn != null && (autoListenOn() || snoozeListenOn() || live.on)) {
+            voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'reply_said_cooldown' });
+          } else {
+            voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'reply_said' });
+          }
+        }
       }
       stir();
     }
@@ -4749,8 +4799,12 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'draw_done') {
     drawInFlight = false;
     if (String(m.id) === showcase?.id) showcaseDrawn();
-    if (!busy && !sapiSpeaking && autoTurn != null && (autoListenOn() || snoozeListenOn() || live.on)) {
-      voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'draw_done_await_auto_listen' });
+    if (!busy && !sapiSpeaking) {
+      if (autoTurn != null && (autoListenOn() || snoozeListenOn() || live.on)) {
+        voiceFsm.transition(VOICE_STATES.COOLDOWN, { reason: 'draw_done_await_auto_listen' });
+      } else if (voiceFsm.state === VOICE_STATES.THINK) {
+        voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'draw_done' });
+      }
     }
   }
   else if (m.type === 'draw_wait_done') ink.waitDone(String(m.id), m.beat | 0, String(m.result));
@@ -4764,7 +4818,7 @@ const stdinRl = createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'ink_action') onInkButton(String(m.part));
   else if (m.type === 'list_card') onListCard(String(m.part), m);
   else if (m.type === 'quiz_done') onQuizDone(String(m.part), Array.isArray(m.picks) ? m.picks.slice(0, 12).map((v) => (Number.isInteger(v) ? v : -1)) : []);
-  else if (m.type === 'ink_cleared') { inkGone = true; drawInFlight = false; ink.cleared(); endShowcase('gone'); }
+  else if (m.type === 'ink_cleared') { inkGone = true; drawInFlight = false; ink.cleared(); endShowcase('gone'); if (!busy && !sapiSpeaking && voiceFsm.state === VOICE_STATES.THINK) voiceFsm.transition(config.wakeWord ? VOICE_STATES.WAKE : VOICE_STATES.IDLE, { reason: 'ink_cleared' }); }
   else if (m.type === 'user_click' && Number.isFinite(m.x) && Number.isFinite(m.y)) ink.userClick({ x: m.x, y: m.y, role: String(m.role ?? ''), app: String(m.app ?? ''), acts: m.acts === true });
   else if (m.type === 'update_status') onUpdateStatus(m);
   // Wayland: the guide or panel copies one of the commands to bind (only those, never other text).
