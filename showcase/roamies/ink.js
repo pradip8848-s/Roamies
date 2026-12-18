@@ -28,7 +28,9 @@
   const reducedMQ = matchMedia('(prefers-reduced-motion: reduce)');
   const reduced = () => reducedMQ.matches;
   const sleep = (ms) => new Promise((r) => setTimeout(r, reduced() ? Math.min(ms, 60) : ms));
-  const frame = () => new Promise((r) => requestAnimationFrame(r));
+  const easeOut = u => 1 - (1 - u) ** 3;
+  const frames = [];
+  const frame = () => new Promise(resolve => { frames.push(resolve); touch(0); });
   // Global screen points → this overlay's px (and lossless physical-pixel projection via ROAMIE_MON when available).
   const loc = (x, y) => [x - (R.origin?.x ?? 0), y - (R.origin?.y ?? 0)];
   const locRect = (r, pxRect = null) => {
@@ -130,16 +132,16 @@
   view.setAttribute('aria-hidden', 'true');
   Object.assign(view.style, { position: 'fixed', left: '0', top: '0', width: '100vw', height: '100vh', pointerEvents: 'none', visibility: 'hidden', cursor: 'default' });
   const V = view.getContext('2d'), Lc = litC.getContext('2d');
-  const hasFilter = 'filter' in V;
   let W = innerWidth, H = innerHeight, DPR = 1, alloc = false;
   const mount = () => { const st = document.getElementById('stage'); if (st?.parentNode) st.parentNode.insertBefore(view, st); else document.body.appendChild(view); };
   if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
   function allocate() {
     W = innerWidth; H = innerHeight; DPR = Math.min(2, devicePixelRatio || 1);
     for (const c of [view, litC]) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR); }
+    for (const m of marks) if (m.card && !m.local) fitCard(m);
     alloc = true; view.style.visibility = ''; lastU = null;
   }
-  const freeCanvas = () => { for (const c of [view, litC]) { c.width = c.height = 1; } alloc = false; view.style.visibility = 'hidden'; lastU = null; };
+  const freeCanvas = () => { for (const c of [view, litC]) { c.width = c.height = 0; } alloc = false; view.style.visibility = 'hidden'; lastU = null; };
   addEventListener('resize', () => { W = innerWidth; H = innerHeight; if (alloc) { allocate(); touch(); } });
   let dprMq = null;
   function watchInkDpr() {
@@ -153,9 +155,21 @@
   watchInkDpr();
 
   const marks = [];
-  let raf = 0, until = 0, lastU = null;
+  let raf = 0, until = 0, lastU = null, dirty = false;
   // Something changed: draw for at least a little while (entrances, fades) and keep going while anything is live.
-  function touch(sec = 0.7) { until = Math.max(until, now() + sec); if (!raf) raf = requestAnimationFrame(render); }
+  function touch(sec = 0.7) {
+    dirty = true;
+    until = Math.max(until, now() + sec);
+    if (!document.hidden && !raf) raf = requestAnimationFrame(render);
+  }
+  document.addEventListener?.('visibilitychange', () => {
+    if (document.hidden) {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      if (alloc) freeCanvas();
+      for (const resolve of frames.splice(0)) resolve();
+    } else if (marks.length) touch();
+  });
   function add(m) {
     Object.assign(m, { p: m.p ?? 0, alpha: 1, dx: 0, dy: 0, born: now(), alive: true, z: m.z ?? 3, color: m.color ?? ACC });
     marks.push(m); touch(); return m;
@@ -170,8 +184,7 @@
   };
   const markBox = (m) => { const b = typeof m.box === 'function' ? m.box() : m.box ?? (m.pts ? boxOf(m.pts) : null); return b ? xf(m, b) : [0, 0, W, H]; };
   const clampR = (r) => { const x0 = Math.max(0, Math.floor(r[0])), y0 = Math.max(0, Math.floor(r[1])), x1 = Math.min(W, Math.ceil(r[0] + r[2])), y1 = Math.min(H, Math.ceil(r[1] + r[3])); return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)]; };
-  // Repaints one area: clears it on both layers, draws the marks that touch it, then the glow (the ink blurred under
-  // itself, like the user's pen: 0.75, radius ~6).
+  // Repaint one area on both layers. The ink paths carry their own translucent outer stroke.
   // The ink (lit layer) lands on top of what was drawn before it, so names, buttons and toasts (z 6 and up) are drawn
   // in a second pass after it: a circle or arrow never covers a label.
   function paint(C, t) {
@@ -192,21 +205,33 @@
       for (const c of [V, Lc]) c.restore();
       const sx = C[0] * DPR, sy = C[1] * DPR, sw = C[2] * DPR, sh = C[3] * DPR;
       V.save(); V.setTransform(1, 0, 0, 1, 0, 0);
-      if (hasFilter) { V.globalAlpha = 0.72; V.filter = `blur(${3 * DPR}px)`; V.drawImage(litC, sx, sy, sw, sh, sx, sy, sw, sh); V.filter = 'none'; V.globalAlpha = 1; }
       V.drawImage(litC, sx, sy, sw, sh, sx, sy, sw, sh);
       V.restore();
     });
   }
   // While something is being drawn, everything drawn is repainted each frame. Once it settles, only the few things
-  // that keep moving (a waiting target's pulse, a turning model, bobbing chevrons) are, at 30 frames a second.
-  let lastLive = 0;
+  // that keep moving (a waiting target's pulse, a turning model, bobbing chevrons) are.
   function render() {
     raf = 0;
+    for (const resolve of frames.splice(0)) resolve();
+    if (document.hidden) return;
     const t = now();
-    for (let i = marks.length - 1; i >= 0; i--) if (!marks[i].alive) marks.splice(i, 1);
+    for (let i = marks.length - 1; i >= 0; i--) {
+      const m = marks[i];
+      if (m.expires <= t) m.alive = false;
+      if (m.alive) continue;
+      if (m.updateList && lists.get(m.part) === m.updateList) lists.delete(m.part);
+      if (m === hovered) setHover(null);
+      if (sizing?.m === m) sizing = null;
+      if (drag?.ms.includes(m)) drag = null;
+      marks.splice(i, 1);
+      until = Math.max(until, t + 0.001); // erase the old bounds even when a live mark just expired
+    }
     if (!marks.length) { if (alloc) freeCanvas(); return; }
     if (!alloc) allocate();
-    const full = t < until || !!drag || !!sizing || !lastU, live = full ? [] : marks.filter((m) => m.live?.(t));
+    const full = dirty || t < until || !lastU, live = full ? [] : marks.filter(m =>
+      m.live?.(t) && overlap(grow(markBox(m), 28), [0, 0, W, H]) > 0);
+    dirty = false;
     if (full) {
       let U = null;
       for (const m of marks) U = union(U, grow(markBox(m), 28));
@@ -214,15 +239,15 @@
       paint(lastU ? clampR(union(U, lastU)) : U, t);
       lastU = U;
     } else if (live.length) {
-      if (t - lastLive >= 1 / 31) { lastLive = t; paint(clampR(live.reduce((u, m) => union(u, grow(markBox(m), 28)), null)), t); }
+      paint(clampR(live.reduce((u, m) => union(u, grow(markBox(m), 28)), null)), t);
     }
     // touch() while drawing (text still typing in) may have asked for the next frame already: one frame, never two.
-    if ((full || live.length) && !raf) raf = requestAnimationFrame(render);
+    if (!raf && (t < until || live.length)) raf = requestAnimationFrame(render);
   }
   async function tween(dur, f) {
-    if (reduced() || dur <= 0) { f(1); touch(); return; }
+    if (document.hidden || reduced() || dur <= 0) { f(1); touch(); return; }
     const t0 = now();
-    for (;;) { const u = clamp((now() - t0) / dur, 0, 1); f(u); touch(); if (u >= 1) return; await frame(); }
+    for (;;) { const u = document.hidden ? 1 : clamp((now() - t0) / dur, 0, 1); f(u); touch(0.04); if (u >= 1) return; await frame(); }
   }
 
   // ---------------------------------------------------------------- the pen
@@ -239,9 +264,11 @@
   const colorOf = (m, color) => { const rc = m.recolor; return rc && now() - rc < 0.5 ? mixHex(m.color0, color, (now() - rc) / 0.5) : color; };
   function pen(base, lit, m, pts, p, color, o = {}) {
     if (p <= 0 || !pts || pts.length < 2) return;
-    if (p < 1) touch(0.1);
+    if (p < 1 && !reduced()) touch(0.1);
     const key = o.key || 'o', w = o.w || 3.6;
-    const ol = (m.__ol ??= {})[key]?.src === pts ? m.__ol[key] : (m.__ol[key] = { src: pts, ...outline(pts, w) });
+    const outlines = m.__ol ??= new Map();
+    if (outlines.get(key)?.src !== pts) outlines.delete(key);
+    const ol = cached(outlines, key, () => ({ src: pts, ...outline(pts, w) }));
     const k = Math.max(1, Math.round((pts.length - 1) * clamp(p, 0, 1)));
     const body = new Path2D(); body.moveTo(ol.Lf[0][0], ol.Lf[0][1]);
     for (let i = 1; i <= k; i++) body.lineTo(ol.Lf[i][0], ol.Lf[i][1]);
@@ -249,6 +276,9 @@
     body.closePath();
     const c = colorOf(m, color);
     base.save(); base.lineJoin = 'round'; base.lineWidth = 2.5; base.strokeStyle = EDGE; base.stroke(body); base.beginPath(); base.arc(pts[k][0], pts[k][1], ol.hw[k] + 1.2, 0, Math.PI * 2); base.fillStyle = EDGE; base.fill(); base.restore();
+    lit.save();
+    lit.strokeStyle = c; lit.lineJoin = 'round'; lit.lineWidth = 6;
+    lit.globalAlpha *= 0.14; lit.stroke(body); lit.restore();
     lit.save(); lit.fillStyle = c; lit.fill(body); lit.beginPath(); lit.arc(pts[k][0], pts[k][1], ol.hw[k], 0, Math.PI * 2); lit.arc(pts[0][0], pts[0][1], ol.hw[0], 0, Math.PI * 2); lit.fill(); lit.restore();
   }
   // Our chrome for cards and chips: crisp dark glass, zero-shadowBlur layered accent edge, and a glint along the top.
@@ -277,7 +307,19 @@
     c.restore();
     return full;
   }
-  const textW = (str, font) => { meas.font = font; return meas.measureText(String(str)).width; };
+  // Cache measured text (including emoji), never an unbounded atlas of rasterized glyphs.
+  function cached(map, key, make, limit = 256) {
+    const value = map.has(key) ? map.get(key) : make();
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > limit) map.delete(map.keys().next().value);
+    return value;
+  }
+  const glyphWidths = new Map(), images = new Map();
+  document.fonts?.addEventListener?.('loadingdone', () => glyphWidths.clear());
+  const textW = (str, font) => cached(glyphWidths, font + '\0' + str, () => {
+    meas.font = font; return meas.measureText(String(str)).width;
+  });
   // Cut to fit maxW px with an ellipsis (by measured width, not a character count).
   function ellipsize(str, maxW, font) {
     str = String(str ?? '');
@@ -408,7 +450,7 @@
     const below = live.reduce((yy, m) => Math.max(yy, m.box[1] + m.box[3] - 20 + 6), y + 30);
     const bx = clamp(x + 34, S[0] + 4, S[2] - w - 4), by = clamp(below, S[1] + 4, S[3] - h - 4);
     const subText = sub ? ellipsize(String(sub).replace(/\s+/g, ' '), w - 44, `400 11px ${MONO}`) : '';
-    return add({ z: 8, p: 1, kind: 'toast', box: [bx - 4, by - 4, w + 8, h + 20], live: () => true, draw(b, l, t) {
+    return add({ z: 8, p: 1, kind: 'toast', box: [bx - 4, by - 4, w + 8, h + 20], live: () => !!o.spin && !reduced(), draw(b, l, t) {
       const u = clamp((t - this.born) / 0.25, 0, 1), out = this.leave ? clamp((t - this.leave) / 0.3, 0, 1) : 0;
       b.save(); b.globalAlpha *= 1 - out; b.translate(0, (1 - back(u)) * 10);
       chrome(b, bx, by, w, h);
@@ -447,7 +489,7 @@
       const [x, y, w, h] = rectOf(m), pts = loop(x, y, w, h, { pad: 4, r: Math.min(12, m.at.r ?? shapeRadius(w, h)), over: rnd(0.02, 0.05) });
       const s = strokeMark(m.part, pts, tone(m.tone), { z: 1, fa: 0, marked: [x - 4, y - 4, w + 8, h + 8] });
       s.draw = function (b, l) { if (this.fa) { const path = new Path2D(); pts.forEach((q, i) => (i ? path.lineTo(q[0], q[1]) : path.moveTo(q[0], q[1]))); b.fillStyle = rgba(colorOf(this, this.color), 0.11 * this.fa); b.fill(path); } pen(b, l, this, pts, this.p, this.color); };
-      await drawStroke(s); sfx('scan'); await tween(0.2, (u) => (s.fa = u)); await name(m.part, s.marked, m.label);
+      await drawStroke(s); sfx('scan'); await tween(0.2, (u) => (s.fa = easeOut(u))); await name(m.part, s.marked, m.label);
     },
     async underline(m) { const [x, y, w, h] = rectOf(m), s = strokeMark(m.part, handLine([x - 2, y + h + 3], [x + w + 2, y + h + 3 + rnd(-1.5, 1.5)], { bow: rnd(0.01, 0.035) }), tone(m.tone), { w: 3.2 }); await drawStroke(s); await name(m.part, [x, y, w, h + 4], m.label); await rest(x + w, y + h); },
     async strike(m) { const [x, y, w, h] = rectOf(m), s = strokeMark(m.part, handLine([x - 3, y + h / 2 + rnd(-1, 1)], [x + w + 3, y + h / 2 + rnd(-1.5, 1.5)]), tone(m.tone || 'coral'), { w: 3 }); await drawStroke(s); await name(m.part, [x, y, w, h], m.label); await rest(x + w, y + h / 2); },
@@ -462,7 +504,7 @@
       const p0 = pathPts(m), base = catmull(p0, true), pts = handPath(base, 1.4), tail = handPath(base.slice(0, 12), 1).map((q) => [q[0] + rnd(1, 3), q[1] - rnd(1, 3)]), all = [...pts, ...tail];
       const s = strokeMark(m.part, all, tone(m.tone), { z: 1, fa: 0, marked: boxOf(pts) });
       s.draw = function (b, l) { if (this.fa) { const path = new Path2D(); pts.forEach((q, i) => (i ? path.lineTo(q[0], q[1]) : path.moveTo(q[0], q[1]))); b.fillStyle = rgba(colorOf(this, this.color), 0.11 * this.fa); b.fill(path); } pen(b, l, this, all, this.p, this.color); };
-      await drawStroke(s); await tween(0.35, (u) => (s.fa = u)); await name(m.part, s.marked, m.label);
+      await drawStroke(s); await tween(0.35, (u) => (s.fa = easeOut(u))); await name(m.part, s.marked, m.label);
     },
     async num(m, ctx) {
       const [x0, y0] = rectOf(m), x = x0 - 2, y = y0 - 2, n = m.n ?? ++ctx.num;
@@ -480,7 +522,7 @@
     async scroll(m) {
       const [x0, y0, w0, h0] = rectOf(m), x = x0 + w0 / 2, y = y0 + h0 / 2, sgn = m.dir === 'up' ? -1 : 1;
       const cs = [0, 1].map((k) => { const yy = y + k * 13 * sgn; return handLine([x - 11, yy - 6 * sgn], [x, yy + 5 * sgn], { jitter: 0.6 }).concat(handLine([x, yy + 5 * sgn], [x + 11, yy - 6 * sgn], { jitter: 0.6 })); });
-      const s = add({ z: 4, part: m.part, screen: true, p: 0, p2: 0, color: tone(m.tone), box: [x - 20, y - 30, 40, 70], marked: [x - 14, y - 14, 28, 44], live: () => true, draw(b, l, t) { const bob = this.p2 >= 1 && !reduced() ? Math.sin(t * 4) * 3 * sgn : 0; l.save(); b.save(); l.translate(0, bob); b.translate(0, bob); pen(b, l, this, cs[0], this.p, this.color, { key: 'a' }); pen(b, l, this, cs[1], this.p2, this.color, { key: 'b' }); l.restore(); b.restore(); } });
+      const s = add({ z: 4, part: m.part, screen: true, p: 0, p2: 0, color: tone(m.tone), box: [x - 20, y - 30, 40, 70], marked: [x - 14, y - 14, 28, 44], live: () => !reduced(), draw(b, l, t) { const bob = this.p2 >= 1 && !reduced() ? Math.sin(t * 4) * 3 * sgn : 0; l.save(); b.save(); l.translate(0, bob); b.translate(0, bob); pen(b, l, this, cs[0], this.p, this.color, { key: 'a' }); pen(b, l, this, cs[1], this.p2, this.color, { key: 'b' }); l.restore(); b.restore(); } });
       await trace(cs[0], 0.3, (e) => (s.p = e)); await trace(cs[1], 0.3, (e) => (s.p2 = e));
       await name(m.part, s.marked, m.label);
     },
@@ -515,7 +557,7 @@
   // on it, tapping (click) or circling slowly (hover).
   async function pointer(m, hov) {
     const [x, y, w, h] = rectOf(m), pts = loop(x, y, w, h, { r: m.at.r, pad: 5 });
-    const s = add({ z: 3, part: m.part, screen: true, pts, color: tone(m.tone), marked: boxOf(pts), waiting: false, live() { return this.waiting; }, draw(b, l, t) {
+    const s = add({ z: 3, part: m.part, screen: true, pts, color: tone(m.tone), marked: boxOf(pts), waiting: false, live() { return this.waiting && !hov && !reduced(); }, draw(b, l, t) {
       if (this.p >= 1 && this.waiting && !hov && !reduced()) {
         const u = 0.5 + 0.5 * Math.sin(t * 4), path = new Path2D(); pts.forEach((q, i) => (i ? path.lineTo(q[0], q[1]) : path.moveTo(q[0], q[1])));
         b.fillStyle = rgba(colorOf(this, this.color), 0.06 + 0.07 * u); b.fill(path); l.save(); l.globalAlpha *= 0.85 + 0.15 * u; pen(b, l, this, pts, 1, this.color); l.restore(); return;
@@ -543,13 +585,22 @@
       const bend = (o.bend ?? 0.25) + rnd(-0.04, 0.04), mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, c = [mx - (b[1] - a[1]) * bend, my + (b[0] - a[0]) * bend];
       curve = handPath(Array.from({ length: 41 }, (_, k) => { const t = k / 40; return [(1 - t) ** 2 * a[0] + 2 * (1 - t) * t * c[0] + t * t * b[0], (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * c[1] + t * t * b[1]]; }), 0.8);
     }
+    const S = scr();
+    const constrain = pts => {
+      for (const p of pts) {
+        p[0] = clamp(p[0], S[0] + 5, S[2] - 5);
+        p[1] = clamp(p[1], S[1] + 5, S[3] - 5);
+      }
+    };
+    constrain(curve);
     const end = curve[curve.length - 1], prev = curve[Math.max(0, curve.length - 8)], ang = Math.atan2(end[1] - prev[1], end[0] - prev[0]), hl = rnd(11, 15), sp = rnd(2.5, 2.8);
     const head = handLine([end[0] + Math.cos(ang + sp) * hl, end[1] + Math.sin(ang + sp) * hl], end, { jitter: 0.5 }).concat(handLine(end, [end[0] + Math.cos(ang - sp) * hl, end[1] + Math.sin(ang - sp) * hl], { jitter: 0.5 }));
+    constrain(head);
     // flow: bright squares run along it once it's drawn, like a flow diagram's moving links (still, with reduced motion).
     const L = o.flow ? len(curve) : 0;
-    const s = strokeMark(part, curve, tone(o.tone), { screen: o.screen ?? true, hp: 0, box: () => boxOf([...curve, ...head]), live: o.flow ? () => !reduced() && s.hp >= 1 : undefined,
+    const s = strokeMark(part, curve, tone(o.tone), { screen: o.screen ?? true, hp: 0, box: boxOf([...curve, ...head]), live: o.flow ? () => !reduced() && s.hp >= 1 : undefined,
       more(bb, l, t) {
-        if (this.hp) pen(bb, l, this, head, this.hp, this.color, { key: 'h' });
+        if (this.hp) pen(bb, l, this, head, easeOut(this.hp), this.color, { key: 'h' });
         if (o.flow && this.hp >= 1) { const gap = L / Math.max(1, Math.round(L / 46)), d0 = reduced() ? gap / 2 : (t * 60) % gap; l.fillStyle = HOT; for (let d = d0; d < L; d += gap) { const [px, py] = at(curve, d / L); l.fillRect(Math.round(px) - 2, Math.round(py) - 2, 4, 4); } }
       } });
     await drawStroke(s); await trace(head, 0.22, (e) => (s.hp = e)); await rest(end[0], end[1]);
@@ -563,7 +614,7 @@
       const [x, y, w, h] = rectOf(m); await tap(x + Math.min(w * 0.3, 40), y + h / 2); sfx('focus');
       const str = String(m.text), font = `400 12px ${MONO}`, n0 = now();
       for (let i = 0; i < Math.min(str.length, 24); i++) { sfx('key'); await sleep(35 + Math.random() * 35); }
-      add({ z: 4, part: m.part, screen: true, p: 1, box: [x - 4, y - 30, w + 8, h + 34], live: (t) => t - n0 < 3, draw(b, l, t) {
+      add({ z: 4, part: m.part, screen: true, p: 1, box: [x - 4, y - 30, w + 8, h + 34], expires: n0 + 3.2, live: (t) => t - n0 < 3.2, draw(b, l, t) {
         const age = t - n0; if (age > 3.2) return;
         if (Math.floor(age * 2) % 2 === 0) { l.fillStyle = this.color; l.fillRect(x + 8, y + 5, 2, h - 10); }
         const shown = ellipsize(`typed: ${str.replace(/\s+/g, ' ')}`, 360, font), tw = textW(shown, font) + 16;
@@ -656,13 +707,15 @@
       const before = [...new Set(marks.filter((q) => q.alive && q.card && !q.local && !q.leaving && q.part !== m.part).map((q) => q.part))];
       for (const id of before) { R.ink.send?.({ type: 'ink_closed', part: id }); fadeOut(partMarks(id), 0.35); }
       const SW = S0[2] - S0[0], SH = S0[3] - S0[1] - 80;
-      k = Math.max(1, Math.min((SW * 0.86) / w, (SH * 0.94) / h, 2.6));
+      k = Math.max(0.01, Math.min((SW * 0.86) / w, (SH * 0.94) / h, 2.6));
       x = S0[0] + (SW - w * k) / 2; y = S0[1] + Math.max(8, (SH - h * k) / 2);
     } else {
-      const fit = Math.max(1, Math.min((S0[2] - S0[0] - 32) / (w + 8), (S0[3] - S0[1] - 100) / (h + 14)));
+      const fit = Math.max(0.01, Math.min((S0[2] - S0[0] - 32) / (w + 8), (S0[3] - S0[1] - 100) / (h + 14)));
       k = Math.min(m.card_size === 'small' ? 0.8 : m.card_size === 'large' ? 1.5 : 1, fit);
       [x, y] = roomFor(Math.round(w * k), Math.round(h * k), m.part);
     }
+    x = clamp(x, S0[0] + 6, S0[2] - w * k - 6);
+    y = clamp(y, S0[1] + 6, S0[3] - h * k - 12);
     const bar = o.bar === false ? 0 : 26;
     const c = add({ z: 2, part: m.part, card: true, kind: m.kind, cw: 0, ch: 0, p: 0, done: 0, w, h, ox: x, oy: y, k, deep, sy: 0, scrollMax: Math.max(0, full - h), color: tone(m.tone), live: o.live, box: () => [x - 4, y - 4, w + 8, h + 14],
       draw(b, l, t) {
@@ -717,13 +770,13 @@
       if (c.p >= 1) c.ch = h;
       const S = scr(), kk = c.k ?? 1, over = y + c.dy + h * kk + 64 - S[3];
       if (over > 0 && !c.full) c.dy -= Math.min(over, Math.max(0, y + c.dy - S[1] - 4));
-      touch(1.2);
+      fitCard(c); touch(1.2);
     };
     await fly(x, y); sfx('expand');
-    await tween(0.45, (u) => { const e = ease(u); c.cw = w * e; c.ch = h * e; penApi()?.set?.(x + c.cw * k, y + c.ch * k); });
+    await tween(0.4, (u) => { const e = easeOut(u); c.cw = w * e; c.ch = h * e; penApi()?.set?.(x + c.cw * k, y + c.ch * k); });
     c.p = 1; c.done = now(); touch(1.5); syncClearAll();
     if (m.card_size === 'full' && !c.full) await toggleFull(c);
-    if (m.tie?.rect) { const T = locRect(m.tie.rect, m.tie.pxRect || m.tie.boundsPx), C = [x, y, w, h], tc = [T[0] + T[2] / 2, T[1] + T[3] / 2]; await arrow(m.part, edgeToward(T, [x + w / 2, y + h / 2], 6), edgeToward(C, tc, 6), { bend: -0.2, screen: false }); }
+    if (m.tie?.rect) { const T = locRect(m.tie.rect, m.tie.pxRect || m.tie.boundsPx), C = xf(c, [x, y, w, h]), tc = [T[0] + T[2] / 2, T[1] + T[3] / 2]; await arrow(m.part, edgeToward(T, [C[0] + C[2] / 2, C[1] + C[3] / 2], 6), edgeToward(C, tc, 6), { bend: -0.2, screen: false }); }
     return c;
   }
   const BODY = `400 13px ${MONO}`, SMALL = `400 11px ${MONO}`;
@@ -745,7 +798,16 @@
     }
     return hits;
   }
-  const loadIcons = (list) => (list ?? []).map((s) => { const o = { ...s }; if (s.icon) { o.img = new Image(); o.img.onload = () => touch(); o.img.src = s.icon; } return o; });
+  // Live cards own their images. Eviction only drops the reusable reference.
+  const loadIcons = (list) => (list ?? []).map(s => !s.icon ? { ...s } : {
+    ...s, img: cached(images, s.icon, () => {
+      const img = new Image();
+      img.onload = () => { if (marks.length) touch(); };
+      img.onerror = () => { if (images.get(s.icon) === img) images.delete(s.icon); };
+      img.src = s.icon;
+      return img;
+    }, 32),
+  });
   const CARDS_DRAW = {
     async card(m) {
       const HEAD = `800 22px ${DOTO}`, srcs = loadIcons(m.sources);
@@ -917,16 +979,17 @@
         touch(1.5);
       };
       // The sidecar's items after an add or an edit: new ones are written in, changed ones get fresh ink.
-      lists.set(m.part, (items) => {
+      c.updateList = (items) => {
         if (!c.alive) { lists.delete(m.part); return; }
         items.forEach((it, i) => {
           if (i >= S.items.length) { S.born[i] = now(); S.done[i] = false; S.ver[i] = 0; sfx('pip'); } else if (it !== S.items[i]) S.ver[i]++;
         });
         S.items = items.slice(); S.done.length = items.length;
         L = lay(L.w);
-        c.__ol = {}; c.__at = {};
+        c.__ol = null; c.__at = null;
         c.grow(L.h);
-      });
+      };
+      if (c.alive) lists.set(m.part, c.updateList);
       for (let i = 0; i < S.items.length; i++) { touch(0.5); await sleep(260); }
     },
     async clip(m) {
@@ -1001,7 +1064,7 @@
         const u = clamp(age / 0.55, 0, 1);
         if (ready && !classic) {
           b.save();
-          b.globalAlpha = u;
+          b.globalAlpha *= u;
           b.imageSmoothingEnabled = true;
           b.imageSmoothingQuality = 'high';
           b.drawImage(img, x + ix, y + 12, pw, ph);
@@ -1116,7 +1179,7 @@
         const u = clamp(age / 0.65, 0, 1), f = view3d.frame(reduced() ? 0 : t);
         if (f.smooth && f.canvas) {
           b.save();
-          b.globalAlpha = u;
+          b.globalAlpha *= u;
           // Subtle Stark holographic projection stage behind 3D model (zero shadowBlur)
           const cx = x + w / 2, cy = y + 6 + vh / 2;
           const bg = b.createRadialGradient(cx, cy, 8, cx, cy, vh * 0.62);
@@ -1336,7 +1399,11 @@
   // keeps its outline instead of making a new one every frame.
   // How far a small stroke has got; all the way at once with reduced motion.
   const strokeAt = (age, dur) => (reduced() ? 1 : clamp(age / dur, 0, 1));
-  const placed = (m, key, pts, ox, oy) => { const c = (m.__at ??= {})[key]; return c && c.x === ox && c.y === oy ? c.pts : (m.__at[key] = { x: ox, y: oy, pts: pts.map(([px, py]) => [px + ox, py + oy]) }).pts; };
+  const placed = (m, key, pts, ox, oy) => {
+    const positions = m.__at ??= new Map(), prior = positions.get(key);
+    if (prior && (prior.x !== ox || prior.y !== oy)) positions.delete(key);
+    return cached(positions, key, () => ({ x: ox, y: oy, pts: pts.map(([px, py]) => [px + ox, py + oy]) })).pts;
+  };
   const TH = `600 10px ${MONO}`, TD = `400 12px ${MONO}`, TD1 = `600 12px ${MONO}`;
   const tickPts = () => handPath([[0, 6], [4, 10], [12, 0]], 0.3), crossPts = () => [handLine([1, 0], [11, 10], { jitter: 0.3 }), handLine([11, 0], [1, 10], { jitter: 0.3 })];
   async function drawTable(m) {
@@ -1769,14 +1836,15 @@
   // ---------------------------------------------------------------- maps: country outlines (world.js), pins and routes
   // The sidecar sends the view (west, south, east, north) and which countries to colour in, by their place in
   // world.js. Longitudes are squeezed by the view's latitude so shapes look right; no streets, no terrain.
+  let loadingWorld;
   async function drawMap(m) {
     if (!R.world && typeof document !== 'undefined') {
-      await new Promise((res) => {
+      await (loadingWorld ??= new Promise((res) => {
         const s = document.createElement('script');
         s.src = 'roamies/world.js';
         s.onload = s.onerror = () => res();
         document.head.appendChild(s);
-      });
+      }).finally(() => { loadingWorld = null; }));
     }
     const world = R.world;
     if (!world) return;
@@ -1978,7 +2046,7 @@
       goal.forEach((r, i) => typed(b, r, cx, y + 168 + i * 14, `600 10px ${MONO}`, DIM, (age - 0.6) / 0.4, { anchor: 'middle' }));
       wrapped(b, rows, x + 20, y + 190 + goff, 17, `600 12px ${MONO}`, TEXT, (age - 0.8) / 0.8);
       if (sp >= 1 && !reduced()) { const g = (Math.sin(t * 2) + 1) / 2; l.fillStyle = rgba(tone('amber'), 0.25 * g); l.fillRect(cx - 2, cy - 48, 4, 4); }
-    }, { bar: false, edge: true, live: () => sp >= 1 });
+    }, { bar: false, edge: true, live: () => sp >= 1 && !reduced() });
     c.color = tone('amber');
     const [x, y] = [markBox(c)[0] + 4, markBox(c)[1] + 4], cx = x + w / 2, cy = y + 86;
     await trace(ring.map(([px, py]) => [px + cx - 60, py + cy - 60]), 0.9, (e) => (rp = e));
@@ -1990,7 +2058,7 @@
   const partMarks = (id) => marks.filter((m) => m.alive && m.part === id);
   const partBox = (ms) => ms.reduce((u, m) => union(u, markBox(m)), null);
   async function edit(e) {
-    if (e.do === 'clear') { sfx('dematerialize'); const live = marks.filter((m) => m.alive && (m.part || m.card) && !m.local); await tween(0.35, (u) => live.forEach((m) => (m.alpha = 1 - u))); live.forEach((m) => (m.alive = false)); return; }
+    if (e.do === 'clear') { sfx('dematerialize'); const live = marks.filter((m) => m.alive && (m.part || m.card) && !m.local); await tween(0.35, (u) => live.forEach((m) => (m.alpha = 1 - ease(u)))); live.forEach((m) => (m.alive = false)); return; }
     const ms = partMarks(e.part);
     if (!ms.length) return;
     const box = partBox(ms);
@@ -2005,13 +2073,13 @@
       // Strokes are taken back the way they were drawn (backwards); everything else fades.
       for (const m of [...ms].reverse()) {
         if (m.pts && m.p > 0) { const pts = m.pts, p0 = m.p; await fly(...at(pts, p0)); await tween(0.45, (u) => { m.p = p0 * (1 - u); }); }
-        else await tween(0.3, (u) => (m.alpha = 1 - u));
+        else await tween(0.3, (u) => (m.alpha = 1 - ease(u)));
         m.alive = false;
       }
       touch();
     }
   }
-  const fadeOut = async (ms, sec = 0.35) => { ms.forEach((m) => (m.leaving = true)); syncClearAll(); await tween(sec, (u) => ms.forEach((m) => (m.alpha = Math.min(m.alpha, 1 - u)))); ms.forEach((m) => (m.alive = false)); touch(); syncClearAll(); };
+  const fadeOut = async (ms, sec = 0.35) => { ms.forEach((m) => (m.leaving = true)); syncClearAll(); await tween(sec, (u) => ms.forEach((m) => (m.alpha = Math.min(m.alpha, 1 - ease(u))))); ms.forEach((m) => (m.alive = false)); touch(); syncClearAll(); };
   // Clear all: once two or more cards are open, one chip at the bottom clears the whole drawing (no closing them one
   // by one). It sits just above where the caption shows.
   let clearAll = null;
@@ -2224,7 +2292,7 @@
     if (mark) { mark.waiting = true; park(mark.parkAt[2], mark.parkAt[0], mark.parkAt[1]); touch(); }
     return new Promise((resolve) => {
       let hoverAt = 0;
-      const done = (r) => { clearTimeout(timer); clearInterval(tick); G.wait = null; if (b.wait === 'click') R.ink.invoke?.('ink_wait', { on: false }); if (mark) mark.waiting = false; park(null); resolve(r); };
+      const done = (r) => { clearTimeout(timer); clearInterval(tick); G.wait = null; if (b.wait === 'click') R.ink.invoke?.('ink_wait', { on: false }); if (mark) { mark.waiting = false; touch(0); } park(null); resolve(r); };
       const timer = setTimeout(() => done('timeout'), (b.wait === 'click' ? 125 : 65) * 1000);
       const tick = setInterval(() => { if (gen !== G.gen) done('skipped'); }, 200);
       G.wait = {
@@ -2298,7 +2366,6 @@
   const REM = { data: { today: [], later: [] }, known: false, m: null, until: 0, timer: 0, shown: new Map(), ticked: new Map(), rings: new Map(), checks: new Map(), strikes: new Map(), flash: null, flashAt: 0 };
   const remOpen = () => !!REM.m && REM.m.alive && !REM.m.leaving;
   const remWhen = (i) => (i.done ? 'done' : i.overdue ? `late ${i.when}` : i.when || '');
-  const cached = (map, key, make) => (map.has(key) ? map.get(key) : (map.set(key, make()), map.get(key)));
   const shift = (pts, x, y) => pts.map(([px, py]) => [px + x, py + y]);
   // Rows in card coordinates (from the card's top left), cut to the screen's height with "+N more".
   function remLayout(x, y) {
@@ -2377,7 +2444,7 @@
     // Grown taller than the room below it: up a little, then laid out again where it now sits.
     const y = clamp(c.y, S[1] + 4, Math.max(S[1] + 4, S[3] - L.h - 64));
     if (y !== c.y) { c.y = y; Object.assign(c, remLayout(c.x, c.y)); } else Object.assign(c, L);
-    c.__ol = {};
+    c.__ol = null;
     touch(1.2);
   }
   async function remShow(secs) {
@@ -2437,9 +2504,15 @@
   }
 
   // ---------------------------------------------------------------- hit areas: buttons, card close, card drag, links
-  let drag = null, hovered = null, sizing = null;
+  let drag = null, hovered = null, hoverKind = null, hoverId = null, sizing = null;
   // Zoom limits for a card: never smaller than 60 %, never bigger than the screen.
-  const maxK = (m) => { const S = scr(); return Math.max(1, Math.min((S[2] - S[0] - 16) / (m.w + 8), (S[3] - S[1] - 16) / (m.h + 14))); };
+  // Work in local logical points; the canvas transform handles each monitor's DPR.
+  function fitCard(m) {
+    const [left, top, right, bottom] = scr();
+    m.k = Math.min(m.k, Math.max(0.01, Math.min((right - left - 8) / (m.w + 8), (bottom - top - 8) / (m.h + 14))));
+    m.dx = clamp(m.ox + m.dx, left + 4 * m.k, right - (m.w + 4) * m.k) - m.ox;
+    m.dy = clamp(m.oy + m.dy, top + 4 * m.k, bottom - (m.h + 10) * m.k) - m.oy;
+  }
   // Save as image: the card drawn again on its own, at twice the size, glow and all, as a PNG. It's copied to the
   // clipboard where the webview allows it, and always sent to the sidecar, which saves it to Downloads.
   function cardImage(m, scale = 2) {
@@ -2451,7 +2524,6 @@
     Object.assign(m, { alpha: 1, hover: false, hoverSave: false, hoverClose: false, hoverFull: false, hoverGrip: false, hoverPin: false });
     try { m.draw(B, L, now()); } finally { Object.assign(m, keep); }
     B.setTransform(1, 0, 0, 1, 0, 0);
-    if (hasFilter) { B.globalAlpha = 0.75; B.filter = `blur(${4 * scale}px)`; B.drawImage(lit, 0, 0); B.filter = 'none'; B.globalAlpha = 1; }
     B.drawImage(lit, 0, 0);
     return base;
   }
@@ -2478,7 +2550,7 @@
     }
     m.z = m.full ? 4 : 2; // full: above the other cards
     sfx(m.full ? 'expand' : 'tick');
-    await tween(0.3, (u) => { const e = ease(u); m.k = from.k + (to.k - from.k) * e; m.dx = from.dx + (to.dx - from.dx) * e; m.dy = from.dy + (to.dy - from.dy) * e; });
+    await tween(0.3, (u) => { const e = ease(u); m.k = from.k + (to.k - from.k) * e; m.dx = from.dx + (to.dx - from.dx) * e; m.dy = from.dy + (to.dy - from.dy) * e; fitCard(m); });
   }
   const hitAt = (x, y) => {
     for (const m of [...marks].sort((a, b) => b.z - a.z)) {
@@ -2489,6 +2561,8 @@
   };
   const setHover = (h) => {
     const m = h?.m ?? null;
+    if (m === hovered && hoverKind === h?.kind && hoverId === h?.id) return;
+    hoverKind = h?.kind; hoverId = h?.id;
     if (hovered && hovered !== m) { hovered.hover = false; hovered.hoverClose = false; hovered.hoverFull = false; hovered.hoverSave = false; hovered.hoverPin = false; hovered.hoverGrip = false; hovered.hoverId = null; hovered.setHover?.(false); }
     if (m) { m.hover = h.kind === 'button' || h.kind === 'link' || h.kind === 'clearall'; m.hoverClose = h.kind === 'close'; m.hoverFull = h.kind === 'full'; m.hoverSave = h.kind === 'save'; m.hoverPin = h.kind === 'pin'; m.hoverGrip = h.kind === 'resize'; m.hoverId = h.kind === 'tick' || h.kind === 'pick' ? h.id : h.kind === 'more' ? '+more' : null; m.setHover?.(h.kind === 'button'); }
     if (hovered !== m || m) touch(0.2);
@@ -2521,11 +2595,24 @@
     else if (h.kind === 'drag' || h.kind === 'card') { drag = { part: h.part, x: e.clientX, y: e.clientY, ms: partMarks(h.part), start: partMarks(h.part).map((m) => [m.dx, m.dy]) }; sfx('grab'); touch(); }
   }, true);
   addEventListener('pointermove', (e) => {
-    if (drag) { const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.ms.forEach((m, i) => { m.dx = drag.start[i][0] + dx; m.dy = drag.start[i][1] + dy; }); touch(0.2); return; }
+    if (drag) {
+      let dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      const i = drag.ms.findIndex(m => m.card && !m.local);
+      if (i >= 0) {
+        const c = drag.ms[i], [x, y] = drag.start[i];
+        c.dx = x + dx; c.dy = y + dy; fitCard(c);
+        dx = c.dx - x; dy = c.dy - y;
+      }
+      drag.ms.forEach((m, j) => { m.dx = drag.start[j][0] + dx; m.dy = drag.start[j][1] + dy; });
+      touch(0); return;
+    }
     // Resizing: the corner follows the pointer, keeping the card's shape (it zooms from its top left).
     if (sizing) {
       const m = sizing.m, left = m.ox + m.dx, top = m.oy + m.dy;
-      m.k = clamp(Math.max((e.clientX - left) / m.w, (e.clientY - top) / m.h), 0.6, maxK(m));
+      const S = scr();
+      const limit = Math.min((S[2] - left) / (m.w + 4), (S[3] - top) / (m.h + 10));
+      m.k = Math.min(Math.max(0.6, (e.clientX - left) / m.w, (e.clientY - top) / m.h), Math.max(0.01, limit));
+      fitCard(m);
       touch(0.2); return;
     }
     setHover(hitAt(e.clientX, e.clientY));

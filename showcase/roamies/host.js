@@ -44,7 +44,7 @@
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
   // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if ((monActive || hot) && cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game); }, 120);
+  if (!LINUX) setInterval(() => { if (!document.hidden && (monActive || hot) && cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game); }, 120);
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__roamieGame = (on) => { if (!window.Roamie) return; Roamie.game = !!on; if (on) setHot(false); };
@@ -565,7 +565,7 @@
           a.working?.(false);
           if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
           endTalk();
-          reportSaid(e.speech);
+          if (!hearing) reportSaid(e.speech);
           break;
         }
         responding = false;
@@ -590,7 +590,7 @@
           a.working?.(false);
           if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
           endTalk();
-          reportSaid(e.speech);
+          if (!hearing) reportSaid(e.speech);
           break;
         }
         dropAutoListen();
@@ -624,10 +624,20 @@
       return;
     }
     if (m.type === 'barge_in') {
-      if (responding) cancelled = true;
-      Roamie.voiceOut?.stop();
-      externalSpeaking = false;
+      // The old reply may still have deferred drawing events and a pending reply_said.
+      cancelled = true;
+      responding = externalSpeaking = research = waveTurn = false;
+      hearing = true;
+      deferred = null;
+      clearInterval(saidWatch); saidWatch = null;
       dropAutoListen();
+      jobs.length = 0;
+      if (current && current.result === undefined) settle(current.id, true);
+      getAgent()?.working?.(false);
+      if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
+      Roamie.voiceOut?.stop();
+      Roamie.jarvisHolo?.clearTrail?.();
+      Roamie.pen?.({ ev: 'fade' });
       endTalk();
       if (monActive) {
         captionBar.resetTurn();
@@ -729,7 +739,26 @@
     dispatchEvent(new Event('resize')); // the screen's scale may differ even when its size doesn't
     for (const m of q) window.__roamieHost(m);
   };
-  addEventListener('resize', () => { if (pinAsk) requestAnimationFrame(() => pinAt(pinAsk)); });
+  let pinFrame = 0, moveFrame = 0;
+  const repin = () => {
+    if (!document.hidden && pinAsk && !pinFrame) pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      if (pinAsk) pinAt(pinAsk);
+    });
+  };
+  addEventListener('resize', repin);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (pinFrame) cancelAnimationFrame(pinFrame);
+      if (moveFrame) cancelAnimationFrame(moveFrame);
+      pinFrame = moveFrame = 0;
+      Roamie.jarvisHolo?.clearTrail?.();
+      setHot(false);
+    } else {
+      repin();
+      if (monActive || Roamie.ink?.playing || handsBusy) Roamie.wake?.();
+    }
+  });
 
   window.__roamieMoved = () => {
     Roamie.jarvisHolo?.clearTrail?.();
@@ -741,7 +770,16 @@
     Roamie.notch?.close();
     if (held) return;
     held = { q: [], t: setTimeout(flush, 150) };
-    addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(flush)), { once: true });
+    const pending = held;
+    addEventListener('resize', () => {
+      if (document.hidden || held !== pending) return;
+      moveFrame = requestAnimationFrame(() => {
+        moveFrame = requestAnimationFrame(() => {
+          moveFrame = 0;
+          if (held === pending) flush();
+        });
+      });
+    }, { once: true });
   };
 
   // Stationary 1-Overlay-Per-Monitor handoff: instantly activate/sleep this monitor's avatar with zero window moves!
@@ -811,7 +849,7 @@
   };
 
   window.__roamieHost = (m) => {
-    if (monActive || m.kind === 'hands' || (m.kind === 'agent' && m.e?.type === 'draw')) Roamie.wake?.(); // inactive monitors stay asleep on passive broadcasts
+    if (!document.hidden && (monActive || m.kind === 'hands' || (m.kind === 'agent' && m.e?.type === 'draw'))) Roamie.wake?.(); // inactive monitors stay asleep on passive broadcasts
     if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on dedicated audio overlay, even while cursor changes screens
     if (m.kind === 'beat_go') { Roamie.ink?.beatGo?.(m); return; }
     if (m.kind === 'volume') { Roamie.voiceOut?.setVolume(m.v); if (Roamie.sfx) Roamie.sfx.volume = m.v; return; }
@@ -820,7 +858,7 @@
       if (Number.isFinite(m.seq)) lastVoiceSeq = m.seq;
       externalSpeaking = !!m.speaking;
       if (monActive) {
-        if (externalSpeaking) captionBar.setState('JARVIS speaking… (say anything or press Esc to interrupt)', 'speaking');
+        if (externalSpeaking) captionBar.setState('JARVIS speaking… (Esc to interrupt)', 'speaking');
         else if (!responding && !hearing) captionBar.done('Ready — Listening for "Hey JARVIS"');
       }
       return;
@@ -828,7 +866,7 @@
     if (m.kind === 'tts_state') {
       externalSpeaking = !!m.speaking;
       if (monActive) {
-        if (externalSpeaking) captionBar.setState('JARVIS speaking… (say anything or press Esc to interrupt)', 'speaking');
+        if (externalSpeaking) captionBar.setState('JARVIS speaking… (Esc to interrupt)', 'speaking');
         else if (!responding && !hearing) captionBar.done('Ready — Listening for "Hey JARVIS"');
       }
       return;
@@ -1112,6 +1150,29 @@
   const ready = () => {
     const a = getAgent();
     if (!a) return setTimeout(ready, 150);
+    // Give core.js a reusable frame signature only for a stationary, passive hologram.
+    // Its existing gone/nap path owns sleep. Never slow a drag, voice, handoff or drawing.
+    const avatar = Roamie.tiles?.find(t => t.creature?.agent === a)?.creature;
+    if (avatar?.prepare && Roamie.jarvisHolo) {
+      const prepare = avatar.prepare;
+      let quietSince = null, lastX, lastY;
+      avatar.prepare = function (env) {
+        const rect = prepare.call(this, env);
+        const { x, y, dragging, speed } = this.mover;
+        const moved = x !== lastX || y !== lastY;
+        lastX = x; lastY = y;
+        if (!rect || this.look !== 'jarvis' || a.presence !== 'shown' || a.busy || a.pen?.held
+            || !Roamie.jarvisHolo.passive || moved || dragging || speed > 1 || responding || hearing || externalSpeaking
+            || handsBusy || Roamie.ink?.playing || ask || paletteOpen) {
+          quietSince = null;
+          return rect;
+        }
+        const t = performance.now();
+        quietSince ??= t;
+        if (t - quietSince > 600) rect.sig = 'standby-' + (env.reduced ? 0 : Math.floor(t / 64));
+        return rect;
+      };
+    }
     a.setAuto(true);
     a.hide({ instant: true });
     send({ type: 'ui_ready', secondary: !monActive });

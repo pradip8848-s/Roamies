@@ -3,6 +3,7 @@
 // Zero external npm dependencies (uses Node 22/24 native fetch, os, crypto).
 // Explicitly EXCLUDES retired/non-free tiers (GitHub Models, Mistral API, Cerebras).
 import os from 'node:os';
+import { redactSensitiveOutput } from './jarvis_fastpath.mjs';
 
 export const PRIVACY_CLASS = {
   LOCAL_ONLY: 'LOCAL_ONLY',
@@ -29,7 +30,7 @@ export const EXCLUDED_PROVIDERS = new Set(['github-models', 'mistral', 'cerebras
 // Hardware-calibrated local Ollama Vulkan models for 15.4 GB shared RAM / Intel Arc iGPU (weights on G:\OllamaModels).
 export const LOCAL_VULKAN_DEFAULTS = {
   modelsDir: 'G:\\OllamaModels',
-  keepAlive: '2m',
+  keepAlive: '4m',
   fastText: { id: 'qwen3:4b', minFreeMb: 2600, vision: false },
   altText: { id: 'phi4-mini', minFreeMb: 2600, vision: false },
   vision: { id: 'gemma4:e2b', minFreeMb: 3400, vision: true },
@@ -66,7 +67,7 @@ export const CASCADE_TIERS = {
 };
 
 // Sacred Rule 4 — deterministic zero-LLM sensitivity classifier (AU banking/PII, KOI personal, Cleaning invoices/clients)
-const SENSITIVE_TEXT_RE = /\b(?:\/private|local\s+only|tfn|tax\s+file|abn\b|bsb\b|medicare|passport|visa\s+number|commbank|netbank|westpac|anz\s+bank|nab\s+bank|mygov|ato\.gov|bank\s+account|bank\s+statement|credit\s+card|password|secret\s+key|client\s+invoice|cleaning\s+invoice|cleaning\s+client|payroll|superannuation|koi\s+student\s+id|student\s+number)\b/i;
+const SENSITIVE_TEXT_RE = /\b(?:\/private|local\s+only|tfn|tax\s+file|abn\b|bsb\b|medicare|passport|visa\s+number|commbank|netbank|westpac|anz(?:\s+bank|\.com\.au)|nab(?:\s+bank|\.com\.au)|my\.?gov|ato\.gov|bitwarden|1password|keepass|lastpass|dashlane|bank\s+account|bank\s+statement|credit\s+card|password|secret\s+key|client\s+invoice|cleaning\s+invoice|cleaning\s+client|payroll|superannuation|koi\s+student\s+id|student\s+number)\b/i;
 const SENSITIVE_TOOL_RE = /^(?:jarvis_finance_|jarvis_generate_document)/;
 const SENSITIVE_PATH_RE = /(?:invoice|cleaning|finance|tax|bank|passport|visa|resume|personal|payroll|client[-_]?list)/i;
 const VISUAL_INTENT_RE = /\b(?:screenshot|look\s+at\s+(?:my\s+)?screen|what(?:'s| is)\s+on\s+(?:my\s+)?screen|see\s+(?:this|my)\s+(?:photo|image|screen)|read\s+(?:this|the)\s+image|circle|highlight\s+on\s+screen)\b/i;
@@ -86,6 +87,7 @@ export function scrubAuPii(text) {
 /** Deterministic Sacred Rule 4 sensitivity check for prompts, tool names, memory categories, or file paths. */
 export function classifySensitivity({ text = '', toolName = '', filePath = '', memoryCategory = '', sessionLatch = false } = {}) {
   if (sessionLatch) return { sensitive: true, reason: 'session_privacy_latch' };
+  if (scrubAuPii(redactSensitiveOutput(text)) !== String(text ?? '')) return { sensitive: true, reason: 'secret' };
   if (SENSITIVE_TEXT_RE.test(String(text))) return { sensitive: true, reason: 'sensitive_prompt_pattern' };
   if (SENSITIVE_TOOL_RE.test(String(toolName))) return { sensitive: true, reason: 'sensitive_tool' };
   if (filePath && SENSITIVE_PATH_RE.test(String(filePath))) return { sensitive: true, reason: 'sensitive_file_path' };
@@ -110,6 +112,48 @@ export const LOCAL_ENGINE_ENDPOINTS = [
   { id: 'lmstudio', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234', probeUrl: 'http://127.0.0.1:1234/v1/models', apiBase: 'http://127.0.0.1:1234/v1' },
   { id: 'llamacpp', name: 'llama.cpp Server', baseUrl: 'http://127.0.0.1:8080', probeUrl: 'http://127.0.0.1:8080/v1/models', apiBase: 'http://127.0.0.1:8080/v1' },
 ];
+
+export const LOCAL_RAM_FLOOR_MB = Math.ceil(2.2 * 1024);
+export const PRIVATE_RAM_WARNING = 'Privacy Guard (Sacred Rule 4) paused this private request because less than 2.2 GB of RAM is free. No cloud model was used. Free some memory and try again.';
+export const lowLocalMemory = (freeMb = os.freemem() / 1048576) => freeMb < LOCAL_RAM_FLOOR_MB;
+
+// One unreferenced timer per model actually used. Chat, local vision and agents can overlap.
+export function createLocalIdleManager({ idleMs = 4 * 60_000, fetchImpl = fetch,
+  schedule = setTimeout, cancel = clearTimeout, onFailure = () => {} } = {}) {
+  const active = new Map();
+  return function beginLocal(engine, model) {
+    if (!model || !['ollama', 'lmstudio'].includes(engine)) return () => {};
+    const key = engine + ':' + model;
+    const entry = active.get(key) || { users: 0, timer: null };
+    active.set(key, entry);
+    if (entry.timer != null) cancel(entry.timer);
+    entry.timer = null;
+    entry.users++;
+    let finished = false;
+    return () => {
+      if (finished) return;
+      finished = true;
+      if (--entry.users) return;
+      const timer = schedule(async () => {
+        if (entry.timer !== timer || entry.users || active.get(key) !== entry) return;
+        active.delete(key);
+        const ollama = engine === 'ollama';
+        const url = ollama ? 'http://127.0.0.1:11434/api/generate' : 'http://127.0.0.1:1234/api/v1/models/unload';
+        try {
+          const res = await fetchImpl(url, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(ollama ? { model, keep_alive: 0, stream: false } : { instance_id: model }),
+          });
+          await res.body?.cancel();
+          if (!res.ok) onFailure(engine, res.status);
+        } catch { onFailure(engine, 'unavailable'); }
+      }, idleMs);
+      entry.timer = timer;
+      timer.unref?.();
+    };
+  };
+}
 
 /**
  * Probe local OpenAI-compatible inference engines (Ollama, LM Studio, llama.cpp) in parallel.
@@ -152,12 +196,12 @@ const BACKOFF_LADDER_MS = [30_000, 60_000, 120_000, 300_000, 900_000, 1_800_000]
  * - Strict Sacred Rule 4 Privacy Fail-Closed enforcement (zero silent downgrade to NON_ZDR_FREE)
  */
 export function createJarvisRouter({
+  beginLocal = null,
   getKey = async () => null,
-  getFreeRamMb = () => Math.round(os.freemem() / (1024 * 1024)),
+  getFreeRamMb = () => os.freemem() / (1024 * 1024),
   isOllamaReachable = async () => false,
   getActiveLocalEngine = null,
   getHybridMode = () => 'auto_hybrid',
-  allowZdrCloudForSensitive = () => true,
   allowPaidBurst = () => true,
   zdrProviders = new Set(['anthropic', 'openai', 'muse']),
   now = () => Date.now(),
@@ -236,6 +280,9 @@ export function createJarvisRouter({
     }
 
     const freeMb = getFreeRamMb();
+    if (sens && lowLocalMemory(freeMb)) {
+      return { ok: false, tier: chosenTier, hybridMode: mode, sensitive: true, eligible: [], skipped: [], error: PRIVATE_RAM_WARNING };
+    }
     const activeLocal = typeof getActiveLocalEngine === 'function'
       ? await Promise.resolve(getActiveLocalEngine()).catch(() => null)
       : null;
@@ -254,16 +301,18 @@ export function createJarvisRouter({
         skipped.push({ ...hop, reason: 'local_only_mode' });
         continue;
       }
-      if (sens) {
-        const allowed = pClass === PRIVACY_CLASS.LOCAL_ONLY || (allowZdrCloudForSensitive() && pClass === PRIVACY_CLASS.ZDR_CLOUD);
-        if (!allowed) {
-          skipped.push({ ...hop, reason: 'privacy_blocked_non_zdr' });
-          continue;
-        }
+      if (sens && pClass !== PRIVACY_CLASS.LOCAL_ONLY) {
+        skipped.push({ ...hop, reason: 'privacy_local_only' });
+        continue;
       }
       if (hop.provider === 'local') {
         if (!ollamaUp) {
           skipped.push({ ...hop, reason: 'ollama_offline' });
+          continue;
+        }
+        const need = hop.minFreeMb || LOCAL_RAM_FLOOR_MB;
+        if (lowLocalMemory(freeMb) || freeMb < need) {
+          skipped.push({ ...hop, reason: 'low_ram_' + freeMb + 'mb_need_' + need + 'mb' });
           continue;
         }
         if (activeLocal?.apiBase) {
@@ -276,11 +325,6 @@ export function createJarvisRouter({
             endpoint: `${String(activeLocal.apiBase).replace(/\/$/, '')}/chat/completions`,
             localEngineId: activeLocal.id || 'ollama',
           });
-          continue;
-        }
-        const need = hop.minFreeMb || 2600;
-        if (freeMb < need) {
-          skipped.push({ ...hop, reason: `low_ram_${freeMb}mb_need_${need}mb` });
           continue;
         }
       } else if (hop.secret) {
@@ -307,7 +351,7 @@ export function createJarvisRouter({
         sensitive: true,
         eligible: [],
         skipped,
-        error: 'Privacy Guard (Sacred Rule 4): This involves private finance/KOI/cleaning data, so I will not send it to a free cloud tier. Start local Ollama (or enable a Zero-Data-Retention API) and try again.',
+        error: 'Privacy Guard (Sacred Rule 4): Private requests require an available local model. Start a local model and try again.',
       };
     }
     if (mode === 'local_only' && eligible.length === 0) {
@@ -341,6 +385,7 @@ export function createJarvisRouter({
 
     for (const hop of plan.eligible.slice(0, 5)) {
       if (!hop.endpoint) continue;
+      const finishLocal = hop.provider === 'local' ? beginLocal?.(hop.localEngineId || 'ollama', hop.model) : null;
       try {
         const key = hop.secret ? (await getKey(hop.secret).catch(() => null))?.trim() : null;
         const headers = { 'Content-Type': 'application/json' };
@@ -377,6 +422,8 @@ export function createJarvisRouter({
         }
       } catch {
         recordFailure(hop.provider, hop.model, 'down');
+      } finally {
+        finishLocal?.();
       }
     }
     return { ok: false, text: 'Vision bridge could not reach any free/local vision model right now.' };

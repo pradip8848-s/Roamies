@@ -49,6 +49,8 @@ const FIRST = [
   'agentrun.test.mjs',
   'agenthome.test.mjs',
   'whatsnew.test.mjs',
+  'jarvis_build12_screen.test.mjs',
+  'jarvis_build12_integration.test.mjs',
 ];
 const all = readdirSync(dir).filter((f) => f.endsWith('.test.mjs'));
 const order = [...FIRST.filter((f) => all.includes(f)), ...all.filter((f) => !FIRST.includes(f)).sort()];

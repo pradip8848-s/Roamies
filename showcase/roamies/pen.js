@@ -11,13 +11,13 @@
   const reducedMQ = matchMedia('(prefers-reduced-motion: reduce)');
   const loc = (x, y) => [x - (R.origin?.x ?? 0), y - (R.origin?.y ?? 0)];
   const dpr = () => Math.min(1.5, window.devicePixelRatio || 1);
-  let cv = null, ctx = null, raf = 0, cur = null, fitFn = null;
+  let wake = 0, cv = null, ctx = null, raf = 0, cur = null, fitFn = null;
   const strokes = [];
 
   function freeCanvas() {
     if (!cv) return;
     if (fitFn) { removeEventListener('resize', fitFn); fitFn = null; }
-    cv.width = 1; cv.height = 1;
+    cv.width = 0; cv.height = 0;
     cv.remove();
     cv = null; ctx = null;
   }
@@ -34,7 +34,7 @@
       const d = dpr();
       cv.width = Math.round(innerWidth * d);
       cv.height = Math.round(innerHeight * d);
-      paint();
+      redraw();
     };
     addEventListener('resize', fitFn);
     fitFn();
@@ -50,6 +50,9 @@
   }
 
   function paint() {
+    raf = 0;
+    if (document.hidden) return;
+    let next = Infinity;
     if (!ctx) return;
     const d = dpr(), t = performance.now();
     ctx.setTransform(d, 0, 0, d, 0, 0);
@@ -58,13 +61,18 @@
     let moving = false;
     for (let i = strokes.length - 1; i >= 0; i--) {
       const s = strokes[i];
-      if (s.createdAt && t - s.createdAt > 30_000 && s.fadeAt == null) fade(s, 350);
+      if (s.fadeAt == null && t >= s.createdAt + 30_000) {
+        if (cur === s) cur = null;
+        fade(s, 350);
+      }
+      if (s.fadeAt == null) next = Math.min(next, s.createdAt + 30_000);
       let a = s.closed ? 1 : 0.55;
       if (s.fadeAt != null) {
         const k = (t - s.fadeAt) / s.fadeMs;
         if (k >= 1) { strokes.splice(i, 1); continue; }
         if (k > 0) a *= 1 - k;
-        moving = true;
+        if (k >= 0) moving = true;
+        else next = Math.min(next, s.fadeAt);
       }
       let halo = 8;
       if (s.pulseAt != null) {
@@ -81,14 +89,24 @@
     }
     ctx.globalAlpha = 1;
     raf = moving ? requestAnimationFrame(paint) : 0;
-    if (!moving && strokes.length === 0 && !cur) freeCanvas();
+    if (!strokes.length) freeCanvas();
+    else if (!moving && Number.isFinite(next)) wake = setTimeout(redraw, Math.max(1, next - t));
   }
-  const redraw = () => { if (!raf) raf = requestAnimationFrame(paint); };
+  const redraw = () => {
+    clearTimeout(wake);
+    if (!document.hidden && !raf && strokes.length) raf = requestAnimationFrame(paint);
+  };
+  document.addEventListener?.('visibilitychange', () => {
+    if (document.hidden) {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0; clearTimeout(wake); freeCanvas();
+    } else if (strokes.length) canvas();
+  });
   const fade = (s, ms, after = 0) => { s.fadeAt = performance.now() + after; s.fadeMs = reducedMQ.matches ? 120 : ms; };
 
   R.pen = (m) => {
     if (m.ev === 'start') {
-      canvas();
+      if (!document.hidden) canvas();
       while (strokes.length >= 24) strokes.shift();
       cur = { pts: [loc(m.x, m.y)], closed: false, createdAt: performance.now() };
       strokes.push(cur);
@@ -96,7 +114,7 @@
       cur.pts.push(loc(m.x, m.y));
     } else if (m.ev === 'snap' && cur) {
       // Closed into the loop that starts at `from`; what came before it (the run-up) goes.
-      cur.pts = cur.pts.slice(m.from); cur.pts.push(cur.pts[0]);
+      cur.pts = cur.pts.slice(Math.max(0, Math.min(m.from || 0, cur.pts.length - 1))); cur.pts.push(cur.pts[0]);
       cur.closed = true;
       if (!reducedMQ.matches) cur.pulseAt = performance.now();
       R.sfx?.play('tick');

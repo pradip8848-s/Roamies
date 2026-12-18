@@ -17,6 +17,7 @@ import { addCommitment, forgetFact, getCommitment, parseDue, parseRepeat, repeat
 import { snoozeTarget, snoozeUntil } from './snooze.mjs';
 import { addJob, getJob, jobsText, removeJob, updateJob } from './jobs.mjs';
 import { deleteSkill, fetchSkills, installSkill, listSkills, readSkill, readSkillFile, saveSkill, screenSkill, skillFiles } from './skills.mjs';
+import { edgeSnapshot, protectedScreen, screenText, screenUrl, SCREEN_BLOCK, wrapUntrustedText } from './jarvis_browser_tools.mjs';
 import { createJarvisTools } from './jarvis_tools.mjs';
 
 const HOME = os.homedir();
@@ -380,11 +381,206 @@ export function formatWindows(res) {
   for (const key of keys) {
     out.push(`Workspace ${key}${String(key) === String(ws) ? ' (current)' : ''}:`);
     for (const w of groups.get(key)) {
+      if (protectedScreen(w)) { out.push('  [Protected window]'); continue; }
       const fs = w.fullscreen === 2 ? '  (fullscreen)' : w.fullscreen ? '  (maximized)' : '';
       out.push(`  window:${w.id}  ${w.app}${w.title ? ` — ${w.title}` : ''}${fs}${w.floating ? '  (floating)' : ''}${w.frontApp ? '  (frontmost app)' : ''}`);
     }
   }
-  return out.join('\n') || 'No windows open.';
+  return screenText(out.join('\n')) || 'No windows open.';
+}
+
+const EDGE = /^(?:microsoft edge|msedge|edge)(?:\.exe)?$/i;
+const WIN_BROWSER = /^(?:browser|google chrome|chrome|msedge|microsoft edge|edge|brave(?: browser)?|(?:mozilla )?firefox|opera|vivaldi|chromium|arc|zen|librewolf|waterfox|floorp|thorium)(?:\.exe)?$/i;
+const overlaps = ([x,y,w,h], [a,b,c,d]) => Math.max(0, Math.min(x+w,a+c)-Math.max(x,a))
+  * Math.max(0, Math.min(y+h,b+d)-Math.max(y,b));
+const rect = b => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[2] > 0 && b[3] > 0;
+const blocked = () => { throw new Error(SCREEN_BLOCK); };
+const screenSpec = t => t === 'front' || t.startsWith('window:') ? t : 'app:' + t;
+
+export function monitorFor(win, monitors) {
+  if (!rect(win?.boundsPx)) return null;
+  let best = null, area = 0;
+  for (const m of monitors || []) {
+    if (!rect(m.boundsPx)) continue;
+    const n = overlaps(win.boundsPx, m.boundsPx);
+    if (n > area || (n === area && n && m.primary)) { best = m; area = n; }
+  }
+  return best;
+}
+
+async function checkedWindow(hands, spec, bridge, win = null) {
+  if (protectedScreen({ title: spec })) blocked();
+  win ??= (await hands('locate', spec)).window;
+  if (win?.id == null || !win.app || protectedScreen(win)) blocked();
+  if (!WIN_BROWSER.test(win.app) && !WIN_BROWSER.test(win.exe)) return win;
+  // The native address bar belongs only to the foreground HWND.
+  if (spec !== 'front' && (await hands('locate', 'front')).window?.id !== win.id) blocked();
+  const front = await hands('front');
+  if (front.app !== win.app || protectedScreen(front)) blocked();
+  const status = EDGE.test(front.exe || win.app) && bridge?.status?.();
+  const tab = status?.connected && !status.paused ? status.activeTab : null;
+  if (tab && protectedScreen(tab)) blocked();
+  const url = front.url || (tab?.title && win.title?.includes(tab.title) ? tab.url : '');
+  if (!screenUrl(url)) blocked();
+  if (tab?.url && new URL(tab.url).hostname !== new URL(url).hostname) blocked();
+  return { ...win, url };
+}
+
+// The native user-initiated area picker freezes the virtual desktop before the drag.
+export async function checkSelection(hands, bridge) {
+  const { windows } = await hands('windows');
+  if (!windows?.length || windows.length >= 30) blocked();
+  for (const win of windows) {
+    if (protectedScreen(win)) blocked();
+    if (WIN_BROWSER.test(win.app)) await checkedWindow(hands, 'window:' + win.id, bridge, win);
+  }
+}
+
+// PrintWindow can fall back to copying the visible rectangle. Check overlapping windows too.
+export async function captureScope(hands, target, bridge) {
+  const t = ['screen', 'screen:all', 'screen:front'].includes(target) ? 'screen:front' : target;
+  const list = await hands('windows');
+  const windows = list.windows || (list.window ? [list.window] : []);
+  if (!windows.length) blocked();
+  let win, boundsPx, spec;
+  if (t.startsWith('screen:')) {
+    if (windows.length >= 30) blocked(); // native enumeration is capped
+    if (!/^screen:(?:front|[1-9]\d*)$/.test(t)) blocked();
+    const monitor = await hands('locate', t);
+    if (!monitor.monitorId || !rect(monitor.boundsPx)) blocked();
+    boundsPx = monitor.boundsPx;
+    spec = 'screen:' + monitor.monitorId;
+  } else {
+    const named = windows.filter(w => w.app?.toLowerCase() === t.toLowerCase());
+    win = await checkedWindow(hands, screenSpec(t), bridge, named.length === 1 ? named[0] : null);
+    boundsPx = win.boundsPx;
+    spec = 'window:' + win.id;
+  }
+  // hands-win enumerates front to back. Only windows above a pinned HWND can obscure it.
+  const index = win ? windows.findIndex(w => w.id === win.id) : windows.length;
+  if (index < 0) blocked();
+  for (const w of windows.slice(0, index)) {
+    if (rect(boundsPx) && rect(w.boundsPx) && !overlaps(boundsPx, w.boundsPx)) continue;
+    if (protectedScreen(w) || WIN_BROWSER.test(w.app)) await checkedWindow(hands, 'window:' + w.id, bridge, w);
+  }
+  return { spec, win, boundsPx };
+}
+
+// hands-win's ocr-find needs a known search term. Read all lines from the same window JPEG
+// with the inbox WinRT engine, on demand only. No desktop API, network call or resident worker.
+const OCR_PS = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$task = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation?1'
+} | Select-Object -First 1
+function Wait-WinRtOperation($operation, [Type]$type) {
+  $task.MakeGenericMethod($type).Invoke($null, @($operation)).GetAwaiter().GetResult()
+}
+$file = Wait-WinRtOperation ([Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]::GetFileFromPathAsync($env:JARVIS_OCR_FILE)) ([Windows.Storage.StorageFile])
+$stream = Wait-WinRtOperation ($file.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType,Windows.Storage.Streams,ContentType=WindowsRuntime])
+try {
+  $decoder = Wait-WinRtOperation ([Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $bitmap = Wait-WinRtOperation ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime])
+  $engine = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]::TryCreateFromUserProfileLanguages()
+  $result = Wait-WinRtOperation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime])
+  $lines = @(foreach ($line in $result.Lines) {
+    $box = $line.Words | ForEach-Object { $_.BoundingRect } | Select-Object -First 1
+    @{ text=$line.Text; x=$box.X / $bitmap.PixelWidth; y=$box.Y / $bitmap.PixelHeight }
+  })
+  ConvertTo-Json -InputObject $lines -Compress
+} finally { $stream.Dispose() }
+`;
+export async function windowOcr(file) {
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OCR_PS, 'utf16le').toString('base64')],
+    { timeout: 4000, env: { ...process.env, JARVIS_OCR_FILE: file } });
+  if (r.err) return [];
+  try { return JSON.parse(r.stdout.trim()).slice(0, 160); } catch { return []; }
+}
+
+const asLines = value => Array.isArray(value) ? value : value ? [String(value)] : [];
+const keyOf = text => String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+const sensitiveField = /\b(?:password|secret|pin|otp|passcode|verification code|api[ _-]?key|token|cvv|card number)\b/i;
+function safeControls(controls) {
+  return (controls || []).map(c => ({ ...c, value: c.protected || sensitiveField.test(c.label) ? '' : screenText(c.value), label: screenText(c.label) }));
+}
+
+export function screenSummary(win, monitor, ui, lines = [], page = null) {
+  const head = [win.app + (win.title ? ' — ' + screenText(win.title) : ''), 'window:' + win.id,
+    monitor && 'monitor ' + monitor.id + ' (' + monitor.scale + 'x)',
+    rect(win.bounds) && 'bounds ' + JSON.stringify(win.bounds),
+    rect(win.boundsPx) && 'boundsPx ' + JSON.stringify(win.boundsPx), screenUrl(win.url)].filter(Boolean);
+  const seen = new Set(), rows = [], extra = [];
+  const controls = safeControls(ui.controls);
+  for (const c of controls.filter(c => !c.offscreen)) {
+    const [x, y] = c.bounds || [Infinity, Infinity];
+    rows.push({ x, y, text: controlList([c]) });
+    for (const s of [c.label, c.value]) if (s) seen.add(keyOf(s));
+  }
+  const [x,y,w,h] = win.bounds || [];
+  const unique = t => {
+    const key = keyOf(t);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
+  for (const line of lines) if (unique(line.text)) {
+    rows.push({ x: x + w * line.x, y: y + h * line.y, text: line.text });
+  }
+  rows.sort((a,b) => Math.round(a.y / 5) - Math.round(b.y / 5) || a.x - b.x);
+  // Native scan_text is already in reading order, but has no coordinates.
+  const text = [...asLines(ui.texts), ...(page?.text || '').split('\n')].filter(unique);
+  if (page?.refs.length) extra.push('Edge tab ' + page.tabId + ' refs: ' + page.refs.join(' | '));
+  if (text.length) extra.push('Text: ' + text.join(' | '));
+  const off = controls.filter(c => c.offscreen).slice(0, 15);
+  if (off.length) extra.push(controlList(off));
+  const more = asLines(ui.elsewhere).filter(unique);
+  if (more.length) extra.push('Offscreen: ' + more.join(' | '));
+  return screenText(head.join(' | ') + '\n' + [rows.map(r => r.text).join('\n'), ...extra].join('\n')).slice(0, 14000);
+}
+
+const visualRequest = /\b(?:layout|images?|charts?|graphs?|canvas|colou?rs?|photos?|diagrams?|pictures?|icons?|visuals?|look like)\b/i;
+const sparse = text => keyOf(text).length < 48;
+const changed = (a,b) => a.id !== b?.id || a.app !== b.app || a.title !== b.title
+  || (a.url || '') !== (b.url || '') || String(a.boundsPx) !== String(b.boundsPx);
+
+export async function inspectScreen({ hands, bridge, target, question, capture }) {
+  const spec = screenSpec(target);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const win = await checkedWindow(hands, spec, bridge);
+    const pinned = 'window:' + win.id;
+    const [ui, displays, page] = await Promise.all([
+      hands('ui', pinned), hands('monitors'),
+      EDGE.test(win.app) ? edgeSnapshot(bridge, win.url).catch(e => {
+        if (e.message === SCREEN_BLOCK) throw e;
+        return null;
+      }) : null,
+    ]);
+    if (protectedScreen(ui.window)) blocked();
+    if (changed(win, { ...ui.window, url: win.url })) continue;
+    const monitor = monitorFor(win, displays.monitors);
+    const visible = [...new Set([...asLines(ui.texts), page?.text || ''])].join(' ');
+    const visual = visualRequest.test(question);
+    let lines = [], vision = '';
+    if (visual || sparse(visible)) {
+      if (changed(win, await checkedWindow(hands, spec, bridge))) continue;
+      const shot = await capture(pinned, win).catch(err => {
+        if (err.message === SCREEN_BLOCK) throw err;
+        return null;
+      });
+      if (!shot) vision = 'Window image unavailable.';
+      else {
+        lines = shot.lines;
+        if (visual || sparse(visible + lines.map(l => l.text).join(' '))) vision = await shot.describe();
+      }
+    }
+    const latest = await checkedWindow(hands, spec, bridge);
+    if (changed(win, latest)) continue;
+    const text = screenSummary(win, monitor, ui, lines, page);
+    return { win, monitorId: monitor?.id, controls: ui.controls || [], text: text + (vision ? '\n' + screenText(vision) : '') };
+  }
+  throw new Error('The active window changed during inspection. Please hold it steady and retry.');
 }
 
 function controlList(controls, texts = []) {
@@ -416,6 +612,68 @@ export const imageBlock = async (file, mediaType) => {
   return { type: 'image', mediaType, data };
 };
 
+// Select from the registered tools, preserving schemas, permission checks and provider order.
+const CORE = ['open', 'read_window', 'remember_commitment', 'show_list', 'draw'];
+const INTENTS = [
+  ['edge', /\b(?:edge|browser|websites?|webpages?|tabs?|bookmarks?|browsing history|youtube|moodle|web page|this page|downloads?|autofill|video|playback)\b|https?:\/\//i,
+    'edge_list_tabs edge_manage_tabs edge_read_page edge_act edge_media edge_workflow edge_screenshot edge_history_bookmarks'],
+  ['desktop_act', /\b(?:desktop|windows?|monitors?|displays?|screens?|screenshots?|snap|tile|workspace|click|drag|scroll|hover|press|fill|type into|maximi[sz]e|minimi[sz]e|resize|switch apps?)\b/i,
+    'act_in_app window_control pointer_drag take_screenshot list_windows desktop_snapshot'],
+  ['files_shell', /\b(?:files?|folders?|director(?:y|ies)|paths?|terminal|shell|powershell|commands?|scripts?|cmd|git|npm|cargo|python|repository|repo|codebase|compile|run tests?|save as)\b|\b[a-z]:[\\/]|(?:^|\s)[.~]?\/\w|\.(?:txt|md|csv|js|mjs|ts|py|rs|json|ps1|log|pdf|docx|xlsx)\b/i,
+    'read_file write_file list_files search_files run_command'],
+  ['skills_jobs_mcp', /\b(?:skills?|jobs?|schedul\w*|automations?|every (?:day|week|month|morning)|mcp|connect\w*|integrations?|gmail|calendar|slack|notion|linear)\b/i,
+    'schedule_job list_jobs update_job use_skill install_skill save_skill forget_skill connection_tools use_connection add_connection remove_connection'],
+  ['web', /\b(?:web search|search (?:the )?(?:internet|web)|look up|research|online|sources?|latest|news|weather|forecast|prices?|web fetch|google)\b/i,
+    'web_search web_fetch'],
+  ['agents', /\b(?:agents?|delegate|subagents?|background task|hand off|parallel)\b/i,
+    'send_agent answer_agent tell_agent stop_agent agent_report plan_steps'],
+  ['memory', /\b(?:remember|forget|recall|memories|memory|reminders?|commitments?|snooze|to-?dos?|tasks?|my list)\b/i,
+    'list_commitments update_commitment snooze_reminder forget_fact jarvis_remember jarvis_recall jarvis_forget'],
+  ['finance', /\b(?:bills?|expenses?|spent|income|split|budget|finance|payments?|paid|balance)\b/i,
+    'jarvis_finance_bill jarvis_finance_record jarvis_finance_summary jarvis_finance_split'],
+  ['documents', /\b(?:documents?|reports?|spreadsheet|pdf|docx|xlsx|slides?|index|rag|notes|knowledge base)\b/i,
+    'jarvis_generate_document jarvis_rag_index jarvis_rag_search'],
+].map(([name, pattern, names]) => ({ name, pattern, tools: names.split(' ') }));
+const IMAGE_TOOLS = new Set(['take_screenshot', 'edge_screenshot', 'see_photo']);
+
+export const isScreenInspection = text => /\b(?:what(?:['\u2019]s| is) on (?:my |the )?(?:screen|page|tab)|(?:explain|read|describe|summari[sz]e|why|what)\b.{0,48}\b(?:this|current|active|my|the) (?:screen|window|error|page|tab|site|video|article|slide|lecture|post|email|doc|form|assignment|chart|image|canvas))\b/i.test(text);
+
+export function selectTurnTools(all, words, { images = false, previous = [], front = null } = {}) {
+  const text = String(words || '').slice(0, 8192);
+  const groups = INTENTS.filter(g => g.pattern.test(text));
+  // Browser clicks, forms and scrolling stay inside Edge unless OS controls were requested too.
+  if (groups[0]?.name === 'edge' && groups[1]?.name === 'desktop_act'
+      && !/\b(?:desktop|monitors?|displays?|snap|tile|workspace|resize|switch apps?|other window)\b/i.test(text)) {
+    groups.splice(1, 1);
+  }
+  const names = new Set(CORE);
+  if (isScreenInspection(text)) {
+    if (EDGE.test(front?.exe) || EDGE.test(front?.app)) names.add('edge_read_page');
+    if (images) names.add('take_screenshot');
+  }
+  for (const group of groups) {
+    for (const name of group.tools) {
+      if (group.name === 'skills_jobs_mcp') {
+        if (name.includes('skill') && !/\bskills?\b/i.test(text)) continue;
+        if (name.includes('job') && !/\b(?:jobs?|schedul\w*|automations?|every)\b/i.test(text)) continue;
+        if (name.includes('connection') && !/\b(?:mcp|connect\w*|integrations?|gmail|calendar|slack|notion|linear)\b/i.test(text)) continue;
+      }
+      names.add(name);
+    }
+  }
+  if (/\b(?:photo|image|picture|diagram|label)\b/i.test(text)) names.add('see_photo');
+  if (/\b(?:pin|avatar|companion)\b/i.test(text)) names.add('pin_avatar');
+  if (/\b(?:focus|pomodoro)\b/i.test(text)) { names.add('start_focus'); names.add('stop_focus'); }
+  if (/\b(?:jarvis|roamies|hotkeys?|settings|shortcuts?)\b/i.test(text)) names.add('about_roamies');
+  if (/\b(?:recipe|workflow)\b/i.test(text)) names.add('jarvis_recipe');
+  if (/\b(?:plan|steps|checklist)\b/i.test(text)) names.add('plan_steps');
+  if (/\b(?:connect|install skill)\b/i.test(text)) names.add('web_search');
+  if (!groups.length && /^(?:yes|continue|go ahead|do it|retry|next|again|now |also |then |that |it )/i.test(text.trim())) {
+    for (const t of previous) names.add(t.name);
+  }
+  return all.filter(t => (images === true || !IMAGE_TOOLS.has(t.name)) && (groups.length > 2 || names.has(t.name)));
+}
+
 // deps: what the tools need from the app (settings, overlay, input bubble, menu). State lives per instance.
 const BROWSERS = /^(browser|safari|google chrome|chrome|arc|firefox|microsoft edge|edge|brave browser|brave|opera|vivaldi)$/i;
 const ADDRESS = /^(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i;
@@ -435,6 +693,9 @@ export function typedAddress(target, steps) {
 // fragments are dropped (they can hold tokens), and long titles are cut.
 export function frontLine(f, who = 'The user') {
   if (!f?.app) return '';
+  if (WIN_BROWSER.test(f.app) && !screenUrl(f.url)) return SCREEN_BLOCK;
+  if (protectedScreen({ ...f, url: /^https?:/i.test(f.url) ? f.url : '' })) return SCREEN_BLOCK;
+  f = { ...f, title: screenText(f.title), app: screenText(f.app), url: screenUrl(f.url) };
   const cut = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
   let url = '';
   try { if (f.url) { const u = new URL(f.url); url = /^https?:$/.test(u.protocol) ? cut(u.host + u.pathname.replace(/\/$/, ''), 120) : ''; } } catch { /* not a URL */ }
@@ -501,7 +762,11 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const where = workdir === HOME ? "the user's home folder" : `its working folder (${workdir})`;
   let axNudged = 0;
   let lastShot = null; // how the latest screenshot's pixels map to screen points (see pointing.mjs)
-  let lastRead = null; // { win, controls } from the latest read_window, to catch ids that went stale
+  let lastRead = null;
+  const windows = process.platform === 'win32';
+  const rememberWindow = (win, controls, monitorId) => {
+    lastRead = { win: win.id, app: win.app, title: win.title, url: win.url, monitorId, at: Date.now(), controls, turn };
+  };
   // Bumped for every new request: what was seen before it may be another page, tab or app by now.
   let turn = 0;
   // Risky clicks the user allowed this request, as "app|kind": one Allow covers that kind in that app until the next request.
@@ -519,11 +784,13 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   // The control that read_window listed at this id, wherever it is now.
   async function liveControls(spec) {
     // Only the controls: the page's text isn't needed to re-find ids.
-    const fresh = await hands('ui', spec, 'controls');
+    const current = windows ? await checkedWindow(hands, spec, jarvis?.edgeBridge) : null;
+    const fresh = await hands('ui', current ? 'window:' + current.id : spec, 'controls');
+    if (windows && protectedScreen(fresh.window)) blocked();
     const problem = readProblem(lastRead, fresh.window.id, turn);
     if (problem) throw new Error(problem);
     return (id) => {
-      const c = rematch(lastRead.controls[id - 1], fresh.controls, id);
+      const c = rematch(lastRead.controls.find(c => c.id === id), fresh.controls, id);
       if (!c) throw new Error(STALE_ID);
       return c;
     };
@@ -572,6 +839,18 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
   async function readWindow(target = 'front') {
     const t = String(target || 'front');
+    if (windows) {
+      lastRead = null;
+      taint?.mark?.('read_window');
+      const inspect = () => inspectScreen({ hands, bridge: jarvis?.edgeBridge, target: t,
+        question: jarvis?.screenQuestion?.() || '', capture: windowCapture });
+      const result = await inspect().catch(async err => {
+        if (t === 'front' || t.startsWith('window:') || !/No matching window/.test(err.message) || !(await launchApp(t, hands))) throw err;
+        return inspect();
+      });
+      rememberWindow(result.win, result.controls, result.monitorId);
+      return jarvis || own ? wrapUntrustedText(result.text) : result.text;
+    }
     const read = () => Promise.all([hands('ui', t === 'front' ? 'front' : t.startsWith('window:') ? t : `app:${t}`), hands('windows').catch(() => null)]);
     const [res, all] = await read().catch(async (err) => {
       if (t === 'front' || !/No matching window/.test(String(err?.message ?? err)) || !(await launchApp(t, hands))) throw err;
@@ -601,12 +880,33 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   }
 
   // The helper's screenshot: one window or app (even behind others), or a specific monitor/all screens; shrunk by the helper itself.
-  async function handsShot(file, t) {
+  async function handsShot(file, t, expected = null) {
+    if (!windows) return captureImage(file, t);
+    lastShot = null;
+    try {
+      const scope = await captureScope(hands, t, jarvis?.edgeBridge);
+      if (expected && changed(expected, scope.win)) blocked();
+      const image = await captureImage(file, scope.spec, scope);
+      const after = await captureScope(hands, t, jarvis?.edgeBridge);
+      if (after.spec !== scope.spec || (scope.win && changed(scope.win, after.win))
+        || String(after.boundsPx) !== String(scope.boundsPx)) blocked();
+      return image;
+    } catch (err) {
+      lastShot = null;
+      throw err;
+    } finally {
+      await fs.unlink(file).catch(() => {});
+    }
+  }
+
+  async function captureImage(file, t, scope = null) {
     const spec = t === 'screen' || t === 'front' || t.startsWith('window:') || t.startsWith('screen:') ? t : `app:${t}`;
     // Shot straight away, with nothing played on screen (the Roamie only shows a "looking" tag).
     // 1568 px is Claude's own cap; a bigger image gets shrunk again and its coordinates drift. The helper shrinks it
     // itself and says the final size; an older helper doesn't, so sips does it here.
     const res = await hands('capture', file, spec, '1568');
+    if (scope && (scope.win ? protectedScreen(res.window) || changed(scope.win, { ...res.window, url: scope.win.url })
+      : String(scope.boundsPx) !== String(res.boundsPx))) blocked();
     try { taint?.mark?.('take_screenshot'); } catch {}
     const size = Array.isArray(res.pixels) && res.pixels.length === 2 ? res.pixels : await fitImage(file);
     const bounds = res.window?.bounds ?? res.bounds;
@@ -619,8 +919,26 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
     lastShot = !size || !bounds ? null : shotFits(area, ...size) ? { ...shotMap(area, ...size, scale), bounds, boundsPx: res.window?.boundsPx ?? res.boundsPx ?? null, win: res.window?.id ?? null, turn } : { unmapped: true, turn };
     const what = res.window ? `the ${res.window.app} window${res.window.title ? ` "${res.window.title}"` : ''}` : spec.startsWith('screen:') ? `monitor (${spec})` : 'the whole screen';
     const dims = lastShot?.unmapped ? ` (it doesn't line up with the window on screen, so don't point or click by its pixels; use visible words)` : size ? shotUnits(...size, scale) : '';
-    return { content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
+    const lines = windows ? await windowOcr(file) : [];
+    return { lines, content: [{ type: 'text', text: `Screenshot of ${what}${dims}.` }, await imageBlock(file, 'image/jpeg')] };
   }
+  async function windowCapture(t, expected) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jarvis-window-'));
+    try {
+      const shot = await handsShot(path.join(dir, 'window.jpg'), t, expected);
+      const caption = screenText(shot.content[0].text);
+      const describe = async () => {
+        const result = await jarvis?.visionBridge?.inspectScreen?.({
+          imageBase64: shot.content[1].data, mimeType: 'image/jpeg', toolName: 'take_screenshot',
+        });
+        return caption + '\n' + screenText(result || 'Local vision unavailable. Screenshot kept private.');
+      };
+      return { lines: shot.lines, describe };
+    } finally {
+      await fs.rmdir(dir).catch(() => {});
+    }
+  }
+
   async function maybeBridgeImage(res, toolName) {
     const vb = jarvis?.visionBridge;
     if (!vb?.isTextOnly?.() || !Array.isArray(res?.content)) return res;
@@ -637,40 +955,16 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
 
   // target: "screen", "front" (the window you're working in), an app name ("browser", "Safari", "Figma"),
   // or "window:<id>" from list_windows. Apps that are open but hidden or minimised are brought forward.
-  async function screenshot({ target = 'screen' } = {}, ctx) {
-    const file = path.join(os.tmpdir(), `sidekick-${Date.now()}.jpg`);
-    // Windows without the helper (or when it fails on the whole screen): PowerShell's screenshot below.
-    const viaHands = CAN_RUN;
+  async function screenshot({ target = process.platform === 'win32' ? 'front' : 'screen' } = {}, ctx) {
     const t = String(target || 'screen').trim();
-    const shot = viaHands ? await handsShot(file, t).catch((e) => { if (process.platform === 'win32' && t === 'screen') return null; throw e; }) : null;
-    if (shot) return maybeBridgeImage(shot, 'take_screenshot');
-    if (process.platform === 'win32') {
-      // DPI-aware (or scaled displays capture only the top-left part), shrunk to Claude's 1568 px cap, and the
-      // file path passed by environment variable so odd characters in it can't break the script.
-      const ps = [
-        'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
-        "Add-Type -Name D -Namespace RoamiesWin -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'",
-        '[RoamiesWin.D]::SetProcessDPIAware() | Out-Null',
-        '$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
-        '$i=New-Object System.Drawing.Bitmap $b.Width,$b.Height',
-        '[System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size)',
-        '$s=[Math]::Min(1.0,1568.0/[Math]::Max($b.Width,$b.Height))',
-        '$o=New-Object System.Drawing.Bitmap ([int]($b.Width*$s)),([int]($b.Height*$s))',
-        "$g=[System.Drawing.Graphics]::FromImage($o);$g.InterpolationMode='HighQualityBicubic';$g.DrawImage($i,0,0,$o.Width,$o.Height)",
-        '$o.Save($env:ROAMIES_SHOT,[System.Drawing.Imaging.ImageFormat]::Jpeg)',
-        // Physical size, the image size and the screen's scale, so draw can turn its pixels into overlay points.
-        "Write-Output ('{0} {1} {2} {3} {4}' -f $b.Width,$b.Height,$o.Width,$o.Height,([System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX/96))",
-      ].join(';');
-      // -EncodedCommand (UTF-16LE base64): no quoting for Windows' command line to mangle.
-      const r = await run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { env: { ...process.env, ROAMIES_SHOT: file } });
-      if (r.err) throw new Error('Screen capture failed.');
-      const [pw, ph, iw, ih, sc] = r.stdout.trim().split(/\s+/).map(Number);
-      const scale = pointScale();
-      lastShot = pw && iw && sc ? { ...shotMap([0, 0, pw / sc, ph / sc], iw, ih, scale), bounds: [0, 0, pw / sc, ph / sc], win: null, turn } : null;
-      const data = (await fs.readFile(file)).toString('base64');
-      fs.unlink(file).catch(() => {});
-      return maybeBridgeImage({ content: [{ type: 'text', text: `Screenshot of the main display${iw ? shotUnits(iw, ih, scale, 'draw') : ''}.` }, { type: 'image', mediaType: 'image/jpeg', data }] }, 'take_screenshot');
+    if (windows) {
+      if (!CAN_RUN) blocked();
+      const shot = await windowCapture(t);
+      const text = [await shot.describe(), ...shot.lines.map(l => l.text)].join('\n');
+      return { content: [{ type: 'text', text: wrapUntrustedText(screenText(text).slice(0, 10000)) }] };
     }
+    const file = path.join(os.tmpdir(), `sidekick-${Date.now()}.jpg`);
+    if (CAN_RUN) return maybeBridgeImage(await handsShot(file, t), 'take_screenshot');
     if (!LINUX) throw new Error(`Screenshots aren't available on ${process.platform}.`);
     // Linux: the app takes it (the X screen, or the desktop's screenshot portal on Wayland), shrunk to Claude's cap,
     // and says what part of the desktop it covers, so draw can turn its pixels into places on screen.
@@ -1075,7 +1369,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
   const tools = [
     {
       name: 'take_screenshot',
-      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), 'screen:front' (the monitor with the front window), 'screen:1'/'screen:2'/'screen:3' (a specific monitor left-to-right), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen'/'screen:all' (only when it must be every monitor).",
+      description: "Look at the screen, only for what words can't show (images, layout, colours). target: 'front' (the window they're in: the default for 'this' or 'here'), 'screen:front' (the monitor with the front window), 'screen:1'/'screen:2'/'screen:3' (a specific monitor left-to-right), an app name ('browser', 'Figma'; works behind other windows), 'window:<id>' from list_windows, or 'screen' (front monitor on Windows).",
       parameters: z.object({ target: z.string().optional() }), execute: screenshot,
     },
     {
@@ -1223,7 +1517,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
       }] : []),
       {
         name: 'read_window',
-        description: "List an app window's controls (id, role, label, value) and all its text, including what's scrolled out of view, so you can read a whole page without scrolling or a screenshot. Needed for act_in_app ids; not for marking or clicking by visible words (draw or click_text do that). target: 'front', an app name, or 'browser'.",
+        description: "Inspect the active window and monitor in one call, with Edge DOM refs, OCR and local visual analysis when needed. List an app window's controls (id, role, label, value) and all its text, including what's scrolled out of view, so you can read a whole page without scrolling or a screenshot. Needed for act_in_app ids; not for marking or clicking by visible words (draw or click_text do that). target: 'front', an app name, or 'browser'.",
         parameters: z.object({ target: z.string().optional() }),
         execute: async ({ target = 'front' }) => readWindow(target),
       },
@@ -1262,13 +1556,24 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           if (steps.some((s) => CHANGING.has(s.do))) agentChangesScreen();
           // "Type a web address into the browser's bar and press Return" is just opening a link: do that directly
           // (instant, and nothing can land in the wrong field) instead of clicking the bar and typing.
+          if (windows && steps.some(s => s.url && !screenUrl(s.url))) blocked();
           const url = typedAddress(asked, steps);
           if (url) {
             const r = await tools.find((x) => x.name === 'open').execute({ target: url, app: /^(front|browser)$/i.test(asked) ? undefined : asked });
             return `${r} (went straight to the address instead of typing it)`;
           }
           // Stay on the exact window read for this request: an app can have several, and keystrokes must land in this one.
-          const sameApp = lastRead?.turn === turn && (asked === 'front' || (lastRead.app ?? '').toLowerCase().includes(asked.toLowerCase()) || (asked.toLowerCase() === 'browser'));
+          if (windows && asked === 'front' && lastRead?.turn === turn) {
+            const current = await checkedWindow(hands, 'front', jarvis?.edgeBridge);
+            const monitor = monitorFor(current, (await hands('monitors')).monitors);
+            if (current.id !== lastRead.win || current.title !== lastRead.title || current.url !== lastRead.url
+              || monitor?.id !== lastRead.monitorId || Date.now() - lastRead.at > 15000) {
+              const snapshot = await readWindow('front');
+              if (steps.some(s => s.id != null || s.x != null || s.x1 != null)) return STALE_ID + '\n' + snapshot;
+            }
+          }
+          const sameApp = lastRead?.turn === turn && (asked === 'front' || (lastRead.app ?? '').toLowerCase().includes(asked.toLowerCase())
+            || (asked.toLowerCase() === 'browser' && (!windows || WIN_BROWSER.test(lastRead.app))));
           const t = sameApp ? `window:${lastRead.win}` : asked;
           // Ids up to the first click (or hover) come from read_window; after one the helper re-reads the page itself.
           const firstClick = steps.findIndex((s) => ['click', 'click_text', 'hover'].includes(s.do));
@@ -1290,7 +1595,8 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             const wrong = lastShot && targetWin && lastShot.win != null && String(lastShot.win) !== String(targetWin);
             if (wrong || lastShot?.used || !lastShot || lastShot.unmapped || lastShot.turn !== turn) {
               const file = path.join(os.tmpdir(), `sidekick-${Date.now()}.jpg`);
-              await handsShot(file, t).catch(() => null);
+              if (windows) await windowCapture(t);
+              else await handsShot(file, t).catch(() => null);
             }
           }
           const mapped = [];
@@ -1331,7 +1637,14 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
           // macOS and Windows ids are numbers; Linux (Hyprland) ids are hex strings. Keep each helper's shape.
           const winId = t.startsWith('window:') ? t.slice(7) : '';
           const plan = { steps: mapped, ...(t === 'front' ? {} : t.startsWith('window:') ? { window: /^\d+$/.test(winId) ? Number(winId) : winId } : { app: t }) };
-          const act = () => hands('act', JSON.stringify(plan));
+          const act = async () => {
+            if (windows) {
+              const check = plan.window ? 'window:' + plan.window : plan.app ? 'app:' + plan.app : 'front';
+              const current = await checkedWindow(hands, check, jarvis?.edgeBridge);
+              if (asked === 'front' && plan.window && (await hands('locate', 'front')).window?.id !== current.id) throw new Error(STALE_ID);
+            }
+            return hands('act', JSON.stringify(plan));
+          };
           let res;
           try {
             try { res = await act(); }
@@ -1340,6 +1653,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
               if (plan.app && /No matching window/.test(String(err?.message ?? err)) && await launchApp(plan.app, hands)) { res = await act(); return finish(res); }
               // The window read earlier closed (a date picker or popup): use the app's front window instead.
               if (!plan.window || !/No matching window/.test(String(err?.message ?? err))) throw err;
+              if (windows && steps.some(s => s.id != null || s.x != null || s.x1 != null)) throw new Error(STALE_ID);
               delete plan.window;
               if (asked !== 'front' && lastRead?.app) plan.app = lastRead.app;
               res = await act();
@@ -1348,12 +1662,19 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, foc
             if (lastShot && mapped.some((s) => s.do !== 'wait')) lastShot.used = true;
           }
           return finish(res);
-          function finish(res) {
+          async function finish(res) {
             // A helper without accessibility reports no controls: still say what happened, and never assume a window.
             const win = res.window ?? lastRead ?? { id: null, app: asked, title: '' };
             const appName = win.app ?? asked;
             const done = Array.isArray(res.done) ? res.done : [];
             const controls = Array.isArray(res.controls) ? res.controls : [];
+            if (windows) {
+              if (protectedScreen(win)) blocked();
+              const current = await checkedWindow(hands, 'window:' + win.id, jarvis?.edgeBridge, win);
+              const monitor = monitorFor(current, (await hands('monitors')).monitors);
+              rememberWindow(current, controls, monitor?.id);
+              return screenText('In ' + appName + ': ' + (done.join(', ') || 'done') + '.\nNow showing: ' + (win.title || appName) + '\n' + controlList(safeControls(controls), res.texts));
+            }
             if (!controls.length) return `In ${appName}: ${done.join(', ') || 'done'}.`;
             lastRead = { win: win.id, app: appName, controls, turn };
             return `In ${appName}: ${done.join(', ') || 'done'}.\nNow showing: ${win.title || appName}\n${controlList(controls, res.texts)}`;
@@ -1494,6 +1815,7 @@ A drawing stays until it's cleared, the window changes or the next one replaces 
         // A bare web address ("example.com", "www.bbc.co.uk/news") is a link, not an app name: it used to fail as
         // "Unable to find application named example.com" and cost a retry. App bundles ("Notes.app") stay apps.
         if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i.test(t) && !/\.app$/i.test(t)) t = `https://${t}`;
+        if (windows && protectedScreen({ app, title: t, url: /^https?:/i.test(t) ? t : '' })) blocked();
         // A file:// link is a file on this computer: opened as its path, with the same checks as any path (#159).
         if (/^file:\/\//i.test(t)) { try { t = fileURLToPath(t); } catch { /* not a local file link: checkOpen refuses it */ } }
         const isFile = /^[~/.]/.test(t) && await fs.stat(expand(t)).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false);

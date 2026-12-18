@@ -14,7 +14,19 @@
     return [Math.cos(a) * r, y, Math.sin(a) * r];
   });
 
+  // Frame-rate independent attack/release. Keep one envelope per ray through short FFT gaps.
+  const bands = new Float32Array(48);
+  let level = 0, lastState = null, lastTime = null;
+  const follow = (from, to, gain) => from + (to - from) * gain;
   function voiceLevel(st) {
+    const dt = clamp((st.t - lastTime) || st.dt || 0.016, 0.001, 0.1);
+    lastTime = st.t;
+    lastState = st;
+    const target = voiceTarget(st);
+    level = follow(level, Number.isFinite(target) ? target : 0, 1 - Math.exp(-dt / (target > level ? 0.035 : 0.12)));
+    return level;
+  }
+  function voiceTarget(st) {
     const t = st.t || 0;
     if (st.mode === 'talk' && st.voice != null) return clamp(0.28 + st.voice * 0.95, 0, 1);
     if (st.mode === 'talk') return clamp(0.45 + 0.35 * Math.abs(Math.sin(t * 11.3)) * Math.abs(Math.sin(t * 2.9 + 1)) + 0.2 * Math.sin(t * 23), 0, 1);
@@ -102,19 +114,22 @@
     // 3. Live 48-ray voice-reactive radial spectrum halo
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const bars = 48;
+    const bars = bands.length;
     ctx.strokeStyle = pal.main;
     ctx.lineWidth = Math.max(1.1, r * 0.032);
     ctx.lineCap = 'round';
-    const spec = R.voiceOut?.spectrum?.(bars) || null;
+    const spec = st.mode === 'talk' || st.voice != null ? R.voiceOut?.spectrum?.(bars) : null;
+    const dt = clamp(st.dt || 0.016, 0.001, 0.1);
+    const rise = 1 - Math.exp(-dt / 0.032), fall = 1 - Math.exp(-dt / 0.115);
     for (let i = 0; i < bars; i++) {
       const a = (i / bars) * TAU + spin * 0.25;
       const synth = 0.5 + 0.5 * Math.sin(i * 0.9 + t * (st.mode === 'talk' ? 13 : 5)) * Math.cos(i * 0.45 - t * 3.7);
-      const wave = spec ? Math.max(0.08, spec[i]) : synth;
-      const len = r * (0.06 + (spec ? 0.44 * wave : v * 0.32 * wave));
+      const target = Number.isFinite(spec?.[i]) ? clamp(spec[i], 0.08, 1) : synth * v * 0.73;
+      const wave = bands[i] = follow(bands[i], target, target > bands[i] ? rise : fall);
+      const len = r * (0.06 + 0.44 * wave);
       const r0 = r * 1.04;
       const r1 = r0 + len;
-      ctx.globalAlpha = spec ? (0.3 + 0.68 * wave) : (0.28 + 0.62 * wave * (0.4 + 0.6 * v));
+      ctx.globalAlpha = 0.3 + 0.68 * wave;
       ctx.beginPath();
       ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
       ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
@@ -428,8 +443,10 @@
       const dym = by - prevHead.y;
       const jump = Math.hypot(dxm, dym);
       if (jump < 260) {
-        smoothVx = smoothVx * 0.78 + dxm * 0.22;
-        smoothVy = smoothVy * 0.78 + dym * 0.22;
+        const gain = 1 - Math.exp(-dt / 0.066);
+        const step = 1 / Math.max(0.25, dt * 60);
+        smoothVx = follow(smoothVx, dxm * step, gain);
+        smoothVy = follow(smoothVy, dym * step, gain);
       } else {
         smoothVx = 0;
         smoothVy = 0;
@@ -477,7 +494,7 @@
 
     const bob = Math.sin(t * 2.8) * (busy ? 0.8 : 1.5);
     const tilt = clamp(smoothVx * 0.018, -0.22, 0.22);
-    const scale = 1 + (st.mode === 'talk' || st.mode === 'listen' ? v * 0.08 : 0);
+    const scale = 1 + Math.max(0, v - 0.19) * 0.1;
     const ringR = 23 * scale;
 
     ctx.translate(bx, by + bob);
@@ -651,8 +668,9 @@
     reticle.age += dt;
     if (reticle.age >= reticle.dur) { reticle = null; return; }
     const u = clamp(reticle.age / reticle.dur, 0, 1);
-    const fade = u < 0.15 ? u / 0.15 : u > 0.78 ? (1 - u) / 0.22 : 1;
-    const expand = (1 - Math.min(1, reticle.age / 0.18)) * 10;
+    const a = Math.min(1, u / 0.15, (1 - u) / 0.22);
+    const fade = a * a * (3 - 2 * a);
+    const expand = (1 - Math.min(1, reticle.age / 0.18)) ** 3 * 10;
     const x = reticle.x - expand, y = reticle.y - expand;
     const w = reticle.w + expand * 2, h = reticle.h + expand * 2;
     const col = reticle.state === 'ok' ? '#38ef7d' : reticle.state === 'err' ? '#ff5c5c' : reticle.state === 'lock' ? '#00e5ff' : '#ffb84d';
@@ -670,16 +688,21 @@
     if (reticle.label) {
       ctx.font = '600 10px "Martian Mono", ui-monospace, monospace';
       const tw = ctx.measureText(reticle.label).width;
+      const lx = clamp(x, 2, (window.innerWidth || Infinity) - tw - 12);
       const ly = Math.max(16, y - 6);
       ctx.fillStyle = 'rgba(5, 16, 24, 0.86)';
-      ctx.fillRect(x, ly - 12, tw + 10, 15);
+      ctx.fillRect(lx, ly - 12, tw + 10, 15);
       ctx.fillStyle = col;
-      ctx.fillText(reticle.label, x + 5, ly - 1);
+      ctx.fillText(reticle.label, lx + 5, ly - 1);
     }
     ctx.restore();
   }
 
   R.jarvisHolo = {
+    get passive() {
+      return !!lastState && !lastState.act && !['talk', 'think', 'listen'].includes(lastState.mode)
+        && lastState.voice == null && level < 0.22 && trail.length < 2 && !ripples.length && !reticle;
+    },
     drawOverlay(ctx, dt = 0.016) {
       drawRipples(ctx, dt);
       drawReticle(ctx, dt);
@@ -694,6 +717,7 @@
       if (form === 'cursor') {
         drawCursorHead(ctx, bx, by, hx ?? bx - 16, hy ?? by - 16, st);
       } else {
+        if (prevHead) { prevHead = null; trail.length = 0; smoothVx = smoothVy = 0; }
         drawSphere(ctx, bx, by, rad, st);
       }
     },
@@ -729,15 +753,17 @@
         if (rp.y + 56 > y1) y1 = rp.y + 56;
       }
       if (reticle) {
-        x0 = Math.min(x0, reticle.x - 16);
+        x0 = Math.min(x0, reticle.x - (reticle.label ? 380 : 16));
         y0 = Math.min(y0, reticle.y - 26);
-        x1 = Math.max(x1, reticle.x + reticle.w + 180);
+        x1 = Math.max(x1, reticle.x + reticle.w + (reticle.label ? 380 : 16));
         y1 = Math.max(y1, reticle.y + reticle.h + 16);
       }
       return [x0, y0, x1, y1];
     },
     clearTrail() {
-      trail.length = 0;
+      trail.length = ripples.length = 0;
+      lastState = lastTime = null;
+      level = 0; bands.fill(0);
       prevHead = null;
       smoothVx = 0;
       smoothVy = 0;

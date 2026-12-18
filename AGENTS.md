@@ -1,58 +1,44 @@
-# AGENTS.md
+# AGENTS.md — Pradip JARVIS Engineering Contract
 
-Roamies: a Tauri 2 desktop app (Rust shell in `showcase/tauri/src-tauri`), a Node sidecar that runs the
-agent (`showcase/tauri/sidecar`), shared browser JS in `showcase/roamies`, macOS Swift helpers built by
-`src-tauri/build.rs`, and two Windows helpers built by `build.sh` for Windows targets: voice
-(`src-tauri/voice-win`, Rust + Parakeet; `--transcribe <wav>` and `--test-audio <wav>` test speech without a
-Windows PC, see the top of its `main.rs`) and hands (`src-tauri/hands-win`, the twin of `hands/main.swift`: same
-commands and JSON, over Win32, UI Automation and Windows OCR). Only hands-win's `logic.rs` builds off Windows, so
-`cargo test` there runs its checks anywhere; `roamies-hands --smoke` drives Notepad on a real Windows desktop (CI).
-From a Mac, `cargo xwin check --target x86_64-pc-windows-msvc` type-checks the Windows code with the real SDK.
+Read this file before planning or editing any code in `Pradip-JARVIS` (`pradip8848-s/Roamies`, branch `jarvis/dev`).
 
-Linux (beta) uses the same voice helper (`voice-win` builds for Linux too: ALSA mic, talk keys over X11, and a
-`toggle` command for `roamies --talk` on Wayland). Its hands helper, `src-tauri/hands-linux/roamies-hands`, is a
-Python script for Hyprland only (Hyprland, AT-SPI, ydotool; its README lists what it needs): the sidecar offers its
-tools only when `HYPRLAND_INSTANCE_SIGNATURE` is set, and `roamies-hands selftest-safety` (run in CI) checks its
-`HANDS_OFF` list. The shell code is `src-tauri/src/linux.rs`: every window is an X11 window (`GDK_BACKEND=x11` on
-Wayland, through XWayland), the overlay lets clicks through by region (the page reports its click areas, `host.js` →
-`set_hit_rects`) instead of following the cursor, and screenshots, copying, Open at Login and AppImage-only updates
-live there. On a Wayland compositor with layer-shell (Hyprland, not GNOME) the overlay runs instead in
-`roamies-overlay` (`src-tauri/src/bin/roamies-overlay.rs`), a GTK layer-shell host that loads the same
-`dist/desktop.html` and talks to the app over stdin/stdout. The app falls back to the X11 overlay when the host or
-`dist` is missing, the compositor has no layer-shell, or the host fails three times. The host covers one monitor,
-and Esc-to-hide isn't wired there yet. Debug aids: `ROAMIES_TRACE=1` prints the overlay's click areas, and in debug
-builds `ROAMIES_TEST_AUDIO=<wav>` stands in for the microphone.
+## 1. Mission & Zero-Bloat Rule
+- **Product:** Pradip JARVIS — a fast, ultra-intelligent, low-RAM, native Windows 11 multi-monitor AI assistant.
+- **No bloatware:** Do NOT add gimmicky utilities, redundant UI panels, unrequested widgets, or heavy background daemons. Every change must directly improve **intelligence, deep screen understanding, voice/barge-in reliability, smooth animations/illustrations, or RAM/latency efficiency**.
+- **Preserve 100% of existing working features:** Keep all 14 separated Control Center sidebar sections, multi-monitor overlays, hotkeys, Edge extension bridge, and user data in `C:\Users\pccha\Roamies\Data`.
 
-## Commands
+## 2. Target Hardware & OS Constraints
+- **Machine:** Windows 11 Pro, Intel Core Ultra 5 125H, **15.4 GB RAM** (~4 GB typical free headroom), Intel Arc iGPU.
+- **Monitors:** 3-monitor mixed-DPI layout (`DISPLAY3` -3840, `DISPLAY1` -1920, `DISPLAY2` 0). Never assume single-monitor coordinates or 100% DPI scaling (`1.0`). Always convert logical points to physical pixels properly (`pt_to_px` / `boundsPx`).
+- **Idle RAM discipline:** Never keep heavy local LLMs pinned in RAM forever; never leave `requestAnimationFrame` loops running when overlays are idle/settled; never use `ctx.shadowBlur` in hot animation draw paths.
 
-```sh
-cd showcase/tauri/sidecar && npm ci     # install sidecar deps
-npm test                                # sidecar tests (reply stream, storage, pointing, safety, voice model download)
-npm run build                           # bundle the sidecar into dist/
-cd .. && ./build.sh dev                 # web files + sidecar + debug `cargo build`
-./build.sh                              # release bundle for this OS (signs on macOS if a Developer ID is in the keychain)
-```
+## 3. Hard Guardrails (Non-Negotiable)
+1. **Zero Lockfile / Workflow Edits:** Do NOT modify `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, or `.github/workflows/*` unless explicitly instructed in the prompt. Zero new Cargo crates and zero new npm packages.
+2. **Sacred Rule 4 (Fail-Closed Privacy & Banking Firewall):**
+   - Never automate, screenshot, read DOM/clipboard, or open Australian banking (`commbank.com.au`, `netbank.com.au`, `anz.com.au`, `westpac.com.au`, `nab.com.au`, etc.), `my.gov.au`, `ato.gov.au`, or password vaults on automation's behalf.
+   - Always redact secrets, OTPs, API keys, and card numbers before any cloud LLM call.
+   - Sensitive content must stay local or fail closed — never silently fall back to a cloud model.
+3. **PowerShell 5.1 Compatibility:** All PowerShell commands written for the user or scripts must work in Windows PowerShell 5.1 (use `;`, NEVER `&&`).
+4. **Surgical Edits Only:** Change only the files required for the active wave. Do not reformat unrelated code or delete comments/tests.
 
-There is no linter configured yet.
-
-Releases: push a `v*` tag (or run `.github/workflows/release.yml` by hand). It builds a signed, notarized
-macOS DMG (Apple silicon and Intel), an unsigned Windows installer and the Linux beta (AppImage, .deb, .rpm, built on
-Ubuntu 24.04 because ONNX Runtime needs glibc 2.38) into a draft GitHub release. The Linux leg may fail without
-stopping the release; `latest.json` lists Linux only when its AppImage is there.
-
-## Rules
-
-- Every tool that touches files, commands, URLs or other apps goes through `showcase/tauri/sidecar/safety.mjs`
-  (tested in `test/safety.test.mjs`); the hands helpers also refuse to type or click in the apps in `HANDS_OFF`
-  (by bundle id in `hands/main.swift`, by program name in `hands-win/src/logic.rs`, by program or window class in
-  `hands-linux/roamies-hands`).
-  Add a test case with every rule change.
-- In-app updates read `latest.json` from the newest published release, signed with the key in the
-  `TAURI_SIGNING_PRIVATE_KEY` secret. Keep `plugins.updater.pubkey` in `tauri.conf.json` matching it.
-  When GitHub's release links fail, the updater falls back to the copy on the `updates` branch, which
-  `.github/workflows/update-feed.yml` writes whenever a release is published; downloads go through the API.
-
-- CI lives in `.github/workflows/ci.yml` and must stay green.
-- Never commit with `--no-verify`.
-- Never commit experiments (prototypes, test pages, design tools). They stay local and are listed in `.git/info/exclude`; check `git status` before every commit.
-- Never commit secrets (Apple ID passwords, certificates, `~/.gg/auth.json`); signing credentials go in GitHub Actions secrets.
+## 4. Mandatory Local Verification Before Finishing Any Wave
+Run these checks locally on Windows and report exact pass/fail output before concluding:
+1. **Sidecar syntax & unit tests (Node 24):**
+   ```powershell
+   cd showcase\tauri\sidecar; npm test
+   ```
+2. **Sidecar bundle check (`esbuild`):**
+   ```powershell
+   cd showcase\tauri\sidecar; bash ./bundle.sh; node --check dist/sidekick.mjs; node --check dist/agentrun.mjs
+   ```
+3. **Rust compile & test gates (all 3 crates, `--locked`):**
+   ```powershell
+   cargo test --locked --manifest-path showcase\tauri\src-tauri\voice-win\Cargo.toml
+   cargo test --locked --manifest-path showcase\tauri\src-tauri\hands-win\Cargo.toml
+   cargo test --locked --manifest-path showcase\tauri\src-tauri\Cargo.toml
+   ```
+4. **Diff hygiene check:**
+   ```powershell
+   git status -s; git diff --stat
+   ```
+   Confirm zero unintended edits to lockfiles or workflows.

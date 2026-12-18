@@ -17,6 +17,39 @@ import { createTelemetryCollector } from '../jarvis_telemetry.mjs';
 import { matchFastCommand } from '../jarvis_fastpath.mjs';
 import { createTools } from '../tools.mjs';
 import { createEdgeBrowserTools } from '../jarvis_browser_tools.mjs';
+import { runInNewContext } from 'node:vm';
+
+// Exercise the real event handler without starting sidekick's IPC loop or touching user data.
+{
+  const source = await fs.readFile(new URL('../sidekick.mjs', import.meta.url), 'utf8');
+  const mode = source.match(/function effectiveBargeMode\(config\) \{[^]*?\n\}/)[0];
+  const handler = source.match(/  if \(m.type === 'voice_barge_in'\) \{[^]*?\n  \}/)[0];
+  const calls = [];
+  const config = { bargeInMode: 'wake' };
+  const dispatch = runInNewContext(`${mode}\n(m) => { ${handler} }`, {
+    config, autoTurn: 42, live: {}, logLine() {}, sendHud() {},
+    holdWake: on => calls.push(['hold', on]),
+    interruptQuietly: () => calls.push('abort'),
+    speech: { stop: () => calls.push('paid') },
+    stopSapi: () => calls.push('sapi'),
+    VOICE_STATES: { CAPTURE: 'capture' },
+    voiceFsm: { transition: (state, opts) => calls.push([state, opts.newTurn]) },
+  });
+  const barge = trigger => dispatch({ type: 'voice_barge_in', trigger });
+  barge('voice');
+  barge(undefined);
+  delete config.bargeInMode;
+  barge('voice');
+  assert.deepEqual(calls, []);
+  barge('wake');
+  assert.deepEqual(calls, [['hold', false], 'abort', 'paid', 'sapi', ['capture', true]]);
+  config.bargeInMode = 'voice';
+  barge('voice');
+  assert.equal(calls.length, 10);
+  config.voiceBargeIn = false;
+  barge('wake');
+  assert.equal(calls.length, 10);
+}
 
 // 1. JARVIS Core Backbone (Event Bus + Metrics + Approval Queue)
 {
